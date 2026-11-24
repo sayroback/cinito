@@ -43,6 +43,7 @@ class LibrarySession(
     private val engineHost: EngineHost,
 ) {
     private val storage = DownloadStorage(app)
+    private val savedTitleStore = SavedTitleStore(app)
     private val settings = app.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val io = Dispatchers.IO
@@ -74,6 +75,13 @@ class LibrarySession(
     private var commitInProgress = false
     private val retryStates = mutableMapOf<String, RetryState>()
     private val retryJobs = mutableMapOf<String, Job>()
+    private val watchAccumulators = mutableMapOf<String, WatchAccumulator>()
+    private val removedHistoryTimestamps = mutableMapOf<String, Long>()
+    private val exitReasons = mutableMapOf<String, ExitReason>()
+    private val exitGraceJobs = mutableMapOf<String, Job>()
+    private val nonUserDiscardJobs = mutableMapOf<String, Job>()
+    private var lastLeasedKeys: Set<String> = emptySet()
+    var exitGraceMsProvider: () -> Long = { 8_000L }
     private var networkSnapshot = NetworkSnapshot()
     private var rawNetworkSnapshot = NetworkSnapshot()
     private var pendingDisconnectedSnapshot: NetworkSnapshot? = null
@@ -161,7 +169,7 @@ class LibrarySession(
         refreshStorageStats()
         scope.launch {
             try {
-                val loaded = withContext(io) { storage.load() }.map {
+                val loadedRaw = withContext(io) { storage.load() }.map {
                     val staysPaused = it.paused || serviceSuppressed || it.directPlay
                     it.copy(
                         engineId = null,
@@ -173,12 +181,52 @@ class LibrarySession(
                         },
                     )
                 }
+                val sweepKeys = startupSweepKeys(loadedRaw)
+                val loaded = if (sweepKeys.isNotEmpty()) {
+                    val swept = loadedRaw.filter { it.key in sweepKeys }
+                    val remaining = loadedRaw.filterNot { it.key in sweepKeys }
+                    withContext(io) {
+                        swept.forEach { entry ->
+                            runCatching { storage.deleteFiles(entry.files) }
+                            runCatching { storage.deleteStartupCache(entry.key) }
+                            runCatching { (app as? WebtorApp)?.thumbnails?.invalidate(entry) }
+                            runCatching { storage.retireTorrent(entry.key, entry.generation + 1) }
+                        }
+                    }
+                    persistenceMutex.withLock {
+                        try {
+                            withContext(io) { storage.save(remaining) }
+                        } catch (t: Exception) {
+                            if (t is CancellationException) throw t
+                        }
+                    }
+                    remaining
+                } else {
+                    loadedRaw
+                }
+                val loadedSavedTitles = withContext(io) {
+                    val current = savedTitleStore.load()
+                    if (!savedTitleStore.savedTitlesMigrated) {
+                        val legacyDownloads = loaded
+                            .filter { !it.directPlay }
+                            .map { Triple(titleKey(it), it.title, it.addedAt) }
+                        val migrated = migrateLegacyDownloads(current, legacyDownloads, System.currentTimeMillis())
+                        if (migrated != current) {
+                            savedTitleStore.save(migrated)
+                        }
+                        savedTitleStore.savedTitlesMigrated = true
+                        migrated
+                    } else {
+                        current
+                    }
+                }
                 // Unsaved settings follow UiState defaults, so a new install has one source of truth.
                 val defaults = UiState()
                 val pauseOnLowBattery = settings.getBoolean("pauseOnLowBattery", defaults.pauseOnLowBattery)
                 _ui.update {
                     it.copy(
                         library = loaded,
+                        savedTitles = loadedSavedTitles,
                         loadWarning = storage.loadWarning,
                         maxPeers = settings.getInt("maxPeers", 55).coerceIn(8, 500),
                         ramCacheMiB = settings.getInt("ramCacheMiB", 64).coerceIn(RAM_CACHE_STEPS_MIB.first(), RAM_CACHE_STEPS_MIB.last()),
@@ -190,7 +238,7 @@ class LibrarySession(
                         seedWiFiOnly = settings.getBoolean("seedWiFiOnly", true),
                         seedChargingOnly = settings.getBoolean("seedChargingOnly", false),
                         restoring = loaded.isNotEmpty(),
-                        statusLine = if (loaded.isEmpty()) it.statusLine else "Restoring downloads…",
+                        statusLine = if (loaded.isEmpty()) it.statusLine else "Restaurando descargas…",
                         darkTheme = settings.getBoolean("darkTheme", true),
                         appTheme = parseSavedTheme(settings.getString("appTheme", "AERO")),
                         dynamicColors = settings.getBoolean("dynamicColors", true),
@@ -257,7 +305,7 @@ class LibrarySession(
                     restoreAll(loaded)
                 }
                 mutex.withLock { reconcileTransferState() }
-                _ui.update { it.copy(restoring = false, statusLine = if (it.engineReady) "Ready" else it.statusLine) }
+                _ui.update { it.copy(restoring = false, statusLine = if (it.engineReady) "Listo" else it.statusLine) }
                 persist()
                 syncService()
             } catch (t: Throwable) {
@@ -389,7 +437,7 @@ class LibrarySession(
                 val after = withContext(io) { client.clearCache(categories) }
                 val reclaimed = (before.categories.sumOf { it.bytes } - after.categories.sumOf { it.bytes }).coerceAtLeast(0L)
                 _ui.update { it.copy(nativeCacheSummary = after,
-                    message = "${formatBytes(reclaimed)} cleared. Active playback data is retained.", error = null) }
+                    message = "${formatBytes(reclaimed)} liberados. Los datos de reproducción activa se conservan.", error = null) }
             } catch (t: Exception) {
                 if (t is CancellationException) throw t
                 _ui.update { it.copy(error = readableError(t)) }
@@ -430,12 +478,20 @@ class LibrarySession(
             if (!pendingIdleDrops.add(id)) return
         }
         stop(entry)
-        if (idle) _ui.update { it.copy(message = "Stopped idle Direct Play: ${entry.title}") }
+        if (idle) _ui.update { it.copy(message = "Reproducción directa inactiva detenida: ${entry.title}") }
     }
 
-    /** A player return or failed launch releases the saved torrent's file filter. */
-    fun finishPlayback(uri: String?) {
+    /** A player return or failed launch releases the saved torrent's file filter and records the exit reason. */
+    fun finishPlayback(uri: String?, reason: ExitReason = ExitReason.USER) {
         scope.launchCommand {
+            if (uri != null) {
+                val entry = _ui.value.library.find { e ->
+                    e.files.any { PlaybackProvider.uriFor(e, it).toString() == uri }
+                }
+                if (entry != null) {
+                    exitReasons[entry.key] = refineExitReason(reason, entry)
+                }
+            }
             if (uri != null && activeFileOnlyPlayback?.first != uri) return@launchCommand
             try {
                 clearFileOnlyPlayback()
@@ -443,6 +499,81 @@ class LibrarySession(
                 if (t is CancellationException) throw t
                 _ui.update { it.copy(error = readableError(t)) }
             }
+        }
+    }
+
+    fun onPlaybackLeasesChanged(activeKeys: Set<String>) {
+        val snapshot = activeKeys.toSet()
+        scope.launchCommand {
+            snapshot.forEach { key ->
+                exitGraceJobs.remove(key)?.cancel()
+                nonUserDiscardJobs.remove(key)?.cancel()
+                exitReasons.remove(key)
+            }
+            val released = keysReleased(lastLeasedKeys, snapshot)
+            lastLeasedKeys = snapshot
+            released.forEach { key ->
+                exitGraceJobs.remove(key)?.cancel()
+                lateinit var job: Job
+                job = scope.launch {
+                    val graceMs = exitGraceMsProvider().coerceAtLeast(0L)
+                    if (graceMs > 0L) delay(graceMs)
+                    scope.launchCommand {
+                        if (exitGraceJobs[key] !== job) return@launchCommand
+                        exitGraceJobs.remove(key)
+                        handleExitGraceExpired(key)
+                    }
+                }
+                exitGraceJobs[key] = job
+            }
+        }
+    }
+
+    private fun refineExitReason(reason: ExitReason, entry: DownloadEntry): ExitReason {
+        if (reason != ExitReason.USER) return reason
+        if (!_ui.value.networkAllowed) return ExitReason.NETWORK
+        if (!entry.liveStatus()?.error.isNullOrBlank()) return ExitReason.PLAYER_ERROR
+        return ExitReason.USER
+    }
+
+    private fun isKeyLeased(key: String): Boolean {
+        if (key in lastLeasedKeys) return true
+        val webtorApp = app as? WebtorApp ?: return false
+        return key in webtorApp.playbackLeases.activeKeys()
+    }
+
+    private fun handleExitGraceExpired(key: String) {
+        val entry = _ui.value.library.find { it.key == key } ?: run {
+            exitReasons.remove(key)
+            return
+        }
+        val leased = isKeyLeased(key)
+        if (!shouldDiscardOnExit(entry, leased, isEntryUsedByCast(entry))) {
+            exitReasons.remove(key)
+            return
+        }
+        val reason = exitReasons.remove(key) ?: ExitReason.USER
+        if (reason == ExitReason.USER) {
+            nonUserDiscardJobs.remove(key)?.cancel()
+            watchAccumulators.remove(key)
+            deleteBatch(setOf(key), eraseFiles = true)
+        } else {
+            stop(entry)
+            nonUserDiscardJobs.remove(key)?.cancel()
+            lateinit var discardJob: Job
+            discardJob = scope.launch {
+                delay(30 * 60_000L)
+                scope.launchCommand {
+                    if (nonUserDiscardJobs[key] !== discardJob) return@launchCommand
+                    nonUserDiscardJobs.remove(key)
+                    val current = _ui.value.library.find { it.key == key } ?: return@launchCommand
+                    if (shouldDiscardOnExit(current, isKeyLeased(key), isEntryUsedByCast(current))) {
+                        watchAccumulators.remove(key)
+                        deleteBatch(setOf(key), eraseFiles = true)
+                    }
+                }
+            }
+            nonUserDiscardJobs[key] = discardJob
         }
     }
 
@@ -595,20 +726,20 @@ class LibrarySession(
     fun persistFolder(uri: android.net.Uri) {
         runCatching {
             val displayName = android.provider.DocumentsContract.getTreeDocumentId(uri)
-                .substringAfterLast(':').trim().ifBlank { "Selected folder" }
+                .substringAfterLast(':').trim().ifBlank { "Carpeta seleccionada" }
             storage.persistFolder(uri, displayName)
         }.onSuccess {
             refreshStorageStats()
-            _ui.update { it.copy(message = "Download folder updated") }
+            _ui.update { it.copy(message = "Carpeta de descargas actualizada") }
         }.onFailure {
-            showError("Folder access is unavailable")
+            showError("No se puede acceder a la carpeta")
         }
     }
 
     fun clearFolder() {
         storage.clearFolder()
         refreshStorageStats()
-        _ui.update { it.copy(message = "Reverted to default Downloads/Webtor folder") }
+        _ui.update { it.copy(message = "Se restauró la carpeta predeterminada Downloads/Webtor") }
     }
 
     fun requestRepairFile(key: String, fileIndex: Int) {
@@ -626,8 +757,8 @@ class LibrarySession(
                     app.contentResolver.takePersistableUriPermission(newUri,
                         android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
                     val size = app.contentResolver.openFileDescriptor(newUri, "rw")?.use { it.statSize }
-                        ?: error("Cannot access this file. Choose a writable document.")
-                    check(size < 0L || size == file.length) { "Choose the original file (${formatBytes(file.length)}). Selected size: ${formatBytes(size)}." }
+                        ?: error("No se puede acceder a este archivo. Elige un documento con permiso de escritura.")
+                    check(size < 0L || size == file.length) { "Elige el archivo original (${formatBytes(file.length)}). Tamaño seleccionado: ${formatBytes(size)}." }
                     entry.engineId?.let { client.remove(it, false) }
                 }
                 entry.engineId?.let { recentlyInvalidatedIds.add(it) }
@@ -642,7 +773,7 @@ class LibrarySession(
                 withContext(io) { (app as? WebtorApp)?.thumbnails?.invalidateEntryKey(key) }
                 persist()
                 syncService(force = true)
-                _ui.update { it.copy(message = "File linked. Resume to verify the saved data before downloading.") }
+                _ui.update { it.copy(message = "Archivo vinculado. Reanuda para verificar los datos guardados antes de descargar.") }
             } catch (t: Exception) {
                 if (t is CancellationException) throw t
                 _ui.update { it.copy(error = readableError(t)) }
@@ -795,7 +926,7 @@ class LibrarySession(
         debounceJob?.cancel()
         val id = _ui.value.magnetDraft.trim()
         if (id.isEmpty()) {
-            _ui.update { it.copy(error = "Paste a magnet or torrent URL.") }
+            _ui.update { it.copy(error = "Pega un enlace magnet o URL de torrent.") }
             return
         }
         val prep = _ui.value.prepare
@@ -866,6 +997,7 @@ class LibrarySession(
         episode: Int? = null,
         reportedSeeders: Int? = null,
         reportedPeers: Int? = null,
+        media: LibraryMediaRef? = null,
     ) {
         if (commitInProgress || !beginUserWork()) {
             Log.w(EngineHost.TAG, "startQuickStream ignored: commitInProgress=$commitInProgress")
@@ -890,6 +1022,7 @@ class LibrarySession(
                     episode = episode,
                     reportedSeeders = reportedSeeders,
                     reportedPeers = reportedPeers,
+                    media = media,
                 ),
                 magnetDraft = id,
                 error = null,
@@ -997,7 +1130,7 @@ class LibrarySession(
                 quickStreamTarget = null,
                 magnetDraft = "",
                 error = null,
-                sourceStatus = "Reading torrent file…",
+                sourceStatus = "Leyendo archivo torrent…",
             )
         }
         prefetchJob = scope.launch {
@@ -1008,8 +1141,8 @@ class LibrarySession(
                             ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
                     }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/')
                     val bytes = app.contentResolver.openInputStream(uri)?.use(::readTorrentBytes)
-                        ?: error("Cannot open this torrent file.")
-                    check(looksLikeTorrentFile(bytes)) { "This is not a torrent file. Choose a file ending in .torrent." }
+                        ?: error("No se puede abrir este archivo torrent.")
+                    check(looksLikeTorrentFile(bytes)) { "Este no es un archivo torrent. Elige un archivo terminado en .torrent." }
                     name to bytes
                 }
                 if (generation != draftGeneration) return@launch
@@ -1019,7 +1152,7 @@ class LibrarySession(
                 if (generation != draftGeneration) return@launch
                 val message = when (t) {
                     is SecurityException, is java.io.FileNotFoundException ->
-                        "Torrent Player cannot read this file. Open it with the torrent file button instead."
+                        "CiniTo no puede leer este archivo. Ábrelo con el botón de archivo torrent."
                     else -> readableError(t)
                 }
                 _ui.update { it.copy(error = message, addSheetOpen = true) }
@@ -1038,10 +1171,14 @@ class LibrarySession(
         commitJob?.cancel()
         commitJob = null
         val id = _ui.value.prepare?.engineId
+        val matchingKeys = if (id != null) {
+            _ui.value.library.filter { it.engineId == id }.map { it.key }.toSet()
+        } else {
+            emptySet()
+        }
         Log.i(EngineHost.TAG, "cancelPrepare id=$id gen=$draftGeneration")
         _ui.update { state ->
             state.copy(
-                library = if (id != null) state.library.filterNot { it.engineId == id } else state.library,
                 prepare = null,
                 prepareMode = PrepareMode.AddSheet,
                 quickStreamTarget = null,
@@ -1051,7 +1188,15 @@ class LibrarySession(
                 error = null,
             )
         }
-        if (id != null) {
+        if (matchingKeys.isNotEmpty()) {
+            matchingKeys.forEach { key ->
+                exitGraceJobs.remove(key)?.cancel()
+                nonUserDiscardJobs.remove(key)?.cancel()
+                exitReasons.remove(key)
+                watchAccumulators.remove(key)
+            }
+            deleteBatch(matchingKeys, eraseFiles = true)
+        } else if (id != null) {
             scope.launch(NonCancellable) {
                 if (_ui.value.library.none { it.engineId == id }) {
                     runCatching { withContext(io) { client.remove(id, true) } }
@@ -1209,19 +1354,21 @@ class LibrarySession(
                 mutex.withLock {
                     if (commitGen != draftGeneration || !beginUserWork()) return@withLock
                     val draft = _ui.value.prepare ?: return@withLock
+                    val targetMedia = _ui.value.quickStreamTarget?.media
                     val torrent = draft.torrent
                     if (torrent?.ready != true) {
-                        if (directPlay) { setPrepareError("Waiting for file information. You can save the magnet as a download meanwhile."); return@withLock }
+                        if (directPlay) { setPrepareError("Esperando información del archivo. Mientras tanto puedes iniciar la descarga del magnet."); return@withLock }
                         val source = draft.source.trim()
                         if (!isMagnetLink(source)) {
-                            setPrepareError("Still reading this torrent. Try again in a moment.")
+                            setPrepareError("Aún leyendo este torrent. Inténtalo de nuevo en un momento.")
                             return@withLock
                         }
                         val key = infoHashFromMagnet(source) ?: draft.engineId
                         if (_ui.value.library.any { it.key.equals(key, true) || it.engineId == draft.engineId }) {
-                            setPrepareError("This torrent is already in your library.")
+                            setPrepareError("Este torrent ya está en tu biblioteca.")
                             return@withLock
                         }
+                        val now = System.currentTimeMillis()
                         val pending = DownloadEntry(
                             key = key,
                             generation = withContext(io) { storage.nextGeneration(key) },
@@ -1240,37 +1387,44 @@ class LibrarySession(
                             lifecycleState = EntryLifecycleState.DOWNLOADING,
                             metadataReady = false,
                             autoSelect = true,
+                            lastPlayedAt = now,
+                            media = targetMedia,
                         )
+                        watchAccumulators.remove(pending.key)
+                        val updatedTitles = upsertSavedTitle(_ui.value.savedTitles, savedTitleFromEntry(pending, now))
+                        withContext(io) { savedTitleStore.save(updatedTitles) }
                         _ui.update {
                             it.copy(
                                 library = listOf(pending) + it.library,
+                                savedTitles = updatedTitles,
                                 prepare = null,
                                 addSheetOpen = false,
                                 prepareMode = PrepareMode.AddSheet,
                                 quickStreamTarget = null,
                                 screen = Screen.Library,
                                 magnetDraft = "",
-                                message = "Descarga iniciada en Biblioteca",
                             )
                         }
+                        _events.trySend(UiEvent.DownloadStarted(pending.key, pending.title))
                         // The draft prefetch may be in waitReady; it must not own or
                         // remove this now committed engine record.
                         prefetchJob?.cancel()
                         persist()
                         syncService(force = true)
                         reconcileTransferState()
+                        evictOverflowHistoryIfNeeded()
                         return@withLock
                     }
                     if (draft.selected.isEmpty()) {
-                        setPrepareError("Select at least one file to download.")
+                        setPrepareError("Selecciona al menos un archivo para descargar.")
                         return@withLock
                     }
                     if (_ui.value.library.any { it.key.equals(torrent.infoHash, true) || it.engineId == draft.engineId }) {
-                        setPrepareError("This torrent is already in your library.")
+                        setPrepareError("Este torrent ya está en tu biblioteca.")
                         return@withLock
                     }
                     if (!directPlay && Build.VERSION.SDK_INT < 29) {
-                        setPrepareError("Torrent Player needs Android 10 or newer to save into Downloads.")
+                        setPrepareError("Se requiere Android 10 o superior para guardar en Descargas.")
                         return@withLock
                     }
                     commitInProgress = true
@@ -1284,7 +1438,7 @@ class LibrarySession(
                         source = torrent.magnetURI ?: draft.source,
                         metadata = "",
                         engineId = draft.engineId,
-                        destination = if (directPlay) "Direct Play · RAM + startup cache" else "Downloads/Webtor",
+                        destination = if (directPlay) "Reproducción directa · caché en RAM" else "Downloads/Webtor",
                         files = torrent.files.map {
                             SavedFile(
                                 it.index, it.name, it.path, it.length,
@@ -1297,6 +1451,7 @@ class LibrarySession(
                         status = torrent,
                         lifecycleState = EntryLifecycleState.PREPARING,
                         metadataReady = true,
+                        media = targetMedia,
                     )
                     // Render the accepted download before any storage or engine I/O. The
                     // provisional entry is not persisted until configuration succeeds.
@@ -1312,7 +1467,7 @@ class LibrarySession(
                         val needed = torrent.files.filter { it.index in draft.selected }.sumOf { it.length }
                         val free = withContext(io) { storage.freeBytes }
                         check(directPlay || needed <= free) {
-                            "Not enough storage. This download needs ${formatBytes(needed)}; ${formatBytes(free)} is available."
+                            "Espacio insuficiente. Esta descarga requiere ${formatBytes(needed)}; hay ${formatBytes(free)} disponible."
                         }
 
                         val metadata = withContext(io) { client.metadata(draft.engineId) }
@@ -1332,10 +1487,12 @@ class LibrarySession(
                             runCatching { withContext(io + NonCancellable) { storage.deleteFiles(created) } }
                             throw t
                         }
+                        val now = System.currentTimeMillis()
                         val entry = skeleton.copy(
                             files = created,
                             downloadGroupUri = createdResult.groupUri,
                             lifecycleState = EntryLifecycleState.DOWNLOADING,
+                            lastPlayedAt = if (directPlay) skeleton.lastPlayedAt else (skeleton.lastPlayedAt ?: now),
                         )
                         serviceSuppressed = false
                         settings.edit().putBoolean("serviceSuppressed", false).apply()
@@ -1351,9 +1508,13 @@ class LibrarySession(
                                 )
                             }
                         } else {
+                            watchAccumulators.remove(entry.key)
+                            val updatedTitles = upsertSavedTitle(_ui.value.savedTitles, savedTitleFromEntry(entry, now))
+                            withContext(io) { savedTitleStore.save(updatedTitles) }
                             _ui.update {
                                 it.copy(
                                     library = listOf(entry) + it.library.filter { e -> e.key != key },
+                                    savedTitles = updatedTitles,
                                     prepare = null,
                                     screen = Screen.Library,
                                     addSheetOpen = false,
@@ -1361,14 +1522,15 @@ class LibrarySession(
                                     quickStreamTarget = null,
                                     magnetDraft = "",
                                     sourceStatus = null,
-                                    message = "Descarga iniciada en Biblioteca",
                                 )
                             }
+                            _events.trySend(UiEvent.DownloadStarted(entry.key, entry.title))
                         }
                         persist()
                         refreshStorageStats()
                         syncService(force = true)
                         reconcileTransferState()
+                        evictOverflowHistoryIfNeeded()
                     } catch (t: Throwable) {
                         if (t is CancellationException) {
                             _ui.update { state ->
@@ -1440,6 +1602,7 @@ class LibrarySession(
                     return@launchCommand
                 }
                 _events.trySend(UiEvent.RequestNotifications)
+                val qualified = current.lastPlayedAt == null
                 val id = current.engineId
                 if (id != null) {
                     val fetchedMeta = if (current.metadata.isNotBlank()) {
@@ -1471,6 +1634,8 @@ class LibrarySession(
                     }
                     serviceSuppressed = false
                     settings.edit().putBoolean("serviceSuppressed", false).apply()
+                    val now = System.currentTimeMillis()
+                    watchAccumulators.remove(current.key)
                     patch(current.key) {
                         it.copy(
                             directPlay = false,
@@ -1481,29 +1646,224 @@ class LibrarySession(
                             paused = false,
                             lifecycleState = EntryLifecycleState.DOWNLOADING,
                             error = null,
+                            lastPlayedAt = it.lastPlayedAt ?: now,
                         )
                     }
-                    _ui.update { it.copy(message = "Descarga iniciada en Biblioteca") }
+                    val updatedTitles = upsertSavedTitle(_ui.value.savedTitles, savedTitleFromEntry(current, now))
+                    withContext(io) { savedTitleStore.save(updatedTitles) }
+                    _ui.update { it.copy(savedTitles = updatedTitles) }
+                    _events.trySend(UiEvent.DownloadStarted(current.key, current.title))
                     persist()
                     refreshStorageStats()
                     syncService(force = true)
                     reconcileTransferState()
+                    if (qualified) evictOverflowHistoryIfNeeded()
                 } else {
+                    val now = System.currentTimeMillis()
                     val promoted = current.copy(
                         directPlay = false,
                         destination = "Downloads/Webtor",
                         paused = false,
+                        lastPlayedAt = current.lastPlayedAt ?: now,
                     )
+                    watchAccumulators.remove(current.key)
                     patch(current.key) { promoted }
-                    _ui.update { it.copy(message = "Descarga iniciada en Biblioteca") }
+                    val updatedTitles = upsertSavedTitle(_ui.value.savedTitles, savedTitleFromEntry(promoted, now))
+                    withContext(io) { savedTitleStore.save(updatedTitles) }
+                    _ui.update { it.copy(savedTitles = updatedTitles) }
+                    _events.trySend(UiEvent.DownloadStarted(promoted.key, promoted.title))
                     persist()
                     restoreEntry(promoted, startPaused = false)
+                    if (qualified) evictOverflowHistoryIfNeeded()
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 showError(readableError(t))
             }
         }
+    }
+
+    fun saveTitle(title: SavedTitle) {
+        scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            val now = System.currentTimeMillis()
+            val updatedTitles = upsertSavedTitle(_ui.value.savedTitles, title)
+            withContext(io) { savedTitleStore.save(updatedTitles) }
+            var libraryChanged = false
+            val updatedLibrary = _ui.value.library.map { entry ->
+                if (titleKey(entry) == title.key && entry.lastPlayedAt == null) {
+                    watchAccumulators.remove(entry.key)
+                    libraryChanged = true
+                    entry.copy(lastPlayedAt = now)
+                } else {
+                    entry
+                }
+            }
+            _ui.update {
+                it.copy(
+                    savedTitles = updatedTitles,
+                    library = if (libraryChanged) updatedLibrary else it.library,
+                )
+            }
+            if (libraryChanged) {
+                persist()
+                evictOverflowHistoryIfNeeded()
+            }
+        }
+    }
+
+    fun unsaveTitle(key: String) {
+        scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            val updatedTitles = removeSavedTitle(_ui.value.savedTitles, key)
+            withContext(io) { savedTitleStore.save(updatedTitles) }
+            _ui.update { it.copy(savedTitles = updatedTitles) }
+        }
+    }
+
+    /**
+     * Persists resolved catalog metadata on a library entry and rekeys any `"bt:<key>"`
+     * entry in [SavedTitleStore] to `media.id` so it merges with catalog-saved titles.
+     */
+    fun attachMedia(entryKey: String, media: LibraryMediaRef) {
+        scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            val entry = _ui.value.library.find { it.key == entryKey } ?: return@launchCommand
+            if (entry.isDeleting) return@launchCommand
+            if (entry.media != media) {
+                patch(entryKey) { it.copy(media = media) }
+                persist()
+            }
+            val mediaId = media.id?.takeIf { it.isNotBlank() } ?: return@launchCommand
+            val oldKey = SAVED_TITLE_BT_PREFIX + entry.key
+            val currentTitles = _ui.value.savedTitles
+            if (currentTitles.any { it.key == oldKey }) {
+                val rekeyed = rekeySavedTitle(
+                    list = currentTitles,
+                    oldKey = oldKey,
+                    newKey = mediaId,
+                    mediaId = mediaId,
+                )
+                if (rekeyed != currentTitles) {
+                    withContext(io) { savedTitleStore.save(rekeyed) }
+                    _ui.update { it.copy(savedTitles = rekeyed) }
+                }
+            }
+        }
+    }
+
+    fun markWatched(key: String, fileIndex: Int, watched: Boolean) {
+        scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            val current = _ui.value.library.find { it.key == key } ?: return@launchCommand
+            if (current.isDeleting || current.files.none { it.index == fileIndex }) return@launchCommand
+            val completedAt = if (watched) System.currentTimeMillis() else 0L
+            patch(key) { entry ->
+                entry.copy(
+                    files = entry.files.map { file ->
+                        if (file.index == fileIndex) file.copy(completedAt = completedAt) else file
+                    }
+                )
+            }
+            persist()
+        }
+    }
+
+    fun removeFromContinue(key: String, fileIndex: Int) {
+        scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            val current = _ui.value.library.find { it.key == key } ?: return@launchCommand
+            if (current.isDeleting || current.files.none { it.index == fileIndex }) return@launchCommand
+            patch(key) { entry ->
+                entry.copy(
+                    files = entry.files.map { file ->
+                        if (file.index == fileIndex) {
+                            file.copy(playbackPositionMs = 0L, bookmarkUpdatedAt = 0L)
+                        } else file
+                    }
+                )
+            }
+            persist()
+        }
+    }
+
+    fun removeFromHistory(key: String) {
+        scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            val current = _ui.value.library.find { it.key == key } ?: return@launchCommand
+            if (current.isDeleting || isKeyLeased(key) || isEntryUsedByCast(current)) return@launchCommand
+            val previousLastPlayedAt = current.lastPlayedAt ?: return@launchCommand
+            removedHistoryTimestamps[key] = previousLastPlayedAt
+            watchAccumulators.remove(key)
+            patch(key) { it.copy(lastPlayedAt = null) }
+            persist()
+            _events.trySend(UiEvent.HistoryRemoved(setOf(key)))
+        }
+    }
+
+    fun undoRemoveFromHistory(key: String, previousLastPlayedAt: Long) {
+        scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            val restoredAt = removedHistoryTimestamps.remove(key)?.takeIf { previousLastPlayedAt <= 0L } ?: previousLastPlayedAt
+            if (restoredAt <= 0L) return@launchCommand
+            val current = _ui.value.library.find { it.key == key } ?: return@launchCommand
+            if (current.isDeleting) return@launchCommand
+            watchAccumulators.remove(key)
+            patch(key) { it.copy(lastPlayedAt = restoredAt) }
+            persist()
+        }
+    }
+
+    fun finalizeRemoveFromHistory(key: String) {
+        scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            removedHistoryTimestamps.remove(key)
+            val current = _ui.value.library.find { it.key == key } ?: return@launchCommand
+            if (current.isDeleting || isKeyLeased(key) || isEntryUsedByCast(current)) return@launchCommand
+            if (current.directPlay && current.lastPlayedAt == null) {
+                deleteBatch(setOf(key), eraseFiles = true)
+            }
+        }
+    }
+
+    fun clearHistory() {
+        scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            val targets = _ui.value.library.filter { entry ->
+                entry.lastPlayedAt != null && !entry.isDeleting && !isKeyLeased(entry.key) && !isEntryUsedByCast(entry)
+            }
+            if (targets.isEmpty()) return@launchCommand
+            val affectedKeys = targets.mapTo(mutableSetOf()) { it.key }
+            val directPlayKeys = targets.filter { it.directPlay }.mapTo(mutableSetOf()) { it.key }
+            affectedKeys.forEach {
+                watchAccumulators.remove(it)
+                removedHistoryTimestamps.remove(it)
+            }
+            _ui.update { state ->
+                state.copy(
+                    library = state.library.map { entry ->
+                        if (entry.key in affectedKeys) entry.copy(lastPlayedAt = null) else entry
+                    }
+                )
+            }
+            persist()
+            if (directPlayKeys.isNotEmpty()) {
+                deleteBatch(directPlayKeys, eraseFiles = true)
+            }
+        }
+    }
+
+    private fun savedTitleFromEntry(entry: DownloadEntry, now: Long): SavedTitle {
+        val media = entry.media
+        return SavedTitle(
+            key = titleKey(entry),
+            mediaId = media?.id?.takeIf { it.isNotBlank() },
+            type = media?.type,
+            title = media?.title?.takeIf { it.isNotBlank() } ?: entry.title,
+            year = media?.year,
+            posterUrl = media?.posterUrl,
+            savedAt = now,
+        )
     }
 
     fun pause(entry: DownloadEntry) {
@@ -1562,6 +1922,16 @@ class LibrarySession(
         }
     }
 
+    private fun evictOverflowHistoryIfNeeded() {
+        val library = _ui.value.library
+        val leasedKeys = library.filter { isKeyLeased(it.key) }.mapTo(mutableSetOf()) { it.key }
+        val castKeys = library.filter { isEntryUsedByCast(it) }.mapTo(mutableSetOf()) { it.key }
+        val evictKeys = historyEvictionKeys(library, leasedKeys, castKeys)
+        if (evictKeys.isEmpty()) return
+        evictKeys.forEach { watchAccumulators.remove(it) }
+        deleteBatch(evictKeys, eraseFiles = true)
+    }
+
     fun deleteBatch(keys: Set<String>, eraseFiles: Boolean) {
         if (isShuttingDown.get()) return
         val targets = _ui.value.library.filter { it.key in keys }
@@ -1603,7 +1973,7 @@ class LibrarySession(
                     if (eraseFiles) {
                         withContext(io) {
                             storage.deleteFiles(current.files)
-                            if (current.directPlay) storage.deleteStartupCache(current.key)
+                            if (current.directPlay) runCatching { storage.deleteStartupCache(current.key) }
                         }
                     }
                     withContext(io) { (app as? WebtorApp)?.thumbnails?.invalidate(current) }
@@ -1642,7 +2012,7 @@ class LibrarySession(
             refreshStorageStats()
             syncService()
             if (failureCount > 0) {
-                _ui.update { it.copy(message = "Could not remove $failureCount item(s)") }
+                _ui.update { it.copy(message = "No se pudieron quitar $failureCount elemento(s)") }
             }
         }
     }
@@ -1654,7 +2024,7 @@ class LibrarySession(
             val current = _ui.value.library.find { it.key == entry.key } ?: return@launchCommand
             if (current.isDeleting || current.complete) return@launchCommand
             if (requiresFileSelectionForResume(current)) {
-                _ui.update { it.copy(message = "Select at least one file to resume this download.") }
+                _ui.update { it.copy(message = "Selecciona al menos un archivo para reanudar esta descarga.") }
                 return@launchCommand
             }
             cancelRetry(current.key)
@@ -1775,13 +2145,51 @@ class LibrarySession(
         scope.launchCommand {
             val entry = _ui.value.library.find { e -> e.files.any { PlaybackProvider.uriFor(e, it).toString() == uri } } ?: return@launchCommand
             val ended = entry.files.find { PlaybackProvider.uriFor(entry, it).toString() == uri }
-            patch(entry.key) { e -> e.copy(files = e.files.map { f ->
-                if (PlaybackProvider.uriFor(e, f).toString() != uri) f else f.withPlaybackPosition(positionMs, durationMs)
-            }) }
+            var qualifiedAt: Long? = null
+            if (entry.lastPlayedAt == null) {
+                val acc = accumulateWatch(watchAccumulators[entry.key], uri, positionMs)
+                if (qualifiesForHistory(acc)) {
+                    qualifiedAt = System.currentTimeMillis()
+                    watchAccumulators.remove(entry.key)
+                } else {
+                    watchAccumulators[entry.key] = acc
+                }
+            } else {
+                watchAccumulators.remove(entry.key)
+            }
+            patch(entry.key) { e ->
+                e.copy(
+                    files = e.files.map { f ->
+                        if (PlaybackProvider.uriFor(e, f).toString() != uri) f else f.withPlaybackPosition(positionMs, durationMs)
+                    },
+                    lastPlayedAt = e.lastPlayedAt ?: qualifiedAt,
+                )
+            }
             persist()
+            if (qualifiedAt != null) {
+                evictOverflowHistoryIfNeeded()
+            }
             if (allowAutoNext) {
                 maybePlayNext(uri, entry.key, ended, positionMs, durationMs)
             }
+        }
+    }
+
+    fun qualifyExternalPlayback(uri: String?) {
+        if (uri.isNullOrBlank()) return
+        scope.launchCommand {
+            val entry = _ui.value.library.find { e ->
+                e.files.any { PlaybackProvider.uriFor(e, it).toString() == uri }
+            } ?: return@launchCommand
+            if (entry.lastPlayedAt != null) {
+                watchAccumulators.remove(entry.key)
+                return@launchCommand
+            }
+            val qualifiedAt = System.currentTimeMillis()
+            watchAccumulators.remove(entry.key)
+            patch(entry.key) { e -> e.copy(lastPlayedAt = e.lastPlayedAt ?: qualifiedAt) }
+            persist()
+            evictOverflowHistoryIfNeeded()
         }
     }
 
@@ -1829,10 +2237,16 @@ class LibrarySession(
         if (!beginUserWork()) return null
         return try {
             var current = _ui.value.library.find { it.key == entry.key } ?: return null
-            if (current.isDeleting) return null
+            if (current.isDeleting) {
+                withTimeoutOrNull(10_000) {
+                    _ui.first { state -> state.library.none { it.isDeleting && it.key.equals(entry.key, true) } }
+                }
+                current = _ui.value.library.find { it.key == entry.key } ?: return null
+                if (current.isDeleting) return null
+            }
             val targetIndex = fileIndex ?: pickPlayIndex(current)
             check(targetIndex != null && (targetIndex in current.selected || completedPlayFile(current, targetIndex) != null)) {
-                "This file was not selected for download."
+                "Este archivo no fue seleccionado para descargar."
             }
             if (fromStart) {
                 patch(current.key) { e -> e.copy(files = e.files.map { if (it.index == targetIndex) it.copy(playbackPositionMs = 0) else it }) }
@@ -1852,7 +2266,7 @@ class LibrarySession(
                 return content
             }
             if (!current.directPlay && current.files.none { it.index in current.selected && it.uri != null }) {
-                error("Start this download before playing.")
+                error("Inicia esta descarga antes de reproducir.")
             }
             // Refuse before restore. Starting a dropped session and then
             // showing the battery or network message left that session
@@ -1866,7 +2280,7 @@ class LibrarySession(
                 restoreEntry(current, startPaused = false, commandGeneration = nextGen)
                 current = _ui.value.library.find { it.key == entry.key } ?: current
             }
-            val id = current.engineId ?: error(current.error ?: "Could not start this torrent.")
+            val id = current.engineId ?: error(current.error ?: "No se pudo iniciar este torrent.")
             // The engine refuses unfinished files while torrent data is paused.
             playbackDataBlock(_ui.value.batteryPaused, _ui.value.networkAllowed, _ui.value.networkReason)?.let { error(it) }
             val status = withContext(io) { client.torrent(id) }
@@ -1874,7 +2288,7 @@ class LibrarySession(
             if (status.checking) {
                 persist()
                 syncService()
-                _ui.update { it.copy(message = "Checking saved data. Play will be available when the check finishes.") }
+                _ui.update { it.copy(message = "Verificando datos guardados. Podrás reproducir cuando termine la verificación.") }
                 return null
             }
             if (status.paused || current.paused) {
@@ -2140,15 +2554,15 @@ class LibrarySession(
                         engineId = null,
                         paused = true,
                         status = null,
-                        error = "Downloaded files were deleted.",
+                        error = "Se borraron los archivos descargados.",
                     )
                 } catch (_: Throwable) {
                     entry.copy(
-                        error = "Could not delete some files. Check folder access or delete them from your file manager.",
+                        error = "No se pudieron borrar algunos archivos. Revisa el acceso a la carpeta o bórralos desde tu gestor de archivos.",
                     )
                 }
             }
-            _ui.update { it.copy(library = next, clearAllConfirm = false, message = "Downloaded files were removed.") }
+            _ui.update { it.copy(library = next, clearAllConfirm = false, message = "Se borraron los archivos descargados.") }
             persist()
             refreshStorageStats()
             syncService()
@@ -2175,9 +2589,9 @@ class LibrarySession(
                 }
                 _ui.update {
                     val msg = if (reclaimedNative > 0L) {
-                        "Cache cleared: ${formatBytes(reclaimedNative)} reclaimed."
+                        "Caché limpiada: ${formatBytes(reclaimedNative)} liberados."
                     } else {
-                        "Temporary files were removed."
+                        "Se borraron los archivos temporales."
                     }
                     it.copy(message = msg, error = null)
                 }
@@ -2244,7 +2658,7 @@ class LibrarySession(
 
             if (failedCount > 0) {
                 _ui.update {
-                    it.copy(error = "Could not pause $failedCount download(s). Check connection and retry.")
+                    it.copy(error = "No se pudieron pausar $failedCount descarga(s). Revisa tu conexión e inténtalo de nuevo.")
                 }
             }
             persist()
@@ -2349,7 +2763,7 @@ class LibrarySession(
                 if (stopped.size != targets.size) {
                     serviceSuppressed = false
                     settings.edit().putBoolean("serviceSuppressed", false).apply()
-                    _ui.update { it.copy(error = "Some transfers could not be stopped. Please retry.") }
+                    _ui.update { it.copy(error = "No se pudieron detener algunas transferencias. Inténtalo de nuevo.") }
                     syncService(force = true)
                     return@withLock
                 }
@@ -2445,7 +2859,7 @@ class LibrarySession(
                     isShuttingDown.set(false)
                     serviceSuppressed = false
                     settings.edit().putBoolean("serviceSuppressed", false).apply()
-                    _ui.update { it.copy(error = "Some transfers could not be stopped. Retry Shutdown.") }
+                    _ui.update { it.copy(error = "No se pudieron detener algunas transferencias. Reintenta cerrar.") }
                     eventJob?.cancel()
                     eventJob = scope.launch { eventLoop() }
                     syncService()
@@ -2487,7 +2901,7 @@ class LibrarySession(
      * source and raw torrent bytes to add, or null when the draft was replaced or it failed.
      */
     private suspend fun fetchLinkedTorrent(link: String, generation: Long): Pair<String, ByteArray?>? {
-        _ui.update { it.copy(sourceStatus = "Downloading torrent file…", error = null) }
+        _ui.update { it.copy(sourceStatus = "Descargando archivo torrent…", error = null) }
         try {
             val fetched = withContext(io) {
                 fetchTorrentLink(link, "CiniTo/${BuildConfig.VERSION_NAME}")
@@ -2505,11 +2919,11 @@ class LibrarySession(
             if (t is CancellationException) throw t
             if (generation != draftGeneration) return null
             val message = when (t) {
-                is java.net.UnknownHostException -> "Cannot reach this site. Check the link and your connection."
-                is java.net.SocketTimeoutException -> "The site took too long to send the torrent file. Try again."
-                is javax.net.ssl.SSLException -> "This site has no secure (https) connection, so the torrent file was not downloaded. Download the .torrent in your browser and open it here."
-                is java.io.IOException -> "Could not download the torrent file. Check your connection and try again."
-                else -> t.message ?: "Could not download the torrent file."
+                is java.net.UnknownHostException -> "No se puede acceder a este sitio. Revisa el enlace y tu conexión."
+                is java.net.SocketTimeoutException -> "El sitio tardó demasiado en enviar el archivo torrent. Inténtalo de nuevo."
+                is javax.net.ssl.SSLException -> "Este sitio no tiene conexión segura (https), por lo que no se descargó el archivo torrent. Descarga el .torrent en tu navegador y ábrelo aquí."
+                is java.io.IOException -> "No se pudo descargar el archivo torrent. Revisa tu conexión e inténtalo de nuevo."
+                else -> t.message ?: "No se pudo descargar el archivo torrent."
             }
             _ui.update { it.copy(error = message) }
             return null
@@ -2773,8 +3187,8 @@ class LibrarySession(
         }
         val peers = last?.numPeers ?: 0
         error(
-            if (peers == 0) "No peers found. The torrent may have no seeds right now. Try again later."
-            else "Timed out waiting for torrent metadata. Check your connection or try again.",
+            if (peers == 0) "No se encontraron pares. Es posible que el torrent no tenga semillas ahora. Inténtalo más tarde."
+            else "Se agotó el tiempo esperando los metadatos del torrent. Revisa tu conexión o inténtalo de nuevo.",
         )
     }
 
@@ -2860,7 +3274,7 @@ class LibrarySession(
                 val live = _ui.value.library.find { it.key == entry.key } ?: return@launch
                 if (live.engineId != entry.engineId || live.metadataReady || live.isDeleting || live.paused) return@launch
                 val selected = if (live.autoSelect) defaultVideoSelection(torrent.files) else live.selected
-                if (selected.isEmpty()) throw IllegalStateException("The torrent contains no downloadable files.")
+                if (selected.isEmpty()) throw IllegalStateException("El torrent no contiene archivos descargables.")
                 val metadata = withContext(io) { runCatching { client.metadata(entry.engineId!!) }.getOrDefault("") }
                 val skeleton = live.copy(
                     metadata = metadata,
@@ -2877,7 +3291,7 @@ class LibrarySession(
                 val free = withContext(io) { storage.freeBytes }
                 val needed = selected.sumOf { index -> skeleton.files.first { it.index == index }.length }
                 check(needed <= free) {
-                    "Not enough storage. This download needs ${formatBytes(needed)}; ${formatBytes(free)} is available."
+                    "Espacio insuficiente. Esta descarga requiere ${formatBytes(needed)}; hay ${formatBytes(free)} disponible."
                 }
                 val createdResult = withContext(io) { storage.createFiles(skeleton, storage.folder) }
                 created = createdResult.files
@@ -2961,7 +3375,7 @@ class LibrarySession(
         val expectedGen = commandGeneration ?: current.generation
         if (commandGeneration != null && current.generation != commandGeneration) return
         if (shutdownInProgress()) {
-            failRestore(current.key, expectedGen, "Transfers were stopped. Try Resume again.")
+            failRestore(current.key, expectedGen, "Las transferencias se detuvieron. Intenta Reanudar de nuevo.")
             return
         }
         val validationError = restoreValidationError(current)
@@ -2972,7 +3386,7 @@ class LibrarySession(
         val hasAnyUri = current.files.any { it.uri != null }
         if (!current.directPlay && !hasAnyUri && (current.metadataReady || current.files.isNotEmpty())) {
             if (Build.VERSION.SDK_INT < 29) {
-                failRestore(current.key, expectedGen, "Torrent Player needs Android 10 or newer to save into Downloads.")
+                failRestore(current.key, expectedGen, "Se requiere Android 10 o superior para guardar en Descargas.")
                 return
             }
             val needed = current.files.filter { it.index in current.selected }.sumOf { it.length }
@@ -2981,14 +3395,14 @@ class LibrarySession(
                 failRestore(
                     current.key,
                     expectedGen,
-                    "Not enough storage. This download needs ${formatBytes(needed)}; ${formatBytes(free)} is available.",
+                    "Espacio insuficiente. Esta descarga requiere ${formatBytes(needed)}; hay ${formatBytes(free)} disponible.",
                 )
                 return
             }
         }
         if (!_ui.value.engineReady) waitForEngine()
         if (!_ui.value.engineReady) {
-            failRestore(current.key, expectedGen, "The download engine is not running. Close Torrent Player and open it again.")
+            failRestore(current.key, expectedGen, "El motor de descargas no está activo. Cierra CiniTo y ábrelo de nuevo.")
             return
         }
         var addedId: String? = null
@@ -3068,7 +3482,7 @@ class LibrarySession(
                 createdFiles?.let { runCatching { withContext(io) { storage.deleteFiles(it) } } }
                 withContext(io + NonCancellable) { client.remove(added.id, false) }
                 if (latest.isDeleting || latest.generation != expectedGen) return
-                failRestore(current.key, expectedGen, "Transfers were stopped. Try Resume again.")
+                failRestore(current.key, expectedGen, "Las transferencias se detuvieron. Intenta Reanudar de nuevo.")
                 return
             }
             if (!current.directPlay && !hasAnyUri) {
@@ -3096,7 +3510,7 @@ class LibrarySession(
             createdFiles?.let { runCatching { withContext(io) { storage.deleteFiles(it) } } }
             addedId?.let { id -> withContext(io + NonCancellable) { runCatching { client.remove(id, false) } } }
             if (t is CancellationException) {
-                failRestore(current.key, expectedGen, "Could not resume this download.")
+                failRestore(current.key, expectedGen, "No se pudo reanudar esta descarga.")
                 throw t
             }
             failRestore(current.key, expectedGen, readableError(t), retryable = isTransientRestoreFailure(t))
@@ -3133,7 +3547,7 @@ class LibrarySession(
         retryStates[key] = directive.state
         patch(key) { entry ->
             if (entry.generation == directive.state.episode.generation && !entry.isDeleting) {
-                entry.copy(transferStage = TransferStage.RETRYING, transferReason = "Will retry shortly")
+                entry.copy(transferStage = TransferStage.RETRYING, transferReason = "Reintentará en breve")
             } else entry
         }
         retryJobs[key] = scope.launch {
@@ -3416,7 +3830,7 @@ class LibrarySession(
                 withContext(io) { storage.save(snapshot) }
             } catch (t: Exception) {
                 if (t is CancellationException) throw t
-                _ui.update { it.copy(loadWarning = "Could not save download changes. Free some storage before closing the app.") }
+                _ui.update { it.copy(loadWarning = "No se pudieron guardar los cambios de descargas. Libera algo de espacio antes de cerrar la app.") }
             }
         }
     }
@@ -3533,14 +3947,14 @@ class LibrarySession(
         val ready = withContext(io) { engineHost.awaitReady() }
         val stats = if (ready) runCatching { withContext(io) { client.stats() } }.getOrNull() else null
         if (stats != null) {
-            _ui.update { it.copy(engineReady = true, statusLine = "Ready", listenPort = stats.listenPort) }
+            _ui.update { it.copy(engineReady = true, statusLine = "Listo", listenPort = stats.listenPort) }
             return
         }
         _ui.update {
             it.copy(
                 engineReady = false,
-                error = "The download engine is not running. Close Torrent Player and open it again.",
-                statusLine = "Engine down",
+                error = "El motor de descargas no está activo. Cierra CiniTo y ábrelo de nuevo.",
+                statusLine = "Motor inactivo",
             )
         }
     }
@@ -3565,7 +3979,7 @@ internal fun nextVideoAfter(entry: DownloadEntry, ended: SavedFile): SavedFile? 
         }
         .minWithOrNull(order)
         ?: return null
-    if (next.playbackDurationMs > 0L && next.playbackPositionMs >= next.playbackDurationMs - 3_000L) return null
+    if (next.completedAt > 0L) return null
     return next
 }
 

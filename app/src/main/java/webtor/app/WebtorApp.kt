@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.net.ConnectivityManager
 import android.util.Log
+import android.view.accessibility.AccessibilityManager
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
@@ -35,7 +36,12 @@ import java.lang.ref.WeakReference
 
 class WebtorApp : Application(), SingletonImageLoader.Factory {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    val playbackLeases = PlaybackLeases { if (::session.isInitialized) session.refreshTransferNotification() }
+    val playbackLeases: PlaybackLeases = PlaybackLeases {
+        if (::session.isInitialized) {
+            session.refreshTransferNotification()
+            session.onPlaybackLeasesChanged(playbackLeases.activeKeys())
+        }
+    }
     val httpPlaybackLease = HttpPlaybackLease(playbackLeases)
     private var networkMonitor: NetworkMonitor? = null
 
@@ -164,6 +170,11 @@ class WebtorApp : Application(), SingletonImageLoader.Factory {
         engine = EngineHost(this)
         engineClient = EngineClient(engine)
         session = LibrarySession(this, engineClient, engine)
+        session.exitGraceMsProvider = {
+            val touchExploration = getSystemService(AccessibilityManager::class.java)
+                ?.isTouchExplorationEnabled == true
+            exitGraceMs(touchExploration)
+        }
         if (!initialPrefs.allowMobileData && session.ui.value.networkPolicy == TransferNetworkPolicy.ANY) {
             session.setNetworkPolicy(TransferNetworkPolicy.WIFI_ONLY)
         } else if (initialPrefs.allowMobileData && session.ui.value.networkPolicy == TransferNetworkPolicy.WIFI_ONLY) {
