@@ -40,9 +40,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.cinito.online.R
+import org.cinito.online.ui.theme.CinemaSizes
+import org.cinito.online.ui.theme.CinemaSpacing
 import webtor.core.TorrentFile
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -72,10 +76,17 @@ fun PrepareScreen(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text("Elegir archivos", style = MaterialTheme.typography.titleLarge) },
+                title = {
+                    Text(
+                        stringResource(R.string.prepare_choose_files),
+                        style = MaterialTheme.typography.titleLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onCancel) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Volver")
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.a11y_back))
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -93,9 +104,18 @@ fun PrepareScreen(
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(horizontal = CinemaSpacing.screen, vertical = CinemaSpacing.sm),
+                    verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                 ) {
+                    if (storageKnown) {
+                        Text(
+                            stringResource(R.string.prepare_free_space, formatBytes(freeBytes)),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     if (insufficientSpace) {
                         Text(
                             "No hay espacio suficiente para descargar ${formatBytes(selectedSize)}.",
@@ -104,20 +124,37 @@ fun PrepareScreen(
                         )
                     }
                     draft.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                    val downloadLabel = if (selectedSize > 0L) {
+                        stringResource(R.string.prepare_download_size, formatBytes(selectedSize))
+                    } else {
+                        stringResource(R.string.prepare_download_to_phone)
+                    }
                     Button(
                         onClick = if (directPlayDefault) onDirectPlay else onStart,
                         enabled = canStart,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 48.dp),
+                            .heightIn(min = CinemaSizes.buttonPrimary),
                     ) {
-                        Text(if (directPlayDefault) "Reproducir ahora (sin guardar)" else "Descargar en el teléfono", maxLines = 1)
+                        Text(
+                            if (directPlayDefault) stringResource(R.string.prepare_play) else downloadLabel,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     OutlinedButton(
                         onClick = if (directPlayDefault) onStart else onDirectPlay,
                         enabled = canChoose && (!directPlayDefault || !insufficientSpace),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text(if (directPlayDefault) "Descargar en el teléfono" else "Reproducir ahora (sin guardar)") }
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = CinemaSizes.buttonPrimary),
+                    ) {
+                        Text(
+                            if (directPlayDefault) downloadLabel else stringResource(R.string.prepare_play),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         },
@@ -151,19 +188,19 @@ fun PrepareScreen(
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs)) {
                                 Button(
                                     onClick = onRetry ?: onCancel,
-                                    modifier = Modifier.weight(1f).height(44.dp),
+                                    modifier = Modifier.weight(1f).heightIn(min = CinemaSizes.buttonPrimary),
                                 ) {
-                                    Text("Reintentar")
+                                    Text(stringResource(R.string.release_retry), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 if (onRetry != null) {
                                     OutlinedButton(
                                         onClick = onCancel,
-                                        modifier = Modifier.weight(1f).height(44.dp),
+                                        modifier = Modifier.weight(1f).heightIn(min = CinemaSizes.buttonPrimary),
                                     ) {
-                                        Text("Volver")
+                                        Text(stringResource(R.string.a11y_back), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                             }
@@ -189,15 +226,19 @@ fun PrepareScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+            contentPadding = PaddingValues(horizontal = CinemaSpacing.screen, vertical = CinemaSpacing.xs),
         ) {
             item { DraftVideoPreview(draft) }
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(torrent.name ?: "Torrent", style = MaterialTheme.typography.titleLarge)
+                Column(verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs)) {
                     Text(
-                        "${draft.selected.size} de ${torrent.files.size} archivos seleccionados · ${formatBytes(selectedSize)}" +
-                            if (storageKnown) " · ${formatBytes(freeBytes)} libres" else "",
+                        torrent.name ?: "Torrent",
+                        style = MaterialTheme.typography.titleLarge,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "${draft.selected.size} de ${torrent.files.size} archivos seleccionados · ${formatBytes(selectedSize)}",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -252,29 +293,35 @@ private fun FileRow(
     Row(
         Modifier
             .fillMaxWidth()
-            .heightIn(min = 56.dp)
+            .heightIn(min = CinemaSizes.rowTwoLine)
             .toggleable(value = checked, role = Role.Checkbox, onValueChange = { onToggle() })
-            .padding(vertical = 8.dp),
+            .padding(vertical = CinemaSpacing.xs),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
     ) {
         Checkbox(checked = checked, onCheckedChange = null)
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(CinemaSpacing.hair)) {
             Text(
                 file.path.ifBlank { file.name },
-                maxLines = 3,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.bodyMedium,
             )
             Text(
-                formatBytes(file.length),
+                "${detailTypeLabel(file.name, file.path)} · ${formatBytes(file.length)}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         if (onPlayFile != null) {
-            IconButton(onClick = onPlayFile, enabled = playEnabled) {
-                Icon(Icons.Default.PlayArrow, contentDescription = "Reproducir")
+            IconButton(
+                onClick = onPlayFile,
+                enabled = playEnabled,
+                modifier = Modifier.size(CinemaSizes.touchMin),
+            ) {
+                Icon(Icons.Default.PlayArrow, contentDescription = stringResource(R.string.prepare_play))
             }
         }
     }

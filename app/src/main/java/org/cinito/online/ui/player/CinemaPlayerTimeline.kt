@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -54,6 +55,9 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import org.cinito.online.player.CinemaPlayerUiLogic
 import org.cinito.online.ui.theme.CinemaColors
+import org.cinito.online.ui.theme.CinemaRadius
+import org.cinito.online.ui.theme.CinemaSizes
+import org.cinito.online.ui.theme.CinemaSpacing
 import org.cinito.online.ui.theme.tabular
 import webtor.app.playbackTime
 import kotlin.math.abs
@@ -116,13 +120,13 @@ fun CinemaPlayerTimeline(
     Row(
         modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
     ) {
         Text(
             text = playbackTime(displayPos),
             style = MaterialTheme.typography.labelMedium.tabular(),
             color = if (isScrubbing) CinemaColors.Primary else CinemaColors.TextPrimary,
-            modifier = Modifier.defaultMinSize(minWidth = 38.dp),
+            modifier = Modifier.widthIn(min = CinemaSizes.timelineTimeMinWidth),
         )
 
         Box(
@@ -279,15 +283,15 @@ fun CinemaPlayerTimeline(
         }
         Box(
             modifier = Modifier
-                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                .clip(RoundedCornerShape(8.dp))
+                .defaultMinSize(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin)
+                .clip(RoundedCornerShape(CinemaRadius.sm))
                 .clickable(
                     enabled = safeDuration > 0L,
                     role = Role.Button,
                     onClickLabel = "Alternar tiempo restante",
                     onClick = { showRemaining = !showRemaining },
                 )
-                .padding(horizontal = 4.dp),
+                .padding(horizontal = CinemaSpacing.xxs),
             contentAlignment = Alignment.CenterEnd,
         ) {
             Text(

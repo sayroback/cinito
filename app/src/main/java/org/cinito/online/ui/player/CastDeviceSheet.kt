@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -87,6 +89,8 @@ import org.cinito.online.cast.CastSubtitleKind
 import org.cinito.online.cast.CastVendor
 import org.cinito.online.cast.WebOsCastMode
 import org.cinito.online.ui.theme.CinemaColors
+import org.cinito.online.ui.theme.CinemaSizes
+import org.cinito.online.ui.theme.CinemaSpacing
 import org.cinito.online.ui.theme.tabular
 import webtor.app.playbackTime
 
@@ -102,69 +106,85 @@ fun CastTopBarActionButton(
         val devName = castState.connectedDevice?.name ?: "TV"
         val tint = if (castState.hasActiveMedia) CinemaColors.Secondary else CinemaColors.PrimarySoft
         if (compact && !overHeroScrim) {
-            Surface(
+            Box(
                 modifier = modifier
-                    .size(38.dp)
-                    .clip(RoundedCornerShape(19.dp))
+                    .size(CinemaSizes.touchMin)
+                    .clip(RoundedCornerShape(24.dp))
                     .clickable(role = Role.Button, onClick = onClick),
-                shape = RoundedCornerShape(19.dp),
-                color = CinemaColors.PrimaryMuted,
-                border = BorderStroke(1.dp, tint.copy(alpha = 0.65f)),
+                contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    imageVector = Icons.Default.CastConnected,
-                    contentDescription = "Conectado a $devName",
-                    tint = tint,
-                    modifier = Modifier.padding(10.dp).size(18.dp),
-                )
-            }
-        } else {
-            Surface(
-                modifier = modifier
-                    .clip(RoundedCornerShape(18.dp))
-                    .clickable(role = Role.Button, onClick = onClick),
-                shape = RoundedCornerShape(18.dp),
-                color = if (overHeroScrim) Color.Black.copy(alpha = 0.68f) else CinemaColors.PrimaryMuted,
-                border = BorderStroke(1.dp, tint.copy(alpha = 0.55f)),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                Surface(
+                    modifier = Modifier.size(38.dp),
+                    shape = RoundedCornerShape(19.dp),
+                    color = CinemaColors.PrimaryMuted,
+                    border = BorderStroke(1.dp, tint.copy(alpha = 0.65f)),
                 ) {
                     Icon(
                         imageVector = Icons.Default.CastConnected,
                         contentDescription = "Conectado a $devName",
                         tint = tint,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.padding(10.dp).size(18.dp),
                     )
-                    Text(
-                        text = devName,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.White,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 112.dp),
-                    )
+                }
+            }
+        } else {
+            Box(
+                modifier = modifier
+                    .heightIn(min = CinemaSizes.touchMin)
+                    .clip(RoundedCornerShape(24.dp))
+                    .clickable(role = Role.Button, onClick = onClick),
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = if (overHeroScrim) Color.Black.copy(alpha = 0.68f) else CinemaColors.PrimaryMuted,
+                    border = BorderStroke(1.dp, tint.copy(alpha = 0.55f)),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CastConnected,
+                            contentDescription = "Conectado a $devName",
+                            tint = tint,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = devName,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 112.dp),
+                        )
+                    }
                 }
             }
         }
     } else if (overHeroScrim) {
-        Surface(
+        Box(
             modifier = modifier
-                .size(44.dp)
-                .clip(RoundedCornerShape(22.dp))
+                .size(CinemaSizes.touchMin)
+                .clip(RoundedCornerShape(24.dp))
                 .clickable(role = Role.Button, onClick = onClick),
-            shape = RoundedCornerShape(22.dp),
-            color = Color.Black.copy(alpha = 0.56f),
+            contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = Icons.Default.Cast,
-                contentDescription = "Conectar a TV",
-                tint = Color.White,
-                modifier = Modifier.padding(10.dp),
-            )
+            Surface(
+                modifier = Modifier.size(40.dp),
+                shape = RoundedCornerShape(20.dp),
+                color = Color.Black.copy(alpha = 0.56f),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Cast,
+                    contentDescription = "Conectar a TV",
+                    tint = Color.White,
+                    modifier = Modifier.padding(10.dp),
+                )
+            }
         }
     } else {
         IconButton(onClick = onClick, modifier = modifier) {
@@ -494,7 +514,7 @@ fun CastDeviceSheetContent(
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             IconButton(
                                 onClick = { onToggleMute(!castState.isMuted) },
-                                modifier = Modifier.size(36.dp),
+                                modifier = Modifier.size(CinemaSizes.touchMin),
                             ) {
                                 Icon(
                                     imageVector = if (castState.isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
@@ -803,7 +823,7 @@ fun CastMiniControlBar(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .padding(horizontal = CinemaSpacing.sm, vertical = CinemaSpacing.xs)
             .clip(RoundedCornerShape(14.dp))
             .clickable(role = Role.Button, onClick = onOpenRemote),
         shape = RoundedCornerShape(14.dp),
@@ -813,76 +833,101 @@ fun CastMiniControlBar(
             color = if (isPlayingOrLoading) CinemaColors.Secondary.copy(alpha = 0.5f) else CinemaColors.Primary.copy(alpha = 0.55f),
         ),
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Default.CastConnected,
-                contentDescription = null,
-                tint = if (isPlayingOrLoading) CinemaColors.Secondary else CinemaColors.PrimarySoft,
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (isPlayingOrLoading) {
-                        castState.mediaTitle.ifBlank { dev.name }
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = CinemaSpacing.sm, vertical = CinemaSpacing.xs),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.CastConnected,
+                    contentDescription = null,
+                    tint = if (isPlayingOrLoading) CinemaColors.Secondary else CinemaColors.PrimarySoft,
+                )
+                Spacer(Modifier.width(CinemaSpacing.sm))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isPlayingOrLoading) {
+                            castState.mediaTitle.ifBlank { dev.name }
+                        } else {
+                            "Conectado a ${dev.name}"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = CinemaColors.TextPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val statusSubtitle = if (isPlayingOrLoading) {
+                        val label = castState.activeModeLabel ?: dev.name
+                        val timeText = if (castState.durationMs > 0L) {
+                            "${playbackTime(castState.positionMs)} / ${playbackTime(castState.durationMs)}"
+                        } else {
+                            playbackTime(castState.positionMs)
+                        }
+                        "$label · $timeText"
+                    } else if (castState.isConnectingDevice) {
+                        "Estableciendo conexión con ${dev.name}…"
                     } else {
-                        "Conectado a ${dev.name}"
-                    },
-                    style = MaterialTheme.typography.titleMedium,
-                    color = CinemaColors.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val statusSubtitle = if (isPlayingOrLoading) {
-                    val label = castState.activeModeLabel ?: dev.name
-                    "$label · ${playbackTime(castState.positionMs)}"
-                } else if (castState.isConnectingDevice) {
-                    "Estableciendo conexión con ${dev.name}…"
-                } else {
-                    "Modo TV activo · Toca cualquier video para enviar"
-                }
-                Text(
-                    text = statusSubtitle,
-                    style = MaterialTheme.typography.bodySmall.tabular(),
-                    color = if (isPlayingOrLoading) CinemaColors.Secondary else CinemaColors.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (isPlayingOrLoading) {
-                IconButton(
-                    onClick = onTogglePlayPause,
-                    modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp),
-                ) {
-                    Icon(
-                        imageVector = if (castState.status == CastPlaybackStatus.Playing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = "Pausar / Reanudar",
-                        tint = CinemaColors.TextPrimary,
+                        "Modo TV activo · Toca cualquier video para enviar"
+                    }
+                    Text(
+                        text = statusSubtitle,
+                        style = MaterialTheme.typography.bodySmall.tabular(),
+                        color = if (isPlayingOrLoading) CinemaColors.Secondary else CinemaColors.TextSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (castState.hasNextEpisode && onNextEpisode != null) {
+                if (isPlayingOrLoading) {
+                    Spacer(Modifier.width(CinemaSpacing.xs))
                     IconButton(
-                        onClick = onNextEpisode,
-                        modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp),
+                        onClick = onTogglePlayPause,
+                        modifier = Modifier.defaultMinSize(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin),
                     ) {
                         Icon(
-                            imageVector = Icons.Default.SkipNext,
-                            contentDescription = "Siguiente episodio",
+                            imageVector = if (castState.status == CastPlaybackStatus.Playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = "Pausar / Reanudar",
                             tint = CinemaColors.TextPrimary,
                         )
                     }
+                    if (castState.hasNextEpisode && onNextEpisode != null) {
+                        IconButton(
+                            onClick = onNextEpisode,
+                            modifier = Modifier.defaultMinSize(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.SkipNext,
+                                contentDescription = "Siguiente episodio",
+                                tint = CinemaColors.TextPrimary,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.width(CinemaSpacing.md))
+                IconButton(
+                    onClick = onStopCasting,
+                    modifier = Modifier.defaultMinSize(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = if (isPlayingOrLoading) "Detener video" else "Desconectar TV",
+                        tint = CinemaColors.TextSecondary,
+                    )
                 }
             }
-            IconButton(
-                onClick = onStopCasting,
-                modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = if (isPlayingOrLoading) "Detener video" else "Desconectar TV",
-                    tint = CinemaColors.TextSecondary,
+            if (isPlayingOrLoading && castState.durationMs > 0L) {
+                val progress = (castState.positionMs.toFloat() / castState.durationMs.toFloat()).coerceIn(0f, 1f)
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(CinemaSpacing.hair)
+                        .semantics { stateDescription = "${(progress * 100).toInt()} por ciento" },
+                    color = CinemaColors.Secondary,
+                    trackColor = CinemaColors.SurfaceElevated,
                 )
             }
         }

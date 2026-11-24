@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -80,6 +81,7 @@ import org.cinito.online.ui.explore.isResultInLibrary
 import org.cinito.online.ui.theme.CinemaColors
 import org.cinito.online.ui.theme.CinemaCompactPill
 import org.cinito.online.ui.theme.CinemaCompactSearchField
+import org.cinito.online.ui.theme.CinemaSpacing
 import org.cinito.online.ui.theme.tabular
 import webtor.app.DownloadEntry
 import java.util.Locale
@@ -233,7 +235,7 @@ fun SearchScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 18.dp, end = 10.dp, top = 12.dp, bottom = 6.dp),
+                .padding(start = CinemaSpacing.screen, end = 10.dp, top = 12.dp, bottom = 6.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -432,7 +434,7 @@ fun SearchScreen(
                 text = "Idioma: Todos en +18",
                 style = MaterialTheme.typography.labelSmall,
                 color = CinemaColors.TextSecondary,
-                modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 6.dp),
+                modifier = Modifier.padding(start = CinemaSpacing.screen, end = CinemaSpacing.screen, bottom = 6.dp),
             )
         }
         if (hiddenDeadCount > 0 || !state.hideDeadResults) {
@@ -472,7 +474,7 @@ fun SearchScreen(
                     text = "Búsqueda bilingüe · ${parts.joinToString(" · ")}",
                     style = MaterialTheme.typography.labelMedium,
                     color = CinemaColors.Primary,
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp),
+                    modifier = Modifier.padding(horizontal = CinemaSpacing.screen, vertical = 2.dp),
                 )
             }
         }
@@ -591,7 +593,7 @@ fun SearchScreen(
                             )
                             OutlinedButton(
                                 onClick = onOpenMagnetSheet,
-                                modifier = Modifier.fillMaxWidth().height(44.dp),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                             ) {
                                 Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
@@ -609,15 +611,15 @@ fun SearchScreen(
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp),
+                    .heightIn(min = 48.dp),
                 color = CinemaColors.Surface,
             ) {
-                Column(modifier = Modifier.fillMaxSize()) {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(1f)
-                            .padding(horizontal = 16.dp),
+                            .heightIn(min = 46.dp)
+                            .padding(horizontal = CinemaSpacing.screen, vertical = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {

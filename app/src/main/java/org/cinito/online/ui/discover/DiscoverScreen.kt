@@ -83,6 +83,7 @@ import org.cinito.online.ui.player.CastTopBarActionButton
 import org.cinito.online.ui.theme.CinemaColors
 import org.cinito.online.ui.theme.CinemaCompactPill
 import org.cinito.online.ui.theme.CinemaCompactSearchField
+import org.cinito.online.ui.theme.CinemaSpacing
 import org.cinito.online.ui.theme.tabular
 import webtor.app.DownloadEntry
 
@@ -520,7 +521,7 @@ fun DiscoverScreen(
                         }
                         OutlinedButton(
                             onClick = { onFallbackDirectSearch(state.submittedCatalogQuery, fallbackCategory) },
-                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp).height(46.dp),
+                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp).heightIn(min = 46.dp),
                         ) {
                             Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
@@ -561,7 +562,7 @@ private fun DiscoverHeaderBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 16.dp, end = 10.dp, top = 10.dp, bottom = 6.dp),
+            .padding(start = CinemaSpacing.screen, end = 10.dp, top = 10.dp, bottom = 6.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -760,7 +761,7 @@ private fun DisabledMetadataState(onOpenSettings: () -> Unit) {
                 Button(
                     onClick = onOpenSettings,
                     colors = ButtonDefaults.buttonColors(containerColor = CinemaColors.Primary, contentColor = Color.White),
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                 ) {
                     Text("Ir a Ajustes de Privacidad")
                 }
@@ -829,7 +830,7 @@ private fun EmptyCatalogSearchState(
                 Button(
                     onClick = onFallbackDirectSearch,
                     colors = ButtonDefaults.buttonColors(containerColor = CinemaColors.Primary, contentColor = Color.White),
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                 ) {
                     Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))

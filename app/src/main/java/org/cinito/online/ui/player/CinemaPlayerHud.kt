@@ -2,6 +2,7 @@ package org.cinito.online.ui.player
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -35,6 +36,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -43,10 +45,11 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Brightness6
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CastConnected
-import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
@@ -55,6 +58,7 @@ import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
@@ -63,9 +67,12 @@ import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -75,17 +82,30 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import org.cinito.online.R
 import org.cinito.online.player.CinemaPlayerState
 import org.cinito.online.player.CinemaPlayerUiLogic
 import org.cinito.online.player.FormattedPlayerMedia
@@ -93,6 +113,9 @@ import org.cinito.online.player.NextEpisodePromptMode
 import org.cinito.online.player.P2pBufferingStatus
 import org.cinito.online.player.PlayerAspectMode
 import org.cinito.online.ui.theme.CinemaColors
+import org.cinito.online.ui.theme.CinemaRadius
+import org.cinito.online.ui.theme.CinemaSizes
+import org.cinito.online.ui.theme.CinemaSpacing
 import org.cinito.online.ui.theme.tabular
 import kotlin.math.abs
 
@@ -123,9 +146,27 @@ fun PlayerTopBar(
     onBack: () -> Unit,
     onOpenCast: () -> Unit,
     onRequestPip: () -> Unit,
-    onToggleOrientation: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onToggleOrientation: () -> Unit = {},
     modifier: Modifier = Modifier,
+    isInMyList: Boolean = false,
+    onToggleMyList: (() -> Unit)? = null,
+    downloadProgressPercent: Int? = null,
+    onOpenSheet: ((PlayerSheet) -> Unit)? = null,
+    onLock: (() -> Unit)? = null,
 ) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val haptic = LocalHapticFeedback.current
+    val bookmarkScale = remember { Animatable(1f) }
+    var previousInMyList by remember { mutableStateOf(isInMyList) }
+    LaunchedEffect(isInMyList) {
+        if (isInMyList != previousInMyList) {
+            previousInMyList = isInMyList
+            bookmarkScale.snapTo(1f)
+            bookmarkScale.animateTo(1.2f, tween(durationMillis = 100))
+            bookmarkScale.animateTo(1f, tween(durationMillis = 100))
+        }
+    }
+
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -135,19 +176,23 @@ fun PlayerTopBar(
                 ),
             )
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .padding(horizontal = CinemaSpacing.xs, vertical = CinemaSpacing.xxs),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconButton(
             onClick = onBack,
-            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+            modifier = Modifier.defaultMinSize(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin),
         ) {
-            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Volver", tint = CinemaColors.TextPrimary)
+            Icon(
+                Icons.AutoMirrored.Filled.ArrowBack,
+                contentDescription = stringResource(R.string.a11y_back),
+                tint = CinemaColors.TextPrimary,
+            )
         }
 
         Column(
-            modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier.weight(1f).padding(horizontal = CinemaSpacing.xxs),
+            verticalArrangement = Arrangement.spacedBy(CinemaSpacing.hair),
         ) {
             Text(
                 text = formattedTitle.primaryTitle,
@@ -160,7 +205,7 @@ fun PlayerTopBar(
             if (subtitle != null || p2pTelemetryLabel != null) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                 ) {
                     if (subtitle != null) {
                         Text(
@@ -169,7 +214,6 @@ fun PlayerTopBar(
                             color = CinemaColors.TextSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
                         )
                     }
                     if (p2pTelemetryLabel != null) {
@@ -179,70 +223,50 @@ fun PlayerTopBar(
                             color = CinemaColors.TextSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                     }
                 }
             }
         }
 
-        if (onSaveToLibrary != null) {
-            Surface(
-                onClick = onSaveToLibrary,
-                shape = RoundedCornerShape(18.dp),
-                color = CinemaColors.PrimaryMuted,
-                border = BorderStroke(1.dp, CinemaColors.Primary.copy(alpha = 0.55f)),
-                modifier = Modifier.padding(end = 4.dp),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.CloudDownload,
-                        contentDescription = "Descargar en Biblioteca",
-                        tint = CinemaColors.PrimarySoft,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = "Descargar",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = CinemaColors.TextPrimary,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
+        if (onToggleMyList != null) {
+            val myListLabel = stringResource(R.string.a11y_my_list_toggle)
+            val myListState = if (isInMyList) {
+                stringResource(R.string.a11y_my_list_added)
+            } else {
+                stringResource(R.string.a11y_my_list_not_added)
             }
-        } else if (isSavedInLibrary) {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = CinemaColors.Secondary.copy(alpha = 0.18f),
-                border = BorderStroke(1.dp, CinemaColors.Secondary.copy(alpha = 0.45f)),
-                modifier = Modifier.padding(end = 4.dp),
+            Box(
+                modifier = Modifier
+                    .defaultMinSize(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin)
+                    .clip(CircleShape)
+                    .toggleable(
+                        value = isInMyList,
+                        role = Role.Switch,
+                        onValueChange = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onToggleMyList()
+                        },
+                    )
+                    .semantics {
+                        contentDescription = myListLabel
+                        stateDescription = myListState
+                    },
+                contentAlignment = Alignment.Center,
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.CheckCircle,
-                        contentDescription = "Guardado en Biblioteca",
-                        tint = CinemaColors.Secondary,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Text(
-                        text = "En biblioteca",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = CinemaColors.Secondary,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
+                Icon(
+                    imageVector = if (isInMyList) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                    contentDescription = null,
+                    tint = if (isInMyList) CinemaColors.Primary else CinemaColors.TextPrimary,
+                    modifier = Modifier.scale(bookmarkScale.value),
+                )
             }
         }
 
         IconButton(
             onClick = onOpenCast,
-            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+            modifier = Modifier.defaultMinSize(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin),
         ) {
             Icon(
                 imageVector = if (castConnected) Icons.Default.CastConnected else Icons.Default.Cast,
@@ -250,21 +274,132 @@ fun PlayerTopBar(
                 tint = if (castConnected) CinemaColors.Secondary else CinemaColors.TextPrimary,
             )
         }
-        IconButton(
-            onClick = onRequestPip,
-            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
-        ) {
-            Icon(Icons.Default.PictureInPictureAlt, contentDescription = "Imagen en imagen", tint = CinemaColors.TextPrimary)
+        if (isLandscape) {
+            IconButton(
+                onClick = onRequestPip,
+                modifier = Modifier.defaultMinSize(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin),
+            ) {
+                Icon(Icons.Default.PictureInPictureAlt, contentDescription = "Imagen en imagen", tint = CinemaColors.TextPrimary)
+            }
         }
-        IconButton(
-            onClick = onToggleOrientation,
-            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
-        ) {
-            Icon(
-                imageVector = if (isLandscape) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                contentDescription = if (isLandscape) "Cambiar a vertical" else "Pantalla completa horizontal",
-                tint = CinemaColors.TextPrimary,
-            )
+
+        val hasDownloadItem = downloadProgressPercent != null || isSavedInLibrary || onSaveToLibrary != null
+        val hasPortraitItems = !isLandscape
+        if (hasDownloadItem || hasPortraitItems) {
+            Box {
+                IconButton(
+                    onClick = { menuExpanded = true },
+                    modifier = Modifier.defaultMinSize(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MoreVert,
+                        contentDescription = stringResource(R.string.a11y_more_options),
+                        tint = CinemaColors.TextPrimary,
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    containerColor = CinemaColors.Surface,
+                ) {
+                    when {
+                        downloadProgressPercent != null -> {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = stringResource(R.string.player_menu_downloading, downloadProgressPercent),
+                                        color = CinemaColors.TextSecondary,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.CloudDownload, contentDescription = null, tint = CinemaColors.PrimarySoft)
+                                },
+                                enabled = false,
+                                onClick = {},
+                            )
+                        }
+                        isSavedInLibrary -> {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = stringResource(R.string.player_menu_in_downloads),
+                                        color = CinemaColors.Secondary,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Check, contentDescription = null, tint = CinemaColors.Secondary)
+                                },
+                                enabled = false,
+                                onClick = {},
+                            )
+                        }
+                        onSaveToLibrary != null -> {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = stringResource(R.string.player_menu_download),
+                                        color = CinemaColors.TextPrimary,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.CloudDownload, contentDescription = null, tint = CinemaColors.PrimarySoft)
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onSaveToLibrary()
+                                },
+                            )
+                        }
+                    }
+
+                    if (!isLandscape) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.player_menu_pip), color = CinemaColors.TextPrimary) },
+                            leadingIcon = {
+                                Icon(Icons.Default.PictureInPictureAlt, contentDescription = null, tint = CinemaColors.TextPrimary)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onRequestPip()
+                            },
+                        )
+                        if (onOpenSheet != null) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.player_menu_speed), color = CinemaColors.TextPrimary) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Speed, contentDescription = null, tint = CinemaColors.TextPrimary)
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onOpenSheet(PlayerSheet.Speed)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.player_menu_screen), color = CinemaColors.TextPrimary) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.AspectRatio, contentDescription = null, tint = CinemaColors.TextPrimary)
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onOpenSheet(PlayerSheet.Aspect)
+                                },
+                            )
+                        }
+                        if (onLock != null) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.player_menu_lock), color = CinemaColors.TextPrimary) },
+                                leadingIcon = {
+                                    Icon(Icons.Outlined.Lock, contentDescription = null, tint = CinemaColors.TextPrimary)
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onLock()
+                                },
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -278,10 +413,11 @@ fun PlayerCenterTransport(
     onNextEpisode: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    BoxWithConstraints(modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+    BoxWithConstraints(modifier = modifier.fillMaxWidth().padding(horizontal = CinemaSpacing.md)) {
         val wide = maxWidth >= 520.dp
-        val gap = if (wide) 44.dp else 18.dp
-        val sideSize = if (wide) 56.dp else 48.dp
+        val showEpisodeButtons = maxWidth >= 340.dp
+        val gap = if (wide) 44.dp else CinemaSpacing.lg
+        val sideSize = if (wide) 56.dp else CinemaSizes.touchMin
         val playSize = if (wide) 76.dp else 64.dp
 
         Row(
@@ -289,7 +425,7 @@ fun PlayerCenterTransport(
             horizontalArrangement = Arrangement.spacedBy(gap),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (state.hasPreviousEpisode) {
+            if (showEpisodeButtons && state.hasPreviousEpisode) {
                 BorderlessTransportButton(
                     icon = Icons.Default.SkipPrevious,
                     contentDescription = "Episodio anterior",
@@ -350,7 +486,7 @@ fun PlayerCenterTransport(
                 iconSize = if (wide) 36.dp else 32.dp,
                 onClick = { onSeekBy(10_000L) },
             )
-            if (state.hasNextEpisode) {
+            if (showEpisodeButtons && state.hasNextEpisode) {
                 BorderlessTransportButton(
                     icon = Icons.Default.SkipNext,
                     contentDescription = "Episodio siguiente",
@@ -398,6 +534,8 @@ fun PlayerBottomBar(
     onLock: () -> Unit,
     onOpenSheet: (PlayerSheet) -> Unit,
     modifier: Modifier = Modifier,
+    isLandscape: Boolean = false,
+    onToggleOrientation: () -> Unit = {},
 ) {
     Column(
         modifier = modifier
@@ -408,54 +546,57 @@ fun PlayerBottomBar(
                 ),
             )
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-            .padding(horizontal = 14.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+            .padding(horizontal = CinemaSpacing.md, vertical = CinemaSpacing.xxs),
+        verticalArrangement = Arrangement.spacedBy(CinemaSpacing.hair),
     ) {
         if (bufferingStatus != null || showSkipIntro) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                modifier = Modifier.fillMaxWidth().padding(bottom = CinemaSpacing.hair),
+                horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (bufferingStatus != null) {
-                    Surface(
-                        modifier = Modifier.weight(1f, fill = false),
-                        shape = RoundedCornerShape(8.dp),
-                        color = Color(0xB8131722),
-                        border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
-                    ) {
-                        Text(
-                            text = "${bufferingStatus.headline} · ${bufferingStatus.detail}",
-                            style = MaterialTheme.typography.labelSmall.tabular(),
-                            color = CinemaColors.Secondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        )
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (bufferingStatus != null) {
+                        Surface(
+                            shape = RoundedCornerShape(CinemaRadius.sm),
+                            color = Color(0xB8131722),
+                            border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
+                        ) {
+                            Text(
+                                text = "${bufferingStatus.headline} · ${bufferingStatus.detail}",
+                                style = MaterialTheme.typography.labelSmall.tabular(),
+                                color = CinemaColors.Secondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = CinemaSpacing.xs, vertical = CinemaSpacing.xxs),
+                            )
+                        }
                     }
-                } else {
-                    Spacer(Modifier.weight(1f))
                 }
 
                 if (showSkipIntro) {
                     Surface(
                         onClick = onSkipIntro,
-                        shape = RoundedCornerShape(24.dp),
+                        shape = RoundedCornerShape(CinemaRadius.xl),
                         color = Color(0xCC131722),
                         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
-                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = CinemaSizes.touchMin),
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            modifier = Modifier.padding(horizontal = CinemaSpacing.sm, vertical = CinemaSpacing.xs),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
                         ) {
                             Icon(Icons.Default.FastForward, contentDescription = null, tint = CinemaColors.TextPrimary, modifier = Modifier.size(16.dp))
                             Text(
-                                text = "Omitir intro +85s",
+                                text = stringResource(R.string.player_skip_intro),
                                 style = MaterialTheme.typography.labelMedium.tabular().copy(fontWeight = FontWeight.SemiBold),
                                 color = CinemaColors.TextPrimary,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -474,74 +615,95 @@ fun PlayerBottomBar(
             onScrubFinish = onScrubFinish,
         )
 
+        val audioBase = stringResource(R.string.player_audio)
         val audioLang = state.activeAudioTrack?.languageCode?.uppercase()
-        val audioLabel = if (audioLang != null) "Audio · $audioLang" else "Audio"
+        val audioLabel = if (audioLang != null) "$audioBase · $audioLang" else audioBase
         val speedModified = abs(state.playbackSpeed - 1.0f) > 0.01f
+        val speedBase = stringResource(R.string.player_menu_speed)
         val speedLabel = if (speedModified) {
-            "Velocidad · ${CinemaPlayerUiLogic.formatSpeedLabel(state.playbackSpeed)}"
+            "$speedBase · ${CinemaPlayerUiLogic.formatSpeedLabel(state.playbackSpeed)}"
         } else {
-            "Velocidad"
+            speedBase
         }
         val aspectModified = state.aspectMode != PlayerAspectMode.Fit
-        val aspectLabel = if (aspectModified) state.aspectMode.label else "Pantalla"
+        val aspectLabel = if (aspectModified) state.aspectMode.label else stringResource(R.string.player_menu_screen)
         val subLang = state.activeSubtitleTrack?.languageCode?.uppercase()
         val subLabel = when {
             state.subtitlesDisabled -> "Sin subs"
             subLang != null -> "Subs · $subLang"
-            else -> "Subtítulos"
+            else -> stringResource(R.string.player_subtitles)
         }
 
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val arrangement = if (maxWidth >= 560.dp) {
-                Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally)
-            } else {
-                Arrangement.spacedBy(4.dp, Alignment.Start)
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = arrangement,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                InlinePlayerAction(
-                    icon = Icons.Outlined.Lock,
-                    label = "Bloquear",
-                    highlighted = false,
-                    onClick = onLock,
-                )
-                InlinePlayerAction(
-                    icon = Icons.Default.Speed,
-                    label = speedLabel,
-                    highlighted = speedModified,
-                    onClick = { onOpenSheet(PlayerSheet.Speed) },
-                )
-                InlinePlayerAction(
-                    icon = Icons.Default.GraphicEq,
-                    label = audioLabel,
-                    highlighted = false,
-                    onClick = { onOpenSheet(PlayerSheet.Audio) },
-                )
-                InlinePlayerAction(
-                    icon = Icons.Default.Subtitles,
-                    label = subLabel,
-                    highlighted = state.localSubtitles.isNotEmpty() && !state.subtitlesDisabled,
-                    onClick = { onOpenSheet(PlayerSheet.Subtitles) },
-                )
-                InlinePlayerAction(
-                    icon = Icons.Default.AspectRatio,
-                    label = aspectLabel,
-                    highlighted = aspectModified,
-                    onClick = { onOpenSheet(PlayerSheet.Aspect) },
-                )
-                if (state.playlist.size > 1) {
-                    InlinePlayerAction(
-                        icon = Icons.AutoMirrored.Filled.PlaylistPlay,
-                        label = "Episodios",
-                        highlighted = false,
-                        onClick = { onOpenSheet(PlayerSheet.Episodes) },
-                    )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+        ) {
+            BoxWithConstraints(modifier = Modifier.weight(1f)) {
+                val arrangement = if (maxWidth >= 520.dp) {
+                    Arrangement.spacedBy(CinemaSpacing.sm, Alignment.CenterHorizontally)
+                } else {
+                    Arrangement.spacedBy(CinemaSpacing.xxs, Alignment.Start)
                 }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = arrangement,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    InlinePlayerAction(
+                        icon = Icons.Default.GraphicEq,
+                        label = audioLabel,
+                        highlighted = false,
+                        onClick = { onOpenSheet(PlayerSheet.Audio) },
+                    )
+                    InlinePlayerAction(
+                        icon = Icons.Default.Subtitles,
+                        label = subLabel,
+                        highlighted = state.localSubtitles.isNotEmpty() && !state.subtitlesDisabled,
+                        onClick = { onOpenSheet(PlayerSheet.Subtitles) },
+                    )
+                    if (state.playlist.size > 1) {
+                        InlinePlayerAction(
+                            icon = Icons.AutoMirrored.Filled.PlaylistPlay,
+                            label = stringResource(R.string.player_episodes),
+                            highlighted = false,
+                            onClick = { onOpenSheet(PlayerSheet.Episodes) },
+                        )
+                    }
+                    if (isLandscape) {
+                        InlinePlayerAction(
+                            icon = Icons.Default.Speed,
+                            label = speedLabel,
+                            highlighted = speedModified,
+                            onClick = { onOpenSheet(PlayerSheet.Speed) },
+                        )
+                        InlinePlayerAction(
+                            icon = Icons.Default.AspectRatio,
+                            label = aspectLabel,
+                            highlighted = aspectModified,
+                            onClick = { onOpenSheet(PlayerSheet.Aspect) },
+                        )
+                        InlinePlayerAction(
+                            icon = Icons.Outlined.Lock,
+                            label = stringResource(R.string.player_menu_lock),
+                            highlighted = false,
+                            onClick = onLock,
+                        )
+                    }
+                }
+            }
+
+            IconButton(
+                onClick = onToggleOrientation,
+                modifier = Modifier.defaultMinSize(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin),
+            ) {
+                Icon(
+                    imageVector = if (isLandscape) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                    contentDescription = if (isLandscape) "Cambiar a vertical" else "Pantalla completa horizontal",
+                    tint = CinemaColors.TextPrimary,
+                )
             }
         }
     }

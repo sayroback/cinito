@@ -68,6 +68,8 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -137,6 +139,9 @@ fun CinemaPlayerScreen(
     onCastDisconnectTv: (() -> Unit)? = null,
     onSaveDirectPlay: ((DownloadEntry) -> Unit)? = null,
     onOpenExternalCast: () -> Unit,
+    isInMyList: Boolean = false,
+    onToggleMyList: (() -> Unit)? = null,
+    downloadProgressPercent: Int? = null,
 ) {
     BackHandler {
         if (controller.state.value.isLocked) {
@@ -736,17 +741,13 @@ fun CinemaPlayerScreen(
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0x5A000000)),
-                ) {
-                    val canSaveDirectPlay = activeEntry != null && activeEntry.directPlay && onSaveDirectPlay != null
-                    val p2pTelemetryLabel = if (activeEntry != null && !activeEntry.complete) {
-                        "↓ ${formatSpeed(dlSpeed)} · $numPeers fuentes"
-                    } else {
-                        null
-                    }
+                val canSaveDirectPlay = activeEntry != null && activeEntry.directPlay && onSaveDirectPlay != null
+                val p2pTelemetryLabel = if (activeEntry != null && !activeEntry.complete) {
+                    "↓ ${formatSpeed(dlSpeed)} · $numPeers fuentes"
+                } else {
+                    null
+                }
+                val topBar: @Composable (Modifier) -> Unit = { barModifier ->
                     PlayerTopBar(
                         formattedTitle = formattedTitle,
                         castConnected = castState.isConnected,
@@ -772,62 +773,140 @@ fun CinemaPlayerScreen(
                             interactTick++
                             desiredLandscape = !isLandscape
                         },
-                        modifier = Modifier.align(Alignment.TopCenter),
+                        modifier = barModifier,
+                        isInMyList = isInMyList,
+                        onToggleMyList = onToggleMyList?.let { toggle ->
+                            {
+                                interactTick++
+                                toggle()
+                            }
+                        },
+                        downloadProgressPercent = downloadProgressPercent,
+                        onOpenSheet = { sheet ->
+                            interactTick++
+                            activeSheet = sheet
+                        },
+                        onLock = { controller.setLocked(true) },
                     )
+                }
+                val centerTransport: @Composable (Modifier) -> Unit = { transportModifier ->
+                    PlayerCenterTransport(
+                        state = state,
+                        onPreviousEpisode = {
+                            interactTick++
+                            onSelectPlaylistIndex(state.currentPlaylistIndex - 1)
+                        },
+                        onSeekBy = { delta ->
+                            interactTick++
+                            controller.seekBy(delta)
+                        },
+                        onTogglePlayPause = {
+                            interactTick++
+                            controller.togglePlayPause()
+                        },
+                        onNextEpisode = {
+                            interactTick++
+                            onSelectPlaylistIndex(state.currentPlaylistIndex + 1)
+                        },
+                        modifier = transportModifier,
+                    )
+                }
+                val bottomBar: @Composable (Modifier) -> Unit = { barModifier ->
+                    PlayerBottomBar(
+                        state = state,
+                        scrubPositionMs = scrubPositionMs,
+                        isScrubbing = isScrubbing,
+                        showSkipIntro = showSkipIntro,
+                        bufferingStatus = p2pBufferingStatus,
+                        onScrubStart = { targetMs ->
+                            scrubPositionMs = targetMs
+                            isScrubbing = true
+                        },
+                        onScrubMove = { targetMs ->
+                            scrubPositionMs = targetMs
+                        },
+                        onScrubFinish = { targetMs ->
+                            controller.seekTo(targetMs)
+                            isScrubbing = false
+                            interactTick++
+                        },
+                        onSkipIntro = {
+                            interactTick++
+                            controller.seekBy(CinemaPlayerUiLogic.SKIP_INTRO_DELTA_MS)
+                        },
+                        onLock = { controller.setLocked(true) },
+                        onOpenSheet = { sheet ->
+                            interactTick++
+                            activeSheet = sheet
+                        },
+                        modifier = barModifier,
+                        isLandscape = isLandscape,
+                        onToggleOrientation = {
+                            interactTick++
+                            desiredLandscape = !isLandscape
+                        },
+                    )
+                }
 
-                    if (nextPromptMode != NextEpisodePromptMode.AutoCountdown && state.errorMessage == null) {
-                        PlayerCenterTransport(
-                            state = state,
-                            onPreviousEpisode = {
-                                interactTick++
-                                onSelectPlaylistIndex(state.currentPlaylistIndex - 1)
-                            },
-                            onSeekBy = { delta ->
-                                interactTick++
-                                controller.seekBy(delta)
-                            },
-                            onTogglePlayPause = {
-                                interactTick++
-                                controller.togglePlayPause()
-                            },
-                            onNextEpisode = {
-                                interactTick++
-                                onSelectPlaylistIndex(state.currentPlaylistIndex + 1)
-                            },
-                            modifier = Modifier.align(Alignment.Center),
-                        )
+                if (isLandscape) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0x5A000000)),
+                    ) {
+                        topBar(Modifier.align(Alignment.TopCenter))
+                        if (nextPromptMode != NextEpisodePromptMode.AutoCountdown && state.errorMessage == null) {
+                            centerTransport(Modifier.align(Alignment.Center))
+                        }
+                        if (nextPromptMode != NextEpisodePromptMode.AutoCountdown) {
+                            bottomBar(Modifier.align(Alignment.BottomCenter))
+                        }
                     }
+                } else {
+                    // In portrait, anchor top and bottom bars to the video viewport edges without clipping
+                    Layout(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0x5A000000)),
+                        content = {
+                            topBar(Modifier.layoutId("topBar"))
+                            if (nextPromptMode != NextEpisodePromptMode.AutoCountdown && state.errorMessage == null) {
+                                centerTransport(Modifier.layoutId("centerTransport"))
+                            }
+                            if (nextPromptMode != NextEpisodePromptMode.AutoCountdown) {
+                                bottomBar(Modifier.layoutId("bottomBar"))
+                            }
+                        },
+                    ) { measurables, constraints ->
+                        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+                        val topPlaceable = measurables.firstOrNull { it.layoutId == "topBar" }?.measure(loose)
+                        val centerPlaceable = measurables.firstOrNull { it.layoutId == "centerTransport" }?.measure(loose)
+                        val bottomPlaceable = measurables.firstOrNull { it.layoutId == "bottomBar" }?.measure(loose)
 
-                    if (nextPromptMode != NextEpisodePromptMode.AutoCountdown) {
-                        PlayerBottomBar(
-                            state = state,
-                            scrubPositionMs = scrubPositionMs,
-                            isScrubbing = isScrubbing,
-                            showSkipIntro = showSkipIntro,
-                            bufferingStatus = p2pBufferingStatus,
-                            onScrubStart = { targetMs ->
-                                scrubPositionMs = targetMs
-                                isScrubbing = true
-                            },
-                            onScrubMove = { targetMs ->
-                                scrubPositionMs = targetMs
-                            },
-                            onScrubFinish = { targetMs ->
-                                controller.seekTo(targetMs)
-                                isScrubbing = false
-                                interactTick++
-                            },
-                            onSkipIntro = {
-                                interactTick++
-                                controller.seekBy(CinemaPlayerUiLogic.SKIP_INTRO_DELTA_MS)
-                            },
-                            onLock = { controller.setLocked(true) },
-                            onOpenSheet = { sheet ->
-                                interactTick++
-                                activeSheet = sheet
-                            },
-                            modifier = Modifier.align(Alignment.BottomCenter),
-                        )
+                        val videoH = computePortraitVideoHeightPx(
+                            containerWidth = constraints.maxWidth.toFloat(),
+                            containerHeight = constraints.maxHeight.toFloat(),
+                            aspectMode = state.aspectMode,
+                            videoWidth = state.videoWidth,
+                            videoHeight = state.videoHeight,
+                        ).roundToInt()
+                        val videoTop = ((constraints.maxHeight - videoH) / 2).coerceAtLeast(0)
+                        val videoBottom = (videoTop + videoH).coerceAtMost(constraints.maxHeight)
+
+                        layout(constraints.maxWidth, constraints.maxHeight) {
+                            topPlaceable?.let { bar ->
+                                val y = (videoTop - bar.height).coerceAtLeast(0)
+                                bar.placeRelative(0, y)
+                            }
+                            bottomPlaceable?.let { bar ->
+                                val y = videoBottom.coerceAtMost((constraints.maxHeight - bar.height).coerceAtLeast(0))
+                                bar.placeRelative(0, y)
+                            }
+                            centerPlaceable?.let { transport ->
+                                val y = ((constraints.maxHeight - transport.height) / 2).coerceAtLeast(0)
+                                transport.placeRelative(0, y)
+                            }
+                        }
                     }
                 }
             }
@@ -1013,6 +1092,29 @@ fun CinemaPlayerScreen(
                 )
                 PlayerSheet.None -> Unit
             }
+        }
+    }
+}
+
+private fun computePortraitVideoHeightPx(
+    containerWidth: Float,
+    containerHeight: Float,
+    aspectMode: PlayerAspectMode,
+    videoWidth: Int,
+    videoHeight: Int,
+): Float {
+    if (containerWidth <= 0f || containerHeight <= 0f) return containerHeight
+    return when (aspectMode) {
+        PlayerAspectMode.Fill, PlayerAspectMode.Zoom -> containerHeight
+        PlayerAspectMode.Ratio16x9, PlayerAspectMode.Ratio4x3 ->
+            CinemaPlayerUiLogic.computeAspectViewportSize(containerWidth, containerHeight, aspectMode).height
+        PlayerAspectMode.Fit -> {
+            val ratio = if (videoWidth > 0 && videoHeight > 0) {
+                videoWidth.toFloat() / videoHeight.toFloat()
+            } else {
+                16f / 9f
+            }
+            (containerWidth / ratio).coerceAtMost(containerHeight)
         }
     }
 }

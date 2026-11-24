@@ -34,7 +34,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -54,6 +54,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -62,6 +63,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import org.cinito.online.R
 import org.cinito.online.metadata.MediaKind
 import org.cinito.online.metadata.MediaMetadata
 import org.cinito.online.ui.explore.CatalogLibraryIndex
@@ -367,8 +369,8 @@ internal fun CatalogPosterCard(
                         border = BorderStroke(1.dp, CinemaColors.Secondary.copy(alpha = 0.8f)),
                     ) {
                         Icon(
-                            imageVector = Icons.Default.CheckCircle,
-                            contentDescription = "En biblioteca",
+                            imageVector = Icons.Default.Bookmark,
+                            contentDescription = stringResource(R.string.release_badge_in_my_list),
                             tint = CinemaColors.Secondary,
                             modifier = Modifier.padding(3.dp).size(13.dp),
                         )
@@ -388,7 +390,6 @@ internal fun CatalogPosterCard(
                         fontWeight = FontWeight.Medium,
                     ),
                     color = CinemaColors.TextPrimary,
-                    minLines = 2,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )

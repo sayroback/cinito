@@ -1,99 +1,98 @@
 package org.cinito.online.ui.library
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyGridState
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Sort
-import androidx.compose.material.icons.automirrored.filled.ViewList
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Cast
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Explore
-import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
-import org.cinito.online.cast.CastSessionState
-import org.cinito.online.ui.player.CastTopBarActionButton
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
-import org.cinito.online.metadata.AudioTrackProbeRepository
-import org.cinito.online.metadata.ContainerProbeResult
+import org.cinito.online.R
+import org.cinito.online.cast.CastSessionState
 import org.cinito.online.metadata.MediaKind
 import org.cinito.online.metadata.MediaMetadata
 import org.cinito.online.metadata.MediaTitleParser
 import org.cinito.online.settings.LibraryViewMode
+import org.cinito.online.ui.player.CastTopBarActionButton
 import org.cinito.online.ui.theme.CinemaColors
-import org.cinito.online.ui.theme.tabular
+import org.cinito.online.ui.theme.CinemaRadius
+import org.cinito.online.ui.theme.CinemaSizes
+import org.cinito.online.ui.theme.CinemaSpacing
 import webtor.app.ContinueWatchingTarget
 import webtor.app.DownloadEntry
+import webtor.app.DownloadShelfState
 import webtor.app.LibraryFilter
 import webtor.app.LibrarySort
 import webtor.app.SavedFile
-import webtor.app.continueWatchingTargets
-import webtor.app.formatBytes
-import webtor.app.formatSpeed
-import webtor.app.playbackTime
-import webtor.app.rememberVideoPreviews
+import webtor.app.SavedTitle
+import webtor.app.continueRow
+import webtor.app.downloadRows
+import webtor.app.downloadShelfState
+import webtor.app.episodeProgressCounts
+import webtor.app.historyRows
+import webtor.app.myList
+import webtor.app.titleKey
 
-@OptIn(ExperimentalLayoutApi::class)
+private const val ROOT_ROW_LIMIT = 15
+private const val CONTINUE_ROW_LIMIT = 10
+private const val COMPACT_OVERFLOW_FONT_SCALE = 1.75f
+
+@Suppress("UNUSED_PARAMETER")
 @Composable
 fun GalleryLibraryScreen(
     cards: List<LibraryMediaCardModel>,
@@ -117,91 +116,461 @@ fun GalleryLibraryScreen(
     castState: CastSessionState = CastSessionState(),
     onOpenCast: (() -> Unit)? = null,
     hiddenAdultCount: Int = 0,
+    savedTitles: List<SavedTitle> = emptyList(),
+    hideAdult: Boolean = false,
+    showMigrationBanner: Boolean = false,
+    onDismissMigrationBanner: () -> Unit = {},
+    onOpenSavedTitle: ((SavedTitle) -> Unit)? = null,
+    onOpenEntry: ((DownloadEntry) -> Unit)? = null,
+    onSeeAllMyList: () -> Unit = {},
+    onSeeAllHistory: () -> Unit = {},
+    onSeeAllDownloads: () -> Unit = {},
+    onRemoveFromContinue: ((DownloadEntry, SavedFile) -> Unit)? = null,
+    onToggleMyListForEntry: ((DownloadEntry) -> Unit)? = null,
+    onToggleMyListForSavedTitle: ((SavedTitle) -> Unit)? = null,
+    onToggleWatchedForEntry: ((DownloadEntry) -> Unit)? = null,
+    onToggleWatchedForSavedTitle: ((SavedTitle) -> Unit)? = null,
+    onDownloadEntry: ((DownloadEntry) -> Unit)? = null,
+    onRemoveFromHistory: ((DownloadEntry) -> Unit)? = null,
+    onDeleteDownload: ((DownloadEntry) -> Unit)? = null,
+    onPlaySavedTitle: ((SavedTitle) -> Unit)? = null,
 ) {
-    val context = LocalContext.current
-    val app = remember(context) { context.applicationContext as webtor.app.WebtorApp }
-    val probeRepo = app.audioProbeRepository
-    val probesMap by probeRepo.probes.collectAsState()
-    val probingKeys by probeRepo.probingKeys.collectAsState()
-    LaunchedEffect(rawEntries) {
-        probeRepo.probeLibraryEntries(rawEntries)
+    val continueTargets = remember(rawEntries, hideAdult) {
+        rawEntries.continueRow(hideAdult = hideAdult, limit = CONTINUE_ROW_LIMIT)
+    }
+    val myListTitles = remember(savedTitles, hideAdult) {
+        savedTitles.myList(hideAdult = hideAdult, limit = ROOT_ROW_LIMIT)
+    }
+    val historyEntries = remember(rawEntries, hideAdult) {
+        rawEntries.historyRows(hideAdult = hideAdult, limit = ROOT_ROW_LIMIT)
+    }
+    val allDownloads = remember(rawEntries, hideAdult) {
+        rawEntries.downloadRows(hideAdult = hideAdult, limit = Int.MAX_VALUE)
+    }
+    val activeOrErrorDownloads = remember(allDownloads) {
+        allDownloads.filter { entry ->
+            val state = entry.downloadShelfState()
+            state == DownloadShelfState.ACTIVE || state == DownloadShelfState.ERROR
+        }.take(ROOT_ROW_LIMIT)
+    }
+    val activeOrErrorDownloadCount = remember(allDownloads) {
+        allDownloads.count { entry ->
+            val state = entry.downloadShelfState()
+            state == DownloadShelfState.ACTIVE || state == DownloadShelfState.ERROR
+        }
+    }
+    val hasErrorDownload = remember(allDownloads) {
+        allDownloads.any { it.downloadShelfState() == DownloadShelfState.ERROR }
     }
 
-    val continueTargets = remember(rawEntries) { rawEntries.continueWatchingTargets(limit = 10) }
-    var sortMenuExpanded by remember { mutableStateOf(false) }
+    val cardsByKey = remember(cards) { cards.associateBy { it.entry.key } }
+    val entriesByTitleKey = remember(rawEntries) { rawEntries.groupBy(::titleKey) }
+    val savedTitleKeys = remember(savedTitles) { savedTitles.map { it.key }.toSet() }
 
-    Column(modifier = Modifier.fillMaxSize().background(CinemaColors.Background)) {
-        // Top header bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 18.dp, end = 10.dp, top = 12.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                Text(
-                    text = "Biblioteca",
-                    style = MaterialTheme.typography.headlineLarge,
-                    color = CinemaColors.TextPrimary,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
+    var activeMenuTarget by remember { mutableStateOf<LibraryCardMenuTarget?>(null) }
+
+    val openEntryDetails: (DownloadEntry) -> Unit = { entry ->
+        if (onOpenEntry != null) {
+            onOpenEntry(entry)
+        } else {
+            val existingCard = cardsByKey[entry.key]
+            if (existingCard != null) {
+                onOpenDetails(existingCard)
+            } else {
+                val parsed = MediaTitleParser.parse(
+                    entry.title,
+                    isAnimeHint = entry.media?.type.equals("anime", ignoreCase = true),
                 )
-                Text(
-                    text = engineStatusLine,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = CinemaColors.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                onOpenDetails(LibraryGalleryBuilder.buildCardModel(entry, metadataMap[parsed.lookupKey]))
+            }
+        }
+    }
+
+    val openSavedTitleDetails: (SavedTitle) -> Unit = { saved ->
+        if (onOpenSavedTitle != null) {
+            onOpenSavedTitle(saved)
+        } else {
+            entriesByTitleKey[saved.key]?.firstOrNull()?.let(openEntryDetails)
+        }
+    }
+
+    val buildEntryActions: (DownloadEntry, SavedFile?, Boolean) -> LibraryCardActions =
+        { entry, continueFile, includeRemoveContinue ->
+            val matchingSaved = entriesByTitleKey[titleKey(entry)]?.isNotEmpty() == true &&
+                titleKey(entry) in savedTitleKeys
+            val isInMyList = titleKey(entry) in savedTitleKeys || matchingSaved
+            val playFile = continueFile
+                ?: cardsByKey[entry.key]?.primaryPlayFile
+                ?: entry.files.firstOrNull { it.index in entry.selected || it.isVerifiedComplete }
+            val videoFiles = entry.files.filter { it.name.isVideoName() || it.path.isVideoName() }
+            val isWatched = videoFiles.isNotEmpty() && videoFiles.all { it.completedAt > 0L }
+
+            LibraryCardActions(
+                isInMyList = isInMyList,
+                isWatched = isWatched,
+                onPlay = playFile?.let { file -> { onQuickPlay(entry, file) } },
+                onRemoveFromContinue = if (includeRemoveContinue && continueFile != null) {
+                    onRemoveFromContinue?.let { cb -> { cb(entry, continueFile) } }
+                } else {
+                    null
+                },
+                onToggleMyList = onToggleMyListForEntry?.let { cb -> { cb(entry) } },
+                onToggleWatched = onToggleWatchedForEntry?.let { cb -> { cb(entry) } },
+                onDownload = if (entry.directPlay) {
+                    onDownloadEntry?.let { cb -> { cb(entry) } }
+                } else {
+                    null
+                },
+                onOpenDetails = { openEntryDetails(entry) },
+                onRemoveFromHistory = if (entry.lastPlayedAt != null) {
+                    onRemoveFromHistory?.let { cb -> { cb(entry) } }
+                } else {
+                    null
+                },
+                onDeleteDownload = if (!entry.directPlay) {
+                    onDeleteDownload?.let { cb -> { cb(entry) } }
+                } else {
+                    null
+                },
+            )
+        }
+
+    val buildSavedTitleActions: (SavedTitle) -> LibraryCardActions = { saved ->
+        val matchingEntries = entriesByTitleKey[saved.key].orEmpty()
+        val primaryEntry = matchingEntries.firstOrNull()
+        val playFile = primaryEntry?.let { entry ->
+            cardsByKey[entry.key]?.primaryPlayFile
+                ?: entry.files.firstOrNull { it.index in entry.selected || it.isVerifiedComplete }
+        }
+        val videoFiles = matchingEntries.flatMap { e ->
+            e.files.filter { it.name.isVideoName() || it.path.isVideoName() }
+        }
+        val isWatched = videoFiles.isNotEmpty() && videoFiles.all { it.completedAt > 0L }
+
+        LibraryCardActions(
+            isInMyList = true,
+            isWatched = isWatched,
+            onPlay = when {
+                onPlaySavedTitle != null -> { { onPlaySavedTitle(saved) } }
+                primaryEntry != null && playFile != null -> { { onQuickPlay(primaryEntry, playFile) } }
+                else -> null
+            },
+            onToggleMyList = onToggleMyListForSavedTitle?.let { cb -> { cb(saved) } }
+                ?: primaryEntry?.let { entry -> onToggleMyListForEntry?.let { cb -> { cb(entry) } } },
+            onToggleWatched = onToggleWatchedForSavedTitle?.let { cb -> { cb(saved) } }
+                ?: primaryEntry?.let { entry -> onToggleWatchedForEntry?.let { cb -> { cb(entry) } } },
+            onDownload = primaryEntry?.takeIf { it.directPlay }?.let { entry ->
+                onDownloadEntry?.let { cb -> { cb(entry) } }
+            },
+            onOpenDetails = if (onOpenSavedTitle != null || primaryEntry != null) {
+                { openSavedTitleDetails(saved) }
+            } else {
+                null
+            },
+            onDeleteDownload = primaryEntry?.takeIf { !it.directPlay }?.let { entry ->
+                onDeleteDownload?.let { cb -> { cb(entry) } }
+            },
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(CinemaColors.Background),
+    ) {
+        LibraryRootTopBar(
+            activeOrErrorDownloadCount = activeOrErrorDownloadCount,
+            hasErrorDownload = hasErrorDownload,
+            castState = castState,
+            onOpenCast = onOpenCast,
+            onSeeAllDownloads = onSeeAllDownloads,
+            onOpenAddSheet = onOpenAddSheet,
+        )
+
+        if (hiddenAdultCount > 0) {
+            Text(
+                text = "$hiddenAdultCount ocultos por filtro +18",
+                style = MaterialTheme.typography.labelSmall,
+                color = CinemaColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(
+                    horizontal = CinemaSpacing.screen,
+                    vertical = CinemaSpacing.hair,
+                ),
+            )
+        }
+
+        val allRowsEmpty = continueTargets.isEmpty() &&
+            myListTitles.isEmpty() &&
+            historyEntries.isEmpty() &&
+            activeOrErrorDownloads.isEmpty()
+
+        if (allRowsEmpty) {
+            if (showMigrationBanner) {
+                MigrationNoticeBanner(
+                    onDismiss = onDismissMigrationBanner,
+                    modifier = Modifier.padding(
+                        horizontal = CinemaSpacing.screen,
+                        vertical = CinemaSpacing.xs,
+                    ),
                 )
             }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            EmptyGalleryState(
+                onOpenAddSheet = onOpenAddSheet,
+                onNavigateDiscover = onNavigateDiscover,
+                onNavigateSearch = onNavigateSearch,
+            )
+        } else {
+            val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    top = CinemaSpacing.xs,
+                    bottom = CinemaSpacing.listBottom,
+                ),
+                verticalArrangement = Arrangement.spacedBy(CinemaSpacing.section),
             ) {
-                Box {
-                    IconButton(onClick = { sortMenuExpanded = true }, modifier = Modifier.size(40.dp)) {
-                        Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "Ordenar", tint = CinemaColors.TextPrimary)
-                    }
-                    DropdownMenu(
-                        expanded = sortMenuExpanded,
-                        onDismissRequest = { sortMenuExpanded = false },
-                    ) {
-                        LibrarySort.entries.forEach { option ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = when (option) {
-                                            LibrarySort.RECENT -> "Recientes"
-                                            LibrarySort.NAME -> "Nombre A-Z"
-                                            LibrarySort.PROGRESS -> "Progreso"
-                                            LibrarySort.STATUS -> "Estado"
-                                        },
-                                        fontWeight = if (option == sort) FontWeight.Bold else FontWeight.Normal,
-                                    )
-                                },
-                                onClick = {
-                                    onSortChange(option)
-                                    sortMenuExpanded = false
-                                },
-                            )
-                        }
+                if (showMigrationBanner) {
+                    item(key = "migration_banner") {
+                        MigrationNoticeBanner(
+                            onDismiss = onDismissMigrationBanner,
+                            modifier = Modifier.padding(horizontal = CinemaSpacing.screen),
+                        )
                     }
                 }
+
+                if (continueTargets.isNotEmpty()) {
+                    item(key = "row_continue_watching") {
+                        ContinueWatchingRowSection(
+                            targets = continueTargets,
+                            metadataMap = metadataMap,
+                            onPlay = onQuickPlay,
+                            buildActions = { target ->
+                                buildEntryActions(target.entry, target.file, true)
+                            },
+                            onOpenMenu = { target, actions ->
+                                val parsed = MediaTitleParser.parse(target.entry.title)
+                                val displayTitle = target.entry.media?.title?.takeIf { it.isNotBlank() }
+                                    ?: parsed.cleanTitle
+                                activeMenuTarget = LibraryCardMenuTarget(
+                                    title = displayTitle,
+                                    subtitle = target.file.name.takeIf { it.isNotBlank() },
+                                    actions = actions,
+                                )
+                            },
+                        )
+                    }
+                }
+
+                if (myListTitles.isNotEmpty()) {
+                    item(key = "row_my_list") {
+                        MyListRowSection(
+                            titles = myListTitles,
+                            rawEntries = rawEntries,
+                            hideAdult = hideAdult,
+                            entriesByTitleKey = entriesByTitleKey,
+                            onSeeAll = onSeeAllMyList,
+                            onClick = openSavedTitleDetails,
+                            buildActions = buildSavedTitleActions,
+                            onOpenMenu = { saved, actions ->
+                                activeMenuTarget = LibraryCardMenuTarget(
+                                    title = saved.title,
+                                    subtitle = saved.year?.toString(),
+                                    actions = actions,
+                                )
+                            },
+                        )
+                    }
+                }
+
+                if (historyEntries.isNotEmpty()) {
+                    item(key = "row_history") {
+                        EntryPosterRowSection(
+                            sectionTitle = stringResource(R.string.library_row_history),
+                            entries = historyEntries,
+                            rawEntries = rawEntries,
+                            metadataMap = metadataMap,
+                            hideAdult = hideAdult,
+                            onSeeAll = onSeeAllHistory,
+                            onClick = openEntryDetails,
+                            buildActions = { entry -> buildEntryActions(entry, null, false) },
+                            onOpenMenu = { entry, actions ->
+                                val parsed = MediaTitleParser.parse(entry.title)
+                                val displayTitle = entry.media?.title?.takeIf { it.isNotBlank() }
+                                    ?: parsed.cleanTitle
+                                activeMenuTarget = LibraryCardMenuTarget(
+                                    title = displayTitle,
+                                    subtitle = (entry.media?.year ?: parsed.year)?.toString(),
+                                    actions = actions,
+                                )
+                            },
+                        )
+                    }
+                }
+
+                if (activeOrErrorDownloads.isNotEmpty()) {
+                    item(key = "row_downloads") {
+                        EntryPosterRowSection(
+                            sectionTitle = stringResource(R.string.library_row_downloads),
+                            entries = activeOrErrorDownloads,
+                            rawEntries = rawEntries,
+                            metadataMap = metadataMap,
+                            hideAdult = hideAdult,
+                            onSeeAll = onSeeAllDownloads,
+                            onClick = openEntryDetails,
+                            buildActions = { entry -> buildEntryActions(entry, null, false) },
+                            onOpenMenu = { entry, actions ->
+                                val parsed = MediaTitleParser.parse(entry.title)
+                                val displayTitle = entry.media?.title?.takeIf { it.isNotBlank() }
+                                    ?: parsed.cleanTitle
+                                activeMenuTarget = LibraryCardMenuTarget(
+                                    title = displayTitle,
+                                    subtitle = (entry.media?.year ?: parsed.year)?.toString(),
+                                    actions = actions,
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    activeMenuTarget?.let { target ->
+        LibraryCardOptionsSheet(
+            target = target,
+            onDismiss = { activeMenuTarget = null },
+        )
+    }
+}
+
+@Composable
+private fun LibraryRootTopBar(
+    activeOrErrorDownloadCount: Int,
+    hasErrorDownload: Boolean,
+    castState: CastSessionState,
+    onOpenCast: (() -> Unit)?,
+    onSeeAllDownloads: () -> Unit,
+    onOpenAddSheet: () -> Unit,
+) {
+    val isLargeFont = LocalDensity.current.fontScale >= COMPACT_OVERFLOW_FONT_SCALE
+    var overflowExpanded by remember { mutableStateOf(false) }
+
+    val downloadsDescription = if (activeOrErrorDownloadCount > 0) {
+        pluralStringResource(
+            R.plurals.a11y_downloads_badge,
+            activeOrErrorDownloadCount,
+            activeOrErrorDownloadCount,
+        )
+    } else {
+        stringResource(R.string.a11y_downloads)
+    }
+    val addDescription = stringResource(R.string.a11y_add_torrent)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(
+                start = CinemaSpacing.screen,
+                end = CinemaSpacing.screenEndWithIconButton,
+                top = CinemaSpacing.sm,
+                bottom = CinemaSpacing.xxs,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = stringResource(R.string.library_title),
+            style = MaterialTheme.typography.headlineLarge,
+            color = CinemaColors.TextPrimary,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = CinemaSpacing.xs),
+        )
+
+        if (isLargeFont) {
+            Box {
                 IconButton(
-                    onClick = {
-                        val next = if (viewMode == LibraryViewMode.Gallery) LibraryViewMode.List else LibraryViewMode.Gallery
-                        onViewModeChange(next)
-                    },
-                    modifier = Modifier.size(40.dp),
+                    onClick = { overflowExpanded = true },
+                    modifier = Modifier.sizeIn(
+                        minWidth = CinemaSizes.touchMin,
+                        minHeight = CinemaSizes.touchMin,
+                    ),
                 ) {
                     Icon(
-                        imageVector = if (viewMode == LibraryViewMode.Gallery) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
-                        contentDescription = "Cambiar vista",
+                        imageVector = Icons.Default.MoreVert,
+                        contentDescription = stringResource(R.string.a11y_more_options),
                         tint = CinemaColors.TextPrimary,
                     )
                 }
+                DropdownMenu(
+                    expanded = overflowExpanded,
+                    onDismissRequest = { overflowExpanded = false },
+                ) {
+                    if (onOpenCast != null) {
+                        DropdownMenuItem(
+                            leadingIcon = {
+                                Icon(Icons.Default.Cast, contentDescription = null)
+                            },
+                            text = {
+                                Text(
+                                    text = castState.connectedDevice?.name ?: "Cast",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            onClick = {
+                                overflowExpanded = false
+                                onOpenCast()
+                            },
+                        )
+                    }
+                    DropdownMenuItem(
+                        leadingIcon = {
+                            Icon(Icons.Default.Download, contentDescription = null)
+                        },
+                        text = {
+                            val label = if (activeOrErrorDownloadCount > 0) {
+                                "${stringResource(R.string.library_row_downloads)} ($activeOrErrorDownloadCount)"
+                            } else {
+                                stringResource(R.string.library_row_downloads)
+                            }
+                            Text(
+                                text = label,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        onClick = {
+                            overflowExpanded = false
+                            onSeeAllDownloads()
+                        },
+                    )
+                    DropdownMenuItem(
+                        leadingIcon = {
+                            Icon(Icons.Default.Add, contentDescription = null)
+                        },
+                        text = {
+                            Text(
+                                text = addDescription,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        onClick = {
+                            overflowExpanded = false
+                            onOpenAddSheet()
+                        },
+                    )
+                }
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 if (onOpenCast != null) {
                     CastTopBarActionButton(
                         castState = castState,
@@ -209,122 +578,51 @@ fun GalleryLibraryScreen(
                         compact = true,
                     )
                 }
-                IconButton(onClick = onOpenAddSheet, modifier = Modifier.size(40.dp)) {
-                    Icon(Icons.Default.Add, contentDescription = "Agregar magnet o archivo", tint = CinemaColors.Primary)
+                IconButton(
+                    onClick = onSeeAllDownloads,
+                    modifier = Modifier
+                        .sizeIn(
+                            minWidth = CinemaSizes.touchMin,
+                            minHeight = CinemaSizes.touchMin,
+                        )
+                        .semantics {
+                            contentDescription = downloadsDescription
+                        },
+                ) {
+                    BadgedBox(
+                        badge = {
+                            if (activeOrErrorDownloadCount > 0) {
+                                Badge(
+                                    containerColor = if (hasErrorDownload) {
+                                        CinemaColors.Danger
+                                    } else {
+                                        CinemaColors.Primary
+                                    },
+                                    contentColor = Color.White,
+                                ) {
+                                    Text(text = activeOrErrorDownloadCount.toString())
+                                }
+                            }
+                        },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = null,
+                            tint = CinemaColors.TextPrimary,
+                        )
+                    }
                 }
-            }
-        }
-
-        // Filter chips
-        FlowRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            LibraryFilter.entries.forEach { f ->
-                val label = when (f) {
-                    LibraryFilter.ALL -> "Todo"
-                    LibraryFilter.ACTIVE -> "Activos"
-                    LibraryFilter.READY -> "Listos"
-                    LibraryFilter.NEEDS_ATTENTION -> "Alertas"
-                }
-                FilterChip(
-                    selected = filter == f,
-                    onClick = { onFilterChange(f) },
-                    label = { Text(label) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = CinemaColors.PrimaryMuted,
-                        selectedLabelColor = CinemaColors.TextPrimary,
+                IconButton(
+                    onClick = onOpenAddSheet,
+                    modifier = Modifier.sizeIn(
+                        minWidth = CinemaSizes.touchMin,
+                        minHeight = CinemaSizes.touchMin,
                     ),
-                )
-            }
-        }
-
-        if (hiddenAdultCount > 0) {
-            Text(
-                text = "$hiddenAdultCount ocultos por filtro +18",
-                style = MaterialTheme.typography.labelSmall,
-                color = CinemaColors.TextSecondary,
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp),
-            )
-        }
-
-        if (cards.isEmpty() && continueTargets.isEmpty()) {
-            EmptyGalleryState(
-                onOpenAddSheet = onOpenAddSheet,
-                onNavigateDiscover = onNavigateDiscover,
-                onNavigateSearch = onNavigateSearch,
-            )
-            return@Column
-        }
-
-        if (viewMode == LibraryViewMode.Gallery) {
-            val gridState = rememberSaveable(saver = LazyGridState.Saver) { LazyGridState() }
-            LazyVerticalGrid(
-                state = gridState,
-                columns = GridCells.Adaptive(minSize = 148.dp),
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                if (continueTargets.isNotEmpty() && searchQuery.isBlank() && filter == LibraryFilter.ALL) {
-                    item(span = { GridItemSpan(maxLineSpan) }, key = "continue_section") {
-                        ContinueWatchingCarousel(
-                            targets = continueTargets,
-                            metadataMap = metadataMap,
-                            onPlay = onQuickPlay,
-                        )
-                    }
-                }
-                items(cards, key = { it.entry.key }) { card ->
-                    val primaryFile = card.primaryPlayFile
-                    val entryHash = AudioTrackProbeRepository.extractEntryInfoHash(card.entry)
-                    val verifiedProbe = AudioTrackProbeRepository.lookupFromMap(probesMap, card.entry.key, entryHash, primaryFile?.index)
-                    val isProbingAudio = primaryFile != null && AudioTrackProbeRepository.entryKey(card.entry.key, primaryFile.index) in probingKeys
-                    PosterGalleryCard(
-                        card = card,
-                        verifiedProbe = verifiedProbe,
-                        isProbingAudio = isProbingAudio,
-                        onOpenDetails = { onOpenDetails(card) },
-                        onQuickPlay = {
-                            card.primaryPlayFile?.let { file -> onQuickPlay(card.entry, file) }
-                        },
-                    )
-                }
-            }
-        } else {
-            val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (continueTargets.isNotEmpty() && searchQuery.isBlank() && filter == LibraryFilter.ALL) {
-                    item(key = "continue_section_list") {
-                        ContinueWatchingCarousel(
-                            targets = continueTargets,
-                            metadataMap = metadataMap,
-                            onPlay = onQuickPlay,
-                        )
-                    }
-                }
-                items(cards, key = { it.entry.key }) { card ->
-                    val primaryFile = card.primaryPlayFile
-                    val entryHash = AudioTrackProbeRepository.extractEntryInfoHash(card.entry)
-                    val verifiedProbe = AudioTrackProbeRepository.lookupFromMap(probesMap, card.entry.key, entryHash, primaryFile?.index)
-                    val isProbingAudio = primaryFile != null && AudioTrackProbeRepository.entryKey(card.entry.key, primaryFile.index) in probingKeys
-                    LibraryListCard(
-                        card = card,
-                        verifiedProbe = verifiedProbe,
-                        isProbingAudio = isProbingAudio,
-                        onOpenDetails = { onOpenDetails(card) },
-                        onQuickPlay = {
-                            card.primaryPlayFile?.let { file -> onQuickPlay(card.entry, file) }
-                        },
-                        onPauseResume = { onPauseResume(card.entry) },
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = addDescription,
+                        tint = CinemaColors.Primary,
                     )
                 }
             }
@@ -333,269 +631,139 @@ fun GalleryLibraryScreen(
 }
 
 @Composable
-private fun ContinueWatchingCarousel(
+private fun LibrarySectionHeader(
+    title: String,
+    itemCount: Int,
+    onSeeAll: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val seeAllLabel = stringResource(R.string.a11y_see_all)
+    val a11yCountLabel = pluralStringResource(R.plurals.a11y_row_title_count, itemCount, title, itemCount)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = CinemaSizes.rowHeader)
+            .let { base ->
+                if (onSeeAll != null) {
+                    base.clickable(
+                        role = Role.Button,
+                        onClickLabel = seeAllLabel,
+                        onClick = onSeeAll,
+                    )
+                } else {
+                    base
+                }
+            }
+            .semantics {
+                heading()
+                contentDescription = a11yCountLabel
+            }
+            .padding(horizontal = CinemaSpacing.screen, vertical = CinemaSpacing.xs),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleLarge,
+            color = CinemaColors.TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (onSeeAll != null) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = CinemaColors.TextSecondary,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ContinueWatchingRowSection(
     targets: List<ContinueWatchingTarget>,
     metadataMap: Map<String, MediaMetadata>,
     onPlay: (DownloadEntry, SavedFile) -> Unit,
+    buildActions: (ContinueWatchingTarget) -> LibraryCardActions,
+    onOpenMenu: (ContinueWatchingTarget, LibraryCardActions) -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(
-            text = "Seguir viendo",
-            style = MaterialTheme.typography.titleLarge,
-            color = CinemaColors.TextPrimary,
+    Column(verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs)) {
+        LibrarySectionHeader(
+            title = stringResource(R.string.library_row_continue_watching),
+            itemCount = targets.size,
+            onSeeAll = null,
         )
         LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(horizontal = CinemaSpacing.screen),
+            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
         ) {
-            items(targets, key = { "${it.entry.key}:${it.file.index}" }) { target ->
+            items(
+                items = targets,
+                key = { "${it.entry.key}:${it.file.index}" },
+            ) { target ->
                 val parsed = remember(target.entry.title) { MediaTitleParser.parse(target.entry.title) }
-                val fileParsed = remember(target.file.name) { MediaTitleParser.parse(target.file.name) }
                 val meta = metadataMap[parsed.lookupKey]
-                val previewFrames = rememberVideoPreviews(target.entry, target.file.index)
-                val frame = previewFrames?.lastOrNull()
-                val progressFraction = if (target.file.playbackDurationMs > 0L) {
-                    (target.file.playbackPositionMs.toFloat() / target.file.playbackDurationMs.toFloat()).coerceIn(0f, 1f)
-                } else 0f
-
-                Surface(
-                    modifier = Modifier
-                        .width(248.dp)
-                        .clickable { onPlay(target.entry, target.file) },
-                    shape = RoundedCornerShape(14.dp),
-                    color = CinemaColors.Surface,
-                    border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
-                ) {
-                    Column {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(16f / 9f)
-                                .background(CinemaColors.SurfaceElevated),
-                        ) {
-                            when {
-                                frame != null -> Image(
-                                    bitmap = frame.asImageBitmap(),
-                                    contentDescription = parsed.cleanTitle,
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentScale = ContentScale.Crop,
-                                )
-                                !meta?.backdropUrl.isNullOrBlank() || !meta?.posterUrl.isNullOrBlank() -> AsyncImage(
-                                    model = meta?.backdropUrl ?: meta?.posterUrl,
-                                    contentDescription = meta?.title ?: parsed.cleanTitle,
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentScale = ContentScale.Crop,
-                                )
-                                else -> Box(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(Icons.Default.Movie, contentDescription = null, tint = CinemaColors.TextSecondary, modifier = Modifier.size(34.dp))
-                                }
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(
-                                        Brush.verticalGradient(
-                                            colors = listOf(Color.Transparent, CinemaColors.CardScrim),
-                                        ),
-                                    ),
-                            )
-                            Surface(
-                                modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .size(44.dp),
-                                shape = CircleShape,
-                                color = Color.Black.copy(alpha = 0.65f),
-                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(Icons.Default.PlayArrow, contentDescription = "Reanudar", tint = Color.White)
-                                }
-                            }
-                            Column(
-                                modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .fillMaxWidth()
-                                    .padding(10.dp),
-                            ) {
-                                Text(
-                                    text = meta?.title ?: parsed.cleanTitle,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = Color.White,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                val subtitle = listOfNotNull(
-                                    fileParsed.episodeBadge,
-                                    playbackTime(target.file.playbackPositionMs),
-                                ).joinToString(" · ")
-                                Text(
-                                    text = subtitle,
-                                    style = MaterialTheme.typography.bodySmall.tabular(),
-                                    color = CinemaColors.TextSecondary,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                        LinearProgressIndicator(
-                            progress = { progressFraction },
-                            modifier = Modifier.fillMaxWidth().height(3.dp),
-                            color = CinemaColors.Primary,
-                            trackColor = CinemaColors.SurfaceBright,
-                        )
-                    }
-                }
+                val actions = buildActions(target)
+                ContinueWatchingCard(
+                    target = target,
+                    onClick = { onPlay(target.entry, target.file) },
+                    onMoreClick = { onOpenMenu(target, actions) },
+                    modifier = Modifier.fillParentMaxWidth(CinemaSizes.backdropFraction),
+                    backdropUrl = meta?.backdropUrl ?: meta?.posterUrl,
+                    actions = actions,
+                )
             }
         }
-        Spacer(Modifier.height(4.dp))
-        Text(
-            text = "Tu biblioteca",
-            style = MaterialTheme.typography.titleLarge,
-            color = CinemaColors.TextPrimary,
+    }
+}
+
+@Composable
+private fun MyListRowSection(
+    titles: List<SavedTitle>,
+    rawEntries: List<DownloadEntry>,
+    hideAdult: Boolean,
+    entriesByTitleKey: Map<String, List<DownloadEntry>>,
+    onSeeAll: () -> Unit,
+    onClick: (SavedTitle) -> Unit,
+    buildActions: (SavedTitle) -> LibraryCardActions,
+    onOpenMenu: (SavedTitle, LibraryCardActions) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs)) {
+        LibrarySectionHeader(
+            title = stringResource(R.string.library_row_my_list),
+            itemCount = titles.size,
+            onSeeAll = onSeeAll,
         )
-    }
-}
-
-@Composable
-private fun PosterGalleryCard(
-    card: LibraryMediaCardModel,
-    verifiedProbe: ContainerProbeResult?,
-    isProbingAudio: Boolean,
-    onOpenDetails: () -> Unit,
-    onQuickPlay: () -> Unit,
-) {
-    val previewFrames = rememberVideoPreviews(card.entry)
-    val frame = previewFrames?.lastOrNull()
-    val canPlay = card.flatVideos.any { it.canPlay }
-
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onOpenDetails),
-        shape = RoundedCornerShape(10.dp),
-        color = CinemaColors.Surface,
-        border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
-    ) {
-        Column {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(2f / 3f)
-                    .background(CinemaColors.SurfaceElevated),
-            ) {
-                when {
-                    !card.posterUrl.isNullOrBlank() -> AsyncImage(
-                        model = card.posterUrl,
-                        contentDescription = card.displayTitle,
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop,
-                    )
-                    frame != null -> Image(
-                        bitmap = frame.asImageBitmap(),
-                        contentDescription = card.displayTitle,
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop,
-                    )
-                    else -> PosterFallbackTile(title = card.displayTitle, kind = card.kind)
-                }
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    Color.Black.copy(alpha = 0.25f),
-                                    Color.Transparent,
-                                    Color.Black.copy(alpha = 0.72f),
-                                ),
-                            ),
-                        ),
-                )
-
-                // Top status badge
-                val badgeText = when {
-                    card.swarm.isError -> "Error"
-                    card.swarm.isDirectPlay -> "Direct Play"
-                    card.swarm.isCompleted -> "Listo"
-                    else -> "${(card.entry.progress * 100).toInt()}%"
-                }
-                val badgeColor = when {
-                    card.swarm.isError -> CinemaColors.Danger
-                    card.swarm.isCompleted || card.swarm.isDirectPlay -> CinemaColors.Secondary
-                    else -> CinemaColors.Primary
-                }
-                Surface(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(8.dp),
-                    shape = RoundedCornerShape(8.dp),
-                    color = Color.Black.copy(alpha = 0.68f),
-                ) {
-                    Text(
-                        text = badgeText,
-                        style = MaterialTheme.typography.labelSmall.tabular(),
-                        color = badgeColor,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                    )
-                }
-
-                if (verifiedProbe != null || isProbingAudio) {
-                    VerifiedAudioSummaryPill(
-                        probe = verifiedProbe,
-                        isProbing = isProbingAudio,
-                        compactText = true,
-                        overlayStyle = true,
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(start = 8.dp, bottom = 8.dp, end = if (canPlay) 52.dp else 8.dp),
-                    )
-                }
-
-                if (canPlay) {
-                    IconButton(
-                        onClick = onQuickPlay,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(6.dp)
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(CinemaColors.Primary.copy(alpha = 0.92f)),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.PlayArrow,
-                            contentDescription = "Reproducir",
-                            tint = Color.White,
-                        )
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = CinemaSpacing.screen),
+            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
+        ) {
+            items(
+                items = titles,
+                key = { it.key },
+            ) { saved ->
+                val matchingEntries = entriesByTitleKey[saved.key].orEmpty()
+                val counts = remember(matchingEntries, hideAdult) {
+                    if (matchingEntries.isNotEmpty()) {
+                        rawEntries.episodeProgressCounts(saved.key, hideAdult = hideAdult)
+                    } else {
+                        null
                     }
                 }
-            }
-
-            Column(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Text(
-                    text = card.displayTitle,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = CinemaColors.TextPrimary,
-                    minLines = 2,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val metaLine = buildList {
-                    card.year?.let { add(it.toString()) }
-                    if (card.flatVideos.size > 1) add("${card.flatVideos.size} ep.")
-                    if (card.swarm.downloadSpeedBps > 0L) add("↓ ${formatSpeed(card.swarm.downloadSpeedBps)}")
-                    else if (card.swarm.peersConnected > 0) add("${card.swarm.peersConnected} peers")
-                }.joinToString(" · ")
-                Text(
-                    text = metaLine.ifBlank { card.swarm.statusLabel },
-                    style = MaterialTheme.typography.bodySmall.tabular(),
-                    color = CinemaColors.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                val indicator = remember(matchingEntries) {
+                    resolveSavedTitleIndicator(matchingEntries)
+                }
+                val actions = buildActions(saved)
+                SavedTitlePosterCard(
+                    item = saved,
+                    onClick = { onClick(saved) },
+                    onMoreClick = { onOpenMenu(saved, actions) },
+                    modifier = Modifier.width(CinemaSizes.posterRow),
+                    indicator = indicator,
+                    watchedEpisodes = counts?.watched ?: 0,
+                    totalEpisodes = counts?.total ?: 0,
+                    actions = actions,
                 )
             }
         }
@@ -603,99 +771,111 @@ private fun PosterGalleryCard(
 }
 
 @Composable
-private fun LibraryListCard(
-    card: LibraryMediaCardModel,
-    verifiedProbe: ContainerProbeResult?,
-    isProbingAudio: Boolean,
-    onOpenDetails: () -> Unit,
-    onQuickPlay: () -> Unit,
-    onPauseResume: () -> Unit,
+private fun EntryPosterRowSection(
+    sectionTitle: String,
+    entries: List<DownloadEntry>,
+    rawEntries: List<DownloadEntry>,
+    metadataMap: Map<String, MediaMetadata>,
+    hideAdult: Boolean,
+    onSeeAll: () -> Unit,
+    onClick: (DownloadEntry) -> Unit,
+    buildActions: (DownloadEntry) -> LibraryCardActions,
+    onOpenMenu: (DownloadEntry, LibraryCardActions) -> Unit,
 ) {
-    val canPlay = card.flatVideos.any { it.canPlay }
+    Column(verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs)) {
+        LibrarySectionHeader(
+            title = sectionTitle,
+            itemCount = entries.size,
+            onSeeAll = onSeeAll,
+        )
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = CinemaSpacing.screen),
+            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
+        ) {
+            items(
+                items = entries,
+                key = { it.key },
+            ) { entry ->
+                val parsed = remember(entry.title, entry.media?.type) {
+                    MediaTitleParser.parse(
+                        entry.title,
+                        isAnimeHint = entry.media?.type.equals("anime", ignoreCase = true),
+                    )
+                }
+                val posterOverride = entry.media?.posterUrl ?: metadataMap[parsed.lookupKey]?.posterUrl
+                val key = titleKey(entry)
+                val counts = remember(rawEntries, key, hideAdult) {
+                    rawEntries.episodeProgressCounts(key, hideAdult = hideAdult)
+                }
+                val actions = buildActions(entry)
+                EntryPosterCard(
+                    entry = entry,
+                    onClick = { onClick(entry) },
+                    onMoreClick = { onOpenMenu(entry, actions) },
+                    modifier = Modifier.width(CinemaSizes.posterRow),
+                    posterUrlOverride = posterOverride,
+                    watchedEpisodes = counts.watched,
+                    totalEpisodes = counts.total,
+                    actions = actions,
+                )
+            }
+        }
+    }
+}
+
+private fun resolveSavedTitleIndicator(matchingEntries: List<DownloadEntry>): LibraryPosterIndicator {
+    if (matchingEntries.isEmpty()) return LibraryPosterIndicator.None
+    val allVideos = matchingEntries.flatMap { e ->
+        e.files.filter { it.name.isVideoName() || it.path.isVideoName() }
+    }
+    if (allVideos.isNotEmpty() && allVideos.all { it.completedAt > 0L }) {
+        return LibraryPosterIndicator.Watched
+    }
+    val hasCompletedDownload = matchingEntries.any {
+        !it.directPlay && it.downloadShelfState() == DownloadShelfState.COMPLETED
+    }
+    if (hasCompletedDownload) {
+        return LibraryPosterIndicator.Downloaded
+    }
+    return LibraryPosterIndicator.None
+}
+
+@Composable
+private fun MigrationNoticeBanner(
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onOpenDetails),
-        shape = RoundedCornerShape(10.dp),
-        color = CinemaColors.Surface,
-        border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(CinemaRadius.md),
+        color = CinemaColors.SurfaceElevated,
+        border = BorderStroke(CinemaSpacing.hair / 2, CinemaColors.HairlineBorder),
     ) {
         Row(
-            modifier = Modifier.padding(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = CinemaSpacing.md,
+                    end = CinemaSpacing.xs,
+                    top = CinemaSpacing.xs,
+                    bottom = CinemaSpacing.xs,
+                ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
         ) {
-            Box(
-                modifier = Modifier
-                    .width(68.dp)
-                    .height(102.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(CinemaColors.SurfaceElevated),
-            ) {
-                if (!card.posterUrl.isNullOrBlank()) {
-                    AsyncImage(
-                        model = card.posterUrl,
-                        contentDescription = card.displayTitle,
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop,
-                    )
-                } else {
-                    PosterFallbackTile(title = card.displayTitle, kind = card.kind)
-                }
-            }
-            Column(
+            Text(
+                text = stringResource(R.string.library_migration_banner),
+                style = MaterialTheme.typography.bodySmall,
+                color = CinemaColors.TextPrimary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+            )
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = CinemaSizes.touchMin),
             ) {
-                Text(
-                    text = card.displayTitle,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = CinemaColors.TextPrimary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val telemetry = buildList {
-                    add(card.swarm.statusLabel)
-                    if (card.swarm.downloadSpeedBps > 0L) add("↓ ${formatSpeed(card.swarm.downloadSpeedBps)}")
-                    if (card.entry.total > 0L) add("${formatBytes(card.entry.downloaded)} / ${formatBytes(card.entry.total)}")
-                }.joinToString(" · ")
-                Text(
-                    text = telemetry,
-                    style = MaterialTheme.typography.bodySmall.tabular(),
-                    color = CinemaColors.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                VerifiedAudioSummaryPill(
-                    probe = verifiedProbe,
-                    isProbing = isProbingAudio,
-                )
-                if (!card.swarm.isCompleted && !card.swarm.isDirectPlay) {
-                    LinearProgressIndicator(
-                        progress = { card.entry.progress },
-                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
-                        color = CinemaColors.Primary,
-                        trackColor = CinemaColors.SurfaceBright,
-                    )
-                }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onPauseResume) {
-                    Icon(
-                        imageVector = if (card.entry.paused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                        contentDescription = if (card.entry.paused) "Reanudar descarga" else "Pausar descarga",
-                        tint = CinemaColors.TextSecondary,
-                    )
-                }
-                if (canPlay) {
-                    IconButton(onClick = onQuickPlay) {
-                        Icon(
-                            imageVector = Icons.Default.PlayArrow,
-                            contentDescription = "Reproducir",
-                            tint = CinemaColors.Primary,
-                        )
-                    }
-                }
+                Text(text = stringResource(R.string.library_migration_banner_dismiss))
             }
         }
     }
@@ -708,10 +888,13 @@ fun PosterFallbackTile(title: String, kind: MediaKind) {
             .fillMaxSize()
             .background(
                 Brush.linearGradient(
-                    colors = listOf(CinemaColors.SurfaceElevated, CinemaColors.PrimaryMuted.copy(alpha = 0.45f)),
+                    colors = listOf(
+                        CinemaColors.SurfaceElevated,
+                        CinemaColors.PrimaryMuted.copy(alpha = 0.45f),
+                    ),
                 ),
             )
-            .padding(12.dp),
+            .padding(CinemaSpacing.sm),
     ) {
         Text(
             text = when (kind) {
@@ -722,6 +905,8 @@ fun PosterFallbackTile(title: String, kind: MediaKind) {
             },
             style = MaterialTheme.typography.labelSmall,
             color = CinemaColors.Primary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.align(Alignment.TopStart),
         )
         Text(
@@ -740,65 +925,84 @@ private fun EmptyGalleryState(
     onOpenAddSheet: () -> Unit,
     onNavigateDiscover: () -> Unit,
     onNavigateSearch: () -> Unit,
-    castState: CastSessionState = CastSessionState(),
-    onOpenCast: (() -> Unit)? = null,
 ) {
     Box(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(CinemaSpacing.lg),
         contentAlignment = Alignment.Center,
     ) {
         Surface(
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(CinemaRadius.lg),
             color = CinemaColors.Surface,
-            border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
+            border = BorderStroke(CinemaSpacing.hair / 2, CinemaColors.HairlineBorder),
         ) {
             Column(
-                modifier = Modifier.padding(24.dp),
+                modifier = Modifier.padding(CinemaSpacing.lg),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
             ) {
                 Icon(
                     imageVector = Icons.Default.Movie,
                     contentDescription = null,
                     tint = CinemaColors.Primary,
-                    modifier = Modifier.size(44.dp),
+                    modifier = Modifier.size(CinemaSizes.touchMin),
                 )
                 Text(
-                    text = "Tu sala de cine está vacía",
+                    text = stringResource(R.string.library_empty_root),
                     style = MaterialTheme.typography.titleLarge,
                     color = CinemaColors.TextPrimary,
+                    textAlign = TextAlign.Center,
                 )
-                Text(
-                    text = "Explora estrenos, busca torrents en múltiples indexadores HTTPS o pega un magnet link para reproducir al instante sin publicidad.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = CinemaColors.TextSecondary,
-                )
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(CinemaSpacing.xxs))
                 Button(
                     onClick = onNavigateDiscover,
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = CinemaSizes.buttonPrimary),
                 ) {
                     Icon(Icons.Default.Explore, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Explorar catálogo")
+                    Spacer(Modifier.width(CinemaSpacing.xs))
+                    Text(
+                        text = stringResource(R.string.library_empty_root_action),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 OutlinedButton(
                     onClick = onNavigateSearch,
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = CinemaSizes.buttonPrimary),
                 ) {
                     Icon(Icons.Default.Search, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Buscar torrents")
+                    Spacer(Modifier.width(CinemaSpacing.xs))
+                    Text(
+                        text = stringResource(R.string.a11y_search),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 OutlinedButton(
                     onClick = onOpenAddSheet,
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = CinemaSizes.buttonPrimary),
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Pegar magnet o .torrent")
+                    Spacer(Modifier.width(CinemaSpacing.xs))
+                    Text(
+                        text = stringResource(R.string.a11y_add_torrent),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
     }
 }
+
+private fun String.isVideoName(): Boolean =
+    substringAfterLast('.', "").lowercase() in setOf(
+        "mp4", "mkv", "avi", "mov", "webm", "m4v", "ts", "m2ts",
+    )
