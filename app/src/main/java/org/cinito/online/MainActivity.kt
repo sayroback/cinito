@@ -30,11 +30,17 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Explore
@@ -70,6 +76,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -97,6 +104,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import org.cinito.online.cast.CastAudioTrack
 import org.cinito.online.cast.CastDevice
@@ -128,6 +137,8 @@ import org.cinito.online.ui.explore.ExploreCoordinator
 import org.cinito.online.ui.explore.QuickStreamSheet
 import org.cinito.online.ui.library.GalleryLibraryScreen
 import org.cinito.online.ui.library.LibraryGalleryBuilder
+import org.cinito.online.ui.library.LibrarySection
+import org.cinito.online.ui.library.LibrarySeeAllScreen
 import org.cinito.online.ui.library.MediaDetailsScreen
 import org.cinito.online.ui.player.CastDeviceSheetContent
 import org.cinito.online.ui.player.CastMiniControlBar
@@ -141,13 +152,17 @@ import webtor.app.AddSheet
 import webtor.app.ClearAllDialog
 import webtor.app.DeleteDialog
 import webtor.app.DownloadEntry
+import webtor.app.ExitReason
 import webtor.app.LibraryFilter
+import webtor.app.LibraryMediaRef
 import webtor.app.LibrarySession
 import webtor.app.LibrarySort
 import webtor.app.PlaybackItem
 import webtor.app.PlaybackProvider
 import webtor.app.PrepareMode
 import webtor.app.PrepareScreen
+import webtor.app.SavedTitle
+import webtor.app.SavedTitleStore
 import webtor.app.Screen
 import webtor.app.SettingsScreen
 import webtor.app.TorrentFilesScreen
@@ -155,13 +170,22 @@ import webtor.app.UiEvent
 import webtor.app.UiState
 import webtor.app.WebtorApp
 import webtor.app.applyFilter
+import webtor.app.downloadRows
+import webtor.app.externalPlaybackQualifies
 import webtor.app.extractTorrentLink
 import webtor.app.filterLibrary
 import webtor.app.findMatchingEpisodeFileIndex
+import webtor.app.formatBytes
 import webtor.app.hasMultipleVideos
+import webtor.app.historyRows
 import webtor.app.infoHashFromMagnet
+import webtor.app.isAdultEntry
 import webtor.app.isTorrentFileSource
+import webtor.app.isVideoName
 import webtor.app.mimeFor
+import webtor.app.myList
+import webtor.app.savedTitleKey
+import webtor.app.titleKey
 import webtor.app.playbackFiles
 import webtor.app.prefetchStatus
 import webtor.app.returnedPlaybackUri
@@ -512,13 +536,21 @@ class CineViewModel(application: Application) : AndroidViewModel(application) {
         castEpisodeSwitchJob?.cancel()
         castEpisodeSwitchJob = null
         val current = _activeEvent.value ?: return
+        val playerState = playerController.state.value
+        val castError = app.castManager.session.value.errorMessage
+        val exitReason = when {
+            playerState.errorMessage != null -> ExitReason.PLAYER_ERROR
+            !reportLocalPlayer && !castError.isNullOrBlank() -> ExitReason.CAST_ERROR
+            playerState.isBuffering -> ExitReason.STALL
+            else -> ExitReason.USER
+        }
         if (reportLocalPlayer) {
             playerController.stopAndReport()
         } else {
             playerController.stopWithoutReporting()
         }
         app.httpPlaybackLease.finish(current.uri)
-        session.finishPlayback(current.bookmarkUris[current.uri] ?: current.uri)
+        session.finishPlayback(current.bookmarkUris[current.uri] ?: current.uri, exitReason)
         _playerMinimized.value = false
         _activeEvent.value = null
     }
@@ -526,22 +558,49 @@ class CineViewModel(application: Application) : AndroidViewModel(application) {
     fun enrichLibraryMetadata(entries: List<DownloadEntry>, enabled: Boolean) {
         if (!enabled) return
         viewModelScope.launch {
-            val missing = entries
+            val eligible = entries
                 .filter { !webtor.app.isTorrentFileSource(it.source) }
-                .map { MediaTitleParser.parse(it.title) }
-                .filter { it.kind == org.cinito.online.metadata.MediaKind.MOVIE || it.kind == org.cinito.online.metadata.MediaKind.SERIES || it.kind == org.cinito.online.metadata.MediaKind.ANIME }
+                .map { it to MediaTitleParser.parse(it.title) }
+                .filter { (_, parsed) ->
+                    parsed.kind == org.cinito.online.metadata.MediaKind.MOVIE ||
+                        parsed.kind == org.cinito.online.metadata.MediaKind.SERIES ||
+                        parsed.kind == org.cinito.online.metadata.MediaKind.ANIME
+                }
+            if (eligible.isEmpty()) return@launch
+            val missing = eligible
+                .map { (_, parsed) -> parsed }
                 .distinctBy { it.lookupKey }
                 .filter { !_libraryMetadata.value.containsKey(it.lookupKey) }
-            if (missing.isEmpty()) return@launch
-            coroutineScope {
-                val fetched = missing.map { parsed ->
-                    async {
-                        parsed.lookupKey to app.metadataRepository.resolveForParsedTitle(parsed)
-                    }
-                }.awaitAll()
-                val additions = fetched.mapNotNull { (k, v) -> if (v != null) k to v else null }.toMap()
-                if (additions.isNotEmpty()) {
-                    _libraryMetadata.update { it + additions }
+            val additions = if (missing.isEmpty()) {
+                emptyMap()
+            } else {
+                val semaphore = Semaphore(4)
+                coroutineScope {
+                    val fetched = missing.map { parsed ->
+                        async {
+                            semaphore.withPermit {
+                                parsed.lookupKey to app.metadataRepository.resolveForParsedTitle(parsed)
+                            }
+                        }
+                    }.awaitAll()
+                    fetched.mapNotNull { (k, v) -> if (v != null) k to v else null }.toMap()
+                }
+            }
+            if (additions.isNotEmpty()) {
+                _libraryMetadata.update { it + additions }
+            }
+            val currentMetadata = _libraryMetadata.value
+            for ((entry, parsed) in eligible) {
+                if (!entry.media.isMissingOrIncomplete()) continue
+                val resolved = additions[parsed.lookupKey] ?: currentMetadata[parsed.lookupKey] ?: continue
+                val resolvedMediaRef = resolved.toLibraryMediaRef(
+                    season = parsed.season ?: entry.media?.season,
+                    episode = parsed.episode ?: entry.media?.episode,
+                )
+                if (resolvedMediaRef != entry.media &&
+                    (!resolvedMediaRef.id.isNullOrBlank() || !resolvedMediaRef.posterUrl.isNullOrBlank())
+                ) {
+                    session.attachMedia(entry.key, resolvedMediaRef)
                 }
             }
         }
@@ -567,25 +626,30 @@ class MainActivity : ComponentActivity() {
     private var launchedPlaybackUri: String? = null
     private var launchedPlaybackItems: Set<String> = emptySet()
     private var launchedBookmarkUris: Map<String, String> = emptyMap()
+    private var launchedExternalAtMs: Long = 0L
+    private val pendingHistoryRemovalKeys = mutableSetOf<String>()
 
     private val externalViewer = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val data = result.data
         @Suppress("DEPRECATION")
         fun number(key: String): Long? = (data?.extras?.get(key) as? Number)?.toLong()
+        val returnedAtMs = System.currentTimeMillis()
         val position = number("extra_position") ?: number("position")
         val uri = returnedPlaybackUri(data?.data?.toString(), launchedPlaybackUri, launchedPlaybackItems)
         if (position != null && uri != null) {
-            session.recordPlaybackPosition(
-                launchedBookmarkUris[uri] ?: uri,
-                position,
-                number("extra_duration") ?: number("duration") ?: 0L,
-            )
+            val bookmarkUri = launchedBookmarkUris[uri] ?: uri
+            val duration = number("extra_duration") ?: number("duration") ?: 0L
+            session.recordPlaybackPosition(bookmarkUri, position, duration)
+            if (launchedExternalAtMs > 0L && externalPlaybackQualifies(launchedExternalAtMs, returnedAtMs, position)) {
+                session.qualifyExternalPlayback(bookmarkUri)
+            }
         }
         app.httpPlaybackLease.finish(launchedPlaybackUri)
         session.finishPlayback(launchedBookmarkUris[launchedPlaybackUri] ?: launchedPlaybackUri)
         launchedPlaybackUri = null
         launchedPlaybackItems = emptySet()
         launchedBookmarkUris = emptyMap()
+        launchedExternalAtMs = 0L
     }
 
     private val subtitlePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -637,6 +701,7 @@ class MainActivity : ComponentActivity() {
         outState.putStringArrayList("playbackItems", ArrayList(launchedPlaybackItems))
         outState.putStringArrayList("bookmarkUrisFrom", ArrayList(launchedBookmarkUris.keys))
         outState.putStringArrayList("bookmarkUrisTo", ArrayList(launchedBookmarkUris.values))
+        outState.putLong("launchedExternalAtMs", launchedExternalAtMs)
         super.onSaveInstanceState(outState)
     }
 
@@ -668,6 +733,7 @@ class MainActivity : ComponentActivity() {
         launchedPlaybackItems = savedInstanceState?.getStringArrayList("playbackItems")?.toSet().orEmpty()
         launchedBookmarkUris = savedInstanceState?.getStringArrayList("bookmarkUrisFrom").orEmpty()
             .zip(savedInstanceState?.getStringArrayList("bookmarkUrisTo").orEmpty()).toMap()
+        launchedExternalAtMs = savedInstanceState?.getLong("launchedExternalAtMs", 0L) ?: 0L
 
         lifecycleScope.launch {
             session.awaitInitialization()
@@ -695,6 +761,7 @@ class MainActivity : ComponentActivity() {
 
             var currentTab by rememberSaveable { mutableStateOf(MainTab.Library) }
             var selectedDetailsKey by rememberSaveable { mutableStateOf<String?>(null) }
+            var selectedLibrarySection by rememberSaveable { mutableStateOf<LibrarySection?>(null) }
             var showAdvancedEngineSettings by rememberSaveable { mutableStateOf(false) }
             var showAllowMobileConfirmDialog by rememberSaveable { mutableStateOf(false) }
             var libraryFilter by rememberSaveable { mutableStateOf(LibraryFilter.ALL) }
@@ -704,6 +771,109 @@ class MainActivity : ComponentActivity() {
             var showGlobalCastRemote by rememberSaveable { mutableStateOf(false) }
 
             val snackbarHostState = remember { SnackbarHostState() }
+            val uiScope = rememberCoroutineScope()
+
+            val savedTitleKeys = remember(engineState.savedTitles) {
+                engineState.savedTitles.mapTo(HashSet()) { it.key }
+            }
+            val migrationPrefs = remember(app) {
+                app.getSharedPreferences(SavedTitleStore.PREFS_NAME, Context.MODE_PRIVATE)
+            }
+            var migrationBannerDismissed by remember {
+                mutableStateOf(migrationPrefs.getBoolean("migrationBannerDismissed", false))
+            }
+            var migrationBannerEligible by remember { mutableStateOf(false) }
+            LaunchedEffect(migrationBannerDismissed, engineState.savedTitles, engineState.library) {
+                if (!migrationBannerDismissed && !migrationBannerEligible) {
+                    val hasMigratedOrPriorData = engineState.savedTitles.isNotEmpty() ||
+                        engineState.library.any { it.lastPlayedAt != null }
+                    if (hasMigratedOrPriorData) {
+                        migrationBannerEligible = true
+                    }
+                }
+            }
+            val showMigrationBanner = migrationBannerEligible && !migrationBannerDismissed
+            val dismissMigrationBanner: () -> Unit = {
+                migrationBannerDismissed = true
+                migrationPrefs.edit().putBoolean("migrationBannerDismissed", true).apply()
+            }
+
+            fun unsaveWithUndo(saved: SavedTitle) {
+                val keepsDownload = engineState.library.any {
+                    titleKey(it) == saved.key && !it.directPlay
+                }
+                session.unsaveTitle(saved.key)
+                uiScope.launch {
+                    val messageRes = if (keepsDownload) {
+                        R.string.snackbar_removed_my_list_kept_download
+                    } else {
+                        R.string.snackbar_removed_my_list
+                    }
+                    val res = snackbarHostState.showSnackbar(
+                        message = getString(messageRes),
+                        actionLabel = getString(R.string.snackbar_action_undo),
+                        duration = SnackbarDuration.Short,
+                    )
+                    if (res == SnackbarResult.ActionPerformed) {
+                        session.saveTitle(saved)
+                    }
+                }
+            }
+
+            val toggleMyListForSavedTitle: (SavedTitle) -> Unit = { saved ->
+                if (saved.key in savedTitleKeys) {
+                    unsaveWithUndo(saved)
+                } else {
+                    session.saveTitle(saved)
+                }
+            }
+
+            val toggleMyListForEntry: (DownloadEntry) -> Unit = { entry ->
+                val tKey = titleKey(entry)
+                val existing = engineState.savedTitles.firstOrNull { it.key == tKey }
+                if (existing != null) {
+                    unsaveWithUndo(existing)
+                } else {
+                    val parsed = MediaTitleParser.parse(entry.title)
+                    val meta = metadataMap[parsed.lookupKey]
+                    val mediaId = entry.media?.id?.takeIf { it.isNotBlank() }
+                    session.saveTitle(
+                        SavedTitle(
+                            key = savedTitleKey(mediaId, entry.key),
+                            mediaId = mediaId,
+                            type = entry.media?.type?.takeIf { it.isNotBlank() } ?: meta?.type,
+                            title = entry.media?.title?.takeIf { it.isNotBlank() }
+                                ?: meta?.title?.takeIf { it.isNotBlank() }
+                                ?: parsed.cleanTitle.ifBlank { entry.title },
+                            year = entry.media?.year ?: meta?.year,
+                            posterUrl = entry.media?.posterUrl ?: meta?.posterUrl,
+                            savedAt = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }
+
+            val toggleWatchedForEntry: (DownloadEntry) -> Unit = { entry ->
+                val videoFiles = entry.files.filter { it.name.isVideoName() || it.path.isVideoName() }
+                val targetWatched = !(videoFiles.isNotEmpty() && videoFiles.all { it.completedAt > 0L })
+                videoFiles.forEach { file ->
+                    session.markWatched(entry.key, file.index, targetWatched)
+                }
+            }
+
+            val openSavedTitle: (SavedTitle) -> Unit = { saved ->
+                val matchingEntry = engineState.library.firstOrNull { titleKey(it) == saved.key }
+                if (matchingEntry != null) {
+                    selectedDetailsKey = matchingEntry.key
+                } else if (!saved.mediaId.isNullOrBlank()) {
+                    vm.explore.openCatalogMedia(saved.toMediaMetadata())
+                } else {
+                    selectedLibrarySection = null
+                    vm.explore.onSearchQueryChange(saved.title)
+                    vm.explore.submitSearch()
+                    currentTab = MainTab.Search
+                }
+            }
 
             LaunchedEffect(vm) {
                 vm.openTvRemoteRequests.collect {
@@ -749,19 +919,7 @@ class MainActivity : ComponentActivity() {
                 val msg = engineState.message
                 if (!msg.isNullOrBlank()) {
                     session.consumeMessage()
-                    if (msg == "Descarga iniciada en Biblioteca" && currentTab != MainTab.Library) {
-                        val res = snackbarHostState.showSnackbar(
-                            message = msg,
-                            actionLabel = "Ver",
-                            duration = SnackbarDuration.Short,
-                        )
-                        if (res == SnackbarResult.ActionPerformed) {
-                            vm.explore.closeCatalogMedia()
-                            currentTab = MainTab.Library
-                        }
-                    } else {
-                        snackbarHostState.showSnackbar(msg)
-                    }
+                    snackbarHostState.showSnackbar(msg)
                 }
             }
             LaunchedEffect(
@@ -783,7 +941,49 @@ class MainActivity : ComponentActivity() {
 
             LaunchedEffect(Unit) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                    session.events.collect { event -> handleEvent(event) }
+                    session.events.collect { event ->
+                        when (event) {
+                            is UiEvent.DownloadStarted -> launch {
+                                val res = snackbarHostState.showSnackbar(
+                                    message = getString(R.string.snackbar_download_started),
+                                    actionLabel = if (currentTab != MainTab.Library) {
+                                        getString(R.string.snackbar_action_view)
+                                    } else {
+                                        null
+                                    },
+                                    duration = SnackbarDuration.Short,
+                                )
+                                if (res == SnackbarResult.ActionPerformed) {
+                                    vm.explore.closeCatalogMedia()
+                                    currentTab = MainTab.Library
+                                }
+                            }
+                            is UiEvent.HistoryRemoved -> {
+                                pendingHistoryRemovalKeys.addAll(event.keys)
+                                launch {
+                                    val res = snackbarHostState.showSnackbar(
+                                        message = getString(R.string.snackbar_removed_history),
+                                        actionLabel = getString(R.string.snackbar_action_undo),
+                                        duration = SnackbarDuration.Long,
+                                    )
+                                    pendingHistoryRemovalKeys.removeAll(event.keys)
+                                    when (res) {
+                                        SnackbarResult.ActionPerformed -> {
+                                            event.keys.forEach { key ->
+                                                session.undoRemoveFromHistory(key, 0L)
+                                            }
+                                        }
+                                        SnackbarResult.Dismissed -> {
+                                            event.keys.forEach { key ->
+                                                session.finalizeRemoveFromHistory(key)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            else -> handleEvent(event)
+                        }
+                    }
                 }
             }
             LaunchedEffect(app.castManager) {
@@ -908,6 +1108,11 @@ class MainActivity : ComponentActivity() {
                         onStopCastingToPhone = { vm.switchActiveCastToPhone(prefs) },
                         onCastDisconnectTv = vm::disconnectTvAndClearPlayback,
                         onSaveDirectPlay = session::promoteDirectPlayToDownload,
+                        isInMyList = activeEntry != null && titleKey(activeEntry) in savedTitleKeys,
+                        onToggleMyList = activeEntry?.let { entry -> { toggleMyListForEntry(entry) } },
+                        downloadProgressPercent = activeEntry
+                            ?.takeIf { !it.directPlay && !it.complete }
+                            ?.let { (it.progress * 100f).toInt().coerceIn(0, 99) },
                         onOpenExternalCast = {
                             val currentPlayback = vm.activePlaybackEvent.value ?: playback
                             val wasConnected = castState.isConnected
@@ -941,7 +1146,13 @@ class MainActivity : ComponentActivity() {
                         onPlayFile = session::playPreparedFile,
                     )
                 } else if (engineState.prepareMode == PrepareMode.ChooseFiles) {
-                    Column(modifier = Modifier.fillMaxSize()) {
+                    // Host secundario: consume el inset inferior de navigationBars (LIBRARY_REDESIGN §6.5).
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+                            .consumeWindowInsets(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)),
+                    ) {
                         Box(modifier = Modifier.weight(1f).fillMaxSize()) {
                             val prepareHash = engineState.prepare?.torrent?.infoHash?.trim()?.lowercase()
                             val cachedPrepareProbe = prepareHash?.let { searchState.probeResultsByHash[it] }
@@ -981,7 +1192,13 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 } else if (filesEntry != null) {
-                    Column(modifier = Modifier.fillMaxSize()) {
+                    // Host secundario: consume el inset inferior de navigationBars (LIBRARY_REDESIGN §6.5).
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+                            .consumeWindowInsets(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)),
+                    ) {
                         Box(modifier = Modifier.weight(1f).fillMaxSize()) {
                             TorrentFilesScreen(
                                 entry = filesEntry,
@@ -1044,7 +1261,13 @@ class MainActivity : ComponentActivity() {
                     val card = remember(detailsEntry, metadataMap[parsed.lookupKey]) {
                         LibraryGalleryBuilder.buildCardModel(detailsEntry, metadataMap[parsed.lookupKey])
                     }
-                    Column(modifier = Modifier.fillMaxSize()) {
+                    // Host secundario: consume el inset inferior de navigationBars (LIBRARY_REDESIGN §6.5).
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+                            .consumeWindowInsets(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)),
+                    ) {
                         Box(modifier = Modifier.weight(1f).fillMaxSize()) {
                             MediaDetailsScreen(
                                 card = card,
@@ -1065,6 +1288,24 @@ class MainActivity : ComponentActivity() {
                                     selectedDetailsKey = null
                                     session.requestDelete(entry)
                                 },
+                                isInMyList = titleKey(detailsEntry) in savedTitleKeys,
+                                onToggleMyList = { toggleMyListForEntry(detailsEntry) },
+                                onFindSource = {
+                                    val parsedTitle = MediaTitleParser.parse(detailsEntry.title)
+                                    val query = buildString {
+                                        append(detailsEntry.media?.title ?: parsedTitle.cleanTitle.ifBlank { detailsEntry.title })
+                                        detailsEntry.media?.year?.let { append(" $it") }
+                                    }.trim()
+                                    selectedDetailsKey = null
+                                    selectedLibrarySection = null
+                                    vm.explore.onSearchQueryChange(query)
+                                    vm.explore.submitSearch()
+                                    currentTab = MainTab.Search
+                                },
+                            )
+                            SnackbarHost(
+                                hostState = snackbarHostState,
+                                modifier = Modifier.align(Alignment.BottomCenter),
                             )
                         }
                         ActiveCastMiniBar(
@@ -1075,8 +1316,14 @@ class MainActivity : ComponentActivity() {
                             onStopCasting = stopOrDisconnectCast,
                         )
                     }
-                } else if (currentTab == MainTab.Discover && activeCatalogDetail != null) {
-                    Column(modifier = Modifier.fillMaxSize()) {
+                } else if (activeCatalogDetail != null && (currentTab == MainTab.Discover || currentTab == MainTab.Library)) {
+                    // Host secundario: consume el inset inferior de navigationBars (LIBRARY_REDESIGN §6.5).
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+                            .consumeWindowInsets(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)),
+                    ) {
                         Box(modifier = Modifier.weight(1f).fillMaxSize()) {
                             CatalogDetailsScreen(
                                 detail = activeCatalogDetail,
@@ -1105,6 +1352,7 @@ class MainActivity : ComponentActivity() {
                                         season = season,
                                         episode = ep,
                                         displayTitle = titleLabel,
+                                        media = activeCatalogDetail.media,
                                         onOpenExistingDetails = { key -> selectedDetailsKey = key },
                                     )
                                 },
@@ -1113,6 +1361,7 @@ class MainActivity : ComponentActivity() {
                                         result = res,
                                         directPlay = false,
                                         displayTitle = titleLabel,
+                                        media = activeCatalogDetail.media,
                                         onOpenExistingDetails = { key -> selectedDetailsKey = key },
                                     )
                                 },
@@ -1130,10 +1379,92 @@ class MainActivity : ComponentActivity() {
                                     currentTab = MainTab.Search
                                 },
                                 onScrollChanged = vm.explore::saveDetailScroll,
+                                isInMyList = activeCatalogDetail.media.id in savedTitleKeys,
+                                onToggleMyList = {
+                                    val m = activeCatalogDetail.media
+                                    val existing = engineState.savedTitles.firstOrNull { it.key == m.id }
+                                    if (existing != null) {
+                                        unsaveWithUndo(existing)
+                                    } else {
+                                        session.saveTitle(
+                                            SavedTitle(
+                                                key = m.id,
+                                                mediaId = m.id,
+                                                type = m.type,
+                                                title = m.title,
+                                                year = m.year,
+                                                posterUrl = m.posterUrl,
+                                                savedAt = System.currentTimeMillis(),
+                                            ),
+                                        )
+                                    }
+                                },
                             )
                             SnackbarHost(
                                 hostState = snackbarHostState,
                                 modifier = Modifier.align(androidx.compose.ui.Alignment.BottomCenter),
+                            )
+                        }
+                        ActiveCastMiniBar(
+                            castState = castState,
+                            onOpenRemote = { showGlobalCastRemote = true },
+                            onTogglePlayPause = app.castManager::togglePlayPause,
+                            onNextEpisode = nextCastEpisodeFn,
+                            onStopCasting = stopOrDisconnectCast,
+                        )
+                    }
+                } else if (selectedLibrarySection != null && currentTab == MainTab.Library) {
+                    val activeSection = selectedLibrarySection!!
+                    BackHandler { selectedLibrarySection = null }
+                    val myListItems = remember(engineState.savedTitles, prefs.hideAdultContent) {
+                        engineState.savedTitles.myList(hideAdult = prefs.hideAdultContent)
+                    }
+                    val historyEntries = remember(engineState.library, prefs.hideAdultContent) {
+                        engineState.library.historyRows(hideAdult = prefs.hideAdultContent)
+                    }
+                    val downloadEntries = remember(engineState.library, prefs.hideAdultContent) {
+                        engineState.library.downloadRows(hideAdult = prefs.hideAdultContent)
+                    }
+                    val freeSpaceText = remember(engineState.freeBytes) {
+                        if (engineState.freeBytes > 0L) formatBytes(engineState.freeBytes) else null
+                    }
+                    // Host secundario: consume el inset inferior de navigationBars (LIBRARY_REDESIGN §6.5).
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+                            .consumeWindowInsets(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)),
+                    ) {
+                        Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                            LibrarySeeAllScreen(
+                                section = activeSection,
+                                myListItems = myListItems,
+                                historyEntries = historyEntries,
+                                downloadEntries = downloadEntries,
+                                allEntries = engineState.library,
+                                savedTitleKeys = savedTitleKeys,
+                                engineStatusLine = engineState.statusLine,
+                                freeSpaceText = freeSpaceText,
+                                onBack = { selectedLibrarySection = null },
+                                onOpenSavedTitle = openSavedTitle,
+                                onOpenEntry = { entry -> selectedDetailsKey = entry.key },
+                                onQuickPlayEntry = { entry, file -> session.play(entry, file.index) },
+                                onPauseResumeDownload = { entry ->
+                                    if (entry.paused) session.resume(entry) else session.pause(entry)
+                                },
+                                onToggleMyListForSaved = toggleMyListForSavedTitle,
+                                onToggleMyListForEntry = toggleMyListForEntry,
+                                onToggleWatched = toggleWatchedForEntry,
+                                onRemoveFromHistory = { entry -> session.removeFromHistory(entry.key) },
+                                onDeleteDownload = session::requestDelete,
+                                onExplore = {
+                                    selectedLibrarySection = null
+                                    currentTab = MainTab.Discover
+                                },
+                            )
+                            SnackbarHost(
+                                hostState = snackbarHostState,
+                                modifier = Modifier.align(Alignment.BottomCenter),
                             )
                         }
                         ActiveCastMiniBar(
@@ -1232,31 +1563,16 @@ class MainActivity : ComponentActivity() {
                                 saveableStateHolder.SaveableStateProvider(currentTab.name) {
                                 when (currentTab) {
                                     MainTab.Library -> {
-                                        val libraryEntries = remember(engineState.library, prefs.hideAdultContent) {
+                                        val hiddenAdultCount = remember(engineState.library, prefs.hideAdultContent) {
                                             if (prefs.hideAdultContent) {
-                                                engineState.library.filterNot { SearchUtils.isAdultContent(it.title) }
+                                                engineState.library.count(::isAdultEntry)
                                             } else {
-                                                engineState.library
-                                            }
-                                        }
-                                        val hiddenAdultCount = remember(engineState.library, libraryEntries) {
-                                            (engineState.library.size - libraryEntries.size).coerceAtLeast(0)
-                                        }
-                                        val visibleEntries = remember(libraryEntries, libraryFilter, librarySort, librarySearchQuery) {
-                                            libraryEntries
-                                                .applyFilter(libraryFilter)
-                                                .filterLibrary(librarySearchQuery)
-                                                .stableLibrarySort(librarySort)
-                                        }
-                                        val galleryCards = remember(visibleEntries, metadataMap) {
-                                            visibleEntries.map { entry ->
-                                                val parsed = MediaTitleParser.parse(entry.title)
-                                                LibraryGalleryBuilder.buildCardModel(entry, metadataMap[parsed.lookupKey])
+                                                0
                                             }
                                         }
                                         GalleryLibraryScreen(
-                                            cards = galleryCards,
-                                            rawEntries = libraryEntries,
+                                            cards = emptyList(),
+                                            rawEntries = engineState.library,
                                             metadataMap = metadataMap,
                                             viewMode = prefs.libraryViewMode,
                                             filter = libraryFilter,
@@ -1278,6 +1594,35 @@ class MainActivity : ComponentActivity() {
                                             castState = castState,
                                             onOpenCast = { showGlobalCastDevices = true },
                                             hiddenAdultCount = hiddenAdultCount,
+                                            savedTitles = engineState.savedTitles,
+                                            hideAdult = prefs.hideAdultContent,
+                                            showMigrationBanner = showMigrationBanner,
+                                            onDismissMigrationBanner = dismissMigrationBanner,
+                                            onOpenSavedTitle = openSavedTitle,
+                                            onOpenEntry = { entry -> selectedDetailsKey = entry.key },
+                                            onSeeAllMyList = { selectedLibrarySection = LibrarySection.MY_LIST },
+                                            onSeeAllHistory = { selectedLibrarySection = LibrarySection.HISTORY },
+                                            onSeeAllDownloads = { selectedLibrarySection = LibrarySection.DOWNLOADS },
+                                            onRemoveFromContinue = { entry, file ->
+                                                session.removeFromContinue(entry.key, file.index)
+                                            },
+                                            onToggleMyListForEntry = toggleMyListForEntry,
+                                            onToggleMyListForSavedTitle = toggleMyListForSavedTitle,
+                                            onToggleWatchedForEntry = toggleWatchedForEntry,
+                                            onDownloadEntry = session::promoteDirectPlayToDownload,
+                                            onRemoveFromHistory = { entry -> session.removeFromHistory(entry.key) },
+                                            onDeleteDownload = session::requestDelete,
+                                            onPlaySavedTitle = { saved ->
+                                                val matchingEntry = engineState.library.firstOrNull { titleKey(it) == saved.key }
+                                                val playFile = matchingEntry?.let { entry ->
+                                                    entry.files.firstOrNull { it.index in entry.selected || it.isVerifiedComplete }
+                                                }
+                                                if (matchingEntry != null && playFile != null) {
+                                                    session.play(matchingEntry, playFile.index)
+                                                } else {
+                                                    openSavedTitle(saved)
+                                                }
+                                            },
                                         )
                                     }
 
@@ -1500,11 +1845,18 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                 engineState.deleteRequest?.let { req ->
+                    val targetEntry = engineState.library.find { it.key == req.key }
+                    val freedBytes = targetEntry?.let { entry ->
+                        entry.downloaded.takeIf { it > 0L } ?: entry.total
+                    } ?: 0L
+                    val inMyList = targetEntry != null && titleKey(targetEntry) in savedTitleKeys
                     DeleteDialog(
                         title = req.title,
                         onKeepFiles = session::deleteKeep,
                         onEraseFiles = session::deleteErase,
                         onDismiss = session::dismissDelete,
+                        freedBytes = freedBytes,
+                        inMyList = inMyList,
                     )
                 }
                 if (engineState.clearAllConfirm) {
@@ -1567,6 +1919,11 @@ class MainActivity : ComponentActivity() {
                         onSaveToLibrary = activeEntry?.takeIf { it.directPlay }?.let { entry ->
                             { session.promoteDirectPlayToDownload(entry) }
                         },
+                        isInMyList = activeEntry != null && titleKey(activeEntry) in savedTitleKeys,
+                        onToggleMyList = activeEntry?.let { entry -> { toggleMyListForEntry(entry) } },
+                        downloadProgressPercent = activeEntry
+                            ?.takeIf { !it.directPlay && !it.complete }
+                            ?.let { (it.progress * 100f).toInt().coerceIn(0, 99) },
                     )
                 }
 
@@ -1648,11 +2005,12 @@ class MainActivity : ComponentActivity() {
         season: Int? = null,
         episode: Int? = null,
         displayTitle: String? = null,
+        media: MediaMetadata? = null,
         onOpenExistingDetails: (String) -> Unit,
     ) {
         vm.explore.cancelProbeAndClaimOwnership(result)
         val hash = result.normalizedInfoHash ?: result.infoHash ?: infoHashFromMagnet(result.magnetUri)
-        val existing = hash?.let { h -> session.ui.value.library.find { it.key.equals(h, true) } }
+        val existing = hash?.let { h -> session.ui.value.library.find { !it.isDeleting && it.key.equals(h, true) } }
         if (existing != null) {
             if (directPlay) {
                 val epIdx = findMatchingEpisodeFileIndex(existing, season, episode)
@@ -1667,6 +2025,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         val titleLabel = displayTitle?.takeIf { it.isNotBlank() } ?: result.parsed.cleanTitle
+        val mediaRef = media?.toLibraryMediaRef(season = season, episode = episode)
         if (directPlay) {
             session.startQuickStream(
                 torrentId = result.magnetUri,
@@ -1675,6 +2034,7 @@ class MainActivity : ComponentActivity() {
                 episode = episode,
                 reportedSeeders = result.seeders,
                 reportedPeers = result.peers,
+                media = mediaRef,
             )
         } else {
             session.openFileChooserForMagnet(
@@ -1787,6 +2147,12 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        if (pendingHistoryRemovalKeys.isNotEmpty()) {
+            pendingHistoryRemovalKeys.toList().forEach { key ->
+                session.finalizeRemoveFromHistory(key)
+            }
+            pendingHistoryRemovalKeys.clear()
+        }
         if (!isInPictureInPictureMode && !isChangingConfigurations && !app.castManager.session.value.isConnected) {
             vm.playerController.pause()
         }
@@ -1833,6 +2199,8 @@ class MainActivity : ComponentActivity() {
                 ),
             )
             UiEvent.ExitApp -> finish()
+            // M3: Snackbar "Descarga iniciada · Ver" / Deshacer (docs/LIBRARY_REDESIGN.md §2.2.7)
+            is UiEvent.DownloadStarted, is UiEvent.HistoryRemoved -> Unit
         }
     }
 
@@ -1923,6 +2291,7 @@ class MainActivity : ComponentActivity() {
         launchedPlaybackUri = event.uri
         launchedPlaybackItems = event.playlist.map { it.uri }.toSet()
         launchedBookmarkUris = event.bookmarkUris
+        launchedExternalAtMs = System.currentTimeMillis()
         event.playbackLeaseKey?.let { app.httpPlaybackLease.begin(event.uri, it) }
         try {
             externalViewer.launch(view)
@@ -1932,6 +2301,7 @@ class MainActivity : ComponentActivity() {
             launchedPlaybackUri = null
             launchedPlaybackItems = emptySet()
             launchedBookmarkUris = emptyMap()
+            launchedExternalAtMs = 0L
             session.showError("No se encontró un reproductor externo compatible (VLC, MPV, Just Player).")
         }
     }
@@ -2162,3 +2532,27 @@ private fun buildCastMediaForPlayback(
         bookmarkUri = bookmarkUri,
     )
 }
+
+private fun MediaMetadata.toLibraryMediaRef(
+    season: Int? = null,
+    episode: Int? = null,
+): LibraryMediaRef = LibraryMediaRef(
+    id = id.takeIf { it.isNotBlank() },
+    type = type.takeIf { it.isNotBlank() },
+    title = title,
+    year = year,
+    posterUrl = posterUrl,
+    season = season,
+    episode = episode,
+)
+
+private fun LibraryMediaRef?.isMissingOrIncomplete(): Boolean =
+    this == null || id.isNullOrBlank() || posterUrl.isNullOrBlank()
+
+private fun SavedTitle.toMediaMetadata(): MediaMetadata = MediaMetadata(
+    id = mediaId?.takeIf { it.isNotBlank() } ?: key,
+    type = if (type.equals("series", ignoreCase = true)) "series" else "movie",
+    title = title,
+    year = year,
+    posterUrl = posterUrl,
+)
