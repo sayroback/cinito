@@ -12,6 +12,8 @@ data class QuickStreamTarget(
     val episode: Int? = null,
     val reportedSeeders: Int? = null,
     val reportedPeers: Int? = null,
+    /** Catalog identity of what is being streamed; propagated to `DownloadEntry.media` (§2.2.6). */
+    val media: LibraryMediaRef? = null,
 )
 
 data class PrepareDraft(
@@ -37,7 +39,7 @@ data class UiState(
     val screen: Screen = Screen.Library,
     val openTorrentKey: String? = null,
     val engineReady: Boolean = false,
-    val statusLine: String = "Starting download engine…",
+    val statusLine: String = "Iniciando motor…",
     val library: List<DownloadEntry> = emptyList(),
     val addSheetOpen: Boolean = false,
     val magnetDraft: String = "",
@@ -108,6 +110,7 @@ data class UiState(
     val playNext: Boolean = true,
     val preloadStart: Boolean = false,
     val listenPort: Int = 0,
+    val savedTitles: List<SavedTitle> = emptyList(),
 )
 
 /** User-facing library ordering. Kept pure so it is deterministic across restore/recomposition. */
@@ -138,6 +141,12 @@ sealed class UiEvent {
         val playbackLeaseKey: String? = null) : UiEvent()
     data object ExitApp : UiEvent()
     data class ShareText(val text: String) : UiEvent()
+
+    // Contract frozen for docs/LIBRARY_REDESIGN.md §2.2.7.
+    /** A transfer became a real download (replaces the string match in MainActivity). */
+    data class DownloadStarted(val key: String, val title: String) : UiEvent()
+    /** Entries hidden from Historial; feeds the "Deshacer" Snackbar. */
+    data class HistoryRemoved(val keys: Set<String>) : UiEvent()
 }
 
 fun UiState.visibleLibrary(sort: LibrarySort = LibrarySort.RECENT): List<DownloadEntry> =
@@ -181,11 +190,6 @@ fun DownloadEntry.matchesFilter(filter: LibraryFilter): Boolean = when (filter) 
 fun List<DownloadEntry>.applyFilter(filter: LibraryFilter): List<DownloadEntry> =
     if (filter == LibraryFilter.ALL) this else filter { it.matchesFilter(filter) }
 
-data class ContinueWatchingTarget(
-    val entry: DownloadEntry,
-    val file: SavedFile,
-)
-
 private val continueWatchingOrder = compareByDescending<ContinueWatchingTarget> { it.file.bookmarkUpdatedAt }
     .thenByDescending { it.entry.addedAt }
     .thenByDescending { it.entry.key }
@@ -194,9 +198,9 @@ private val continueWatchingOrder = compareByDescending<ContinueWatchingTarget> 
 fun List<DownloadEntry>.continueWatchingTargets(limit: Int = 8): List<ContinueWatchingTarget> {
     if (limit <= 0) return emptyList()
     return flatMap { entry ->
-        if (entry.controlsBusy() || !entry.metadataReady) emptyList()
+        if (entry.controlsBusy() || !entry.metadataReady || (entry.directPlay && entry.lastPlayedAt == null)) emptyList()
         else entry.files.mapNotNull { file ->
-            if (!file.isContinueCandidate(entry)) null else ContinueWatchingTarget(entry, file)
+            if (!file.isContinueCandidate(entry)) null else ContinueWatchingTarget.Resume(entry, file)
         }
     }.sortedWith(continueWatchingOrder).take(limit)
 }

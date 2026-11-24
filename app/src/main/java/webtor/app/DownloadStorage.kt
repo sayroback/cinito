@@ -25,9 +25,25 @@ data class SavedFile(
     val playbackPositionMs: Long = 0L,
     val playbackDurationMs: Long = 0L,
     val bookmarkUpdatedAt: Long = 0L,
+    /** When this file was marked watched (90 % or by hand). Watched means `completedAt > 0`. */
+    val completedAt: Long = 0L,
 ) {
     val isVerifiedComplete: Boolean get() = length == 0L || verifiedBytes >= length
 }
+
+/**
+ * Catalog identity persisted with a library entry so posters and titles survive
+ * metadata cache purges. `id` is the catalog id (imdb `tt…` or `jw:<id>`).
+ */
+data class LibraryMediaRef(
+    val id: String?,
+    val type: String?,
+    val title: String,
+    val year: Int?,
+    val posterUrl: String?,
+    val season: Int?,
+    val episode: Int?,
+)
 
 data class CreatedDownloadFiles(
     val files: List<SavedFile>,
@@ -67,6 +83,10 @@ data class DownloadEntry(
     val transferStage: TransferStage? = null,
     val transferReason: String? = null,
     val directPlay: Boolean = false,
+    /** When playback qualified for History (60 s watched or an explicit save). Null hides the entry from History. */
+    val lastPlayedAt: Long? = null,
+    /** Resolved catalog metadata, persisted so the library does not depend on the purgeable cache. */
+    val media: LibraryMediaRef? = null,
 ) {
     val total get() = files.filter { it.index in selected }.sumOf { it.length }
     val downloaded get() = files.filter { it.index in selected }.sumOf { (it.length * it.progress.coerceIn(0.0, 1.0)).toLong() }
@@ -304,6 +324,10 @@ class DownloadStorage(private val context: Context) {
                 generation = gen,
                 lifecycleState = EntryLifecycleState.STOPPED,
                 error = "Recovered metadata after library damage. Resume or re-check to restore files.",
+                // The meta file does not carry library fields. A recovered entry is a
+                // download (never directPlay), so the startup sweep never discards it.
+                lastPlayedAt = null,
+                media = null,
             )
         }.getOrNull()
     }
@@ -659,10 +683,14 @@ class DownloadStorage(private val context: Context) {
     }
 
     companion object {
+        /** Entries without `schema` predate History and are migrated once in [parseEntry]. */
+        internal const val LIBRARY_SCHEMA = 2
+
         internal fun encodeLibrary(entries: List<DownloadEntry>): String {
             val array = JSONArray()
             entries.forEach { e ->
-                array.put(JSONObject().put("key", e.key).put("title", e.title).put("source", e.source)
+                array.put(JSONObject().put("schema", LIBRARY_SCHEMA)
+                    .put("key", e.key).put("title", e.title).put("source", e.source)
                     .put("metadata", e.metadata).put("metadataReady", e.metadataReady).put("autoSelect", e.autoSelect)
                     .put("engineId", e.engineId).put("destination", e.destination)
                     .put("downloadGroupUri", e.downloadGroupUri)
@@ -673,6 +701,9 @@ class DownloadStorage(private val context: Context) {
                     .put("directPlay", e.directPlay)
                     .put("isDeleting", e.isDeleting)
                     .put("lifecycleState", e.lifecycleState.name)
+                    // put(k, null) drops the key; parseEntry reads absence as null.
+                    .put("lastPlayedAt", e.lastPlayedAt)
+                    .put("media", e.media?.let { encodeMedia(it) })
                     .put("selected", JSONArray(e.selected.toList()))
                     .put("files", JSONArray().apply {
                         e.files.forEach { f -> put(JSONObject().put("index", f.index).put("name", f.name)
@@ -680,13 +711,57 @@ class DownloadStorage(private val context: Context) {
                             .put("verifiedBytes", f.verifiedBytes)
                             .put("playbackPositionMs", f.playbackPositionMs).put("playbackDurationMs", f.playbackDurationMs)
                             .put("bookmarkUpdatedAt", f.bookmarkUpdatedAt)
+                            .put("completedAt", f.completedAt)
                             .put("relativePath", f.relativePath)) }
                     }))
             }
             return array.toString()
         }
 
-        internal fun parseEntry(e: JSONObject): DownloadEntry {
+        private fun encodeMedia(m: LibraryMediaRef): JSONObject = JSONObject()
+            .put("id", m.id).put("type", m.type).put("title", m.title)
+            .put("year", m.year).put("posterUrl", m.posterUrl)
+            .put("season", m.season).put("episode", m.episode)
+
+        private fun JSONObject.nullableLong(key: String): Long? =
+            if (has(key) && !isNull(key)) runCatching { getLong(key) }.getOrNull() else null
+
+        private fun JSONObject.nullableInt(key: String): Int? =
+            if (has(key) && !isNull(key)) runCatching { getInt(key) }.getOrNull() else null
+
+        private fun JSONObject.nullableString(key: String): String? =
+            if (has(key) && !isNull(key)) runCatching { getString(key) }.getOrNull() else null
+
+        // Damaged media never damages the entry: it is optional and can be resolved again.
+        private fun parseMedia(m: JSONObject?): LibraryMediaRef? = m?.let {
+            runCatching {
+                val title = it.nullableString("title")?.takeIf { t -> t.isNotBlank() } ?: return@runCatching null
+                LibraryMediaRef(
+                    id = it.nullableString("id"),
+                    type = it.nullableString("type"),
+                    title = title,
+                    year = it.nullableInt("year"),
+                    posterUrl = it.nullableString("posterUrl"),
+                    season = it.nullableInt("season"),
+                    episode = it.nullableInt("episode"),
+                )
+            }.getOrNull()
+        }
+
+        /**
+         * Legacy qualification (§2.1.11): latest bookmark of a file watched at least
+         * 60 s, or finished (position reset to 0 with a known duration).
+         * Temporary local copy; HistoryQualification.kt will own the public rule.
+         */
+        private fun legacyQualifiedAt(files: List<SavedFile>): Long? = files.asSequence()
+            .filter { f ->
+                f.bookmarkUpdatedAt > 0L &&
+                    (f.playbackPositionMs >= 60_000L || (f.playbackPositionMs == 0L && f.playbackDurationMs > 0L))
+            }
+            .maxOfOrNull { it.bookmarkUpdatedAt }
+
+        /** [nowMs] only dates legacy directPlay entries that have no other date; tests inject it. */
+        internal fun parseEntry(e: JSONObject, nowMs: Long = System.currentTimeMillis()): DownloadEntry {
             val files = e.getJSONArray("files")
             val selected = e.getJSONArray("selected")
             val metadata = e.optString("metadata", "")
@@ -706,28 +781,40 @@ class DownloadStorage(private val context: Context) {
                 else -> EntryLifecycleState.STOPPED
             }
             val destination = e.getString("destination")
+            val parsedFiles = (0 until files.length()).map { n -> files.getJSONObject(n).let { f ->
+                val length = f.getLong("length")
+                val progress = f.optDouble("progress", 0.0).let { if (it.isFinite()) it.coerceIn(0.0, 1.0) else 0.0 }
+                val verifiedBytes = f.optLong("verifiedBytes", 0L)
+                SavedFile(f.getInt("index"), f.getString("name"), f.getString("path"), length,
+                    if (f.isNull("uri")) null else f.getString("uri"),
+                    if (directPlay) 0.0 else progress,
+                    if (f.isNull("relativePath")) null else f.getString("relativePath"),
+                    verifiedBytes = if (directPlay) 0L else verifiedBytes,
+                    playbackPositionMs = f.optLong("playbackPositionMs", 0L).coerceAtLeast(0L),
+                    playbackDurationMs = f.optLong("playbackDurationMs", 0L).coerceAtLeast(0L),
+                    bookmarkUpdatedAt = f.optLong("bookmarkUpdatedAt", 0L).coerceAtLeast(0L),
+                    completedAt = f.optLong("completedAt", 0L).coerceAtLeast(0L))
+            } }
+            val addedAt = e.optLong("addedAt", 0L)
+            // Entries without `schema` were saved before History existed. A legacy
+            // download enters History only if it was really watched; the startup sweep
+            // never touches downloads. A legacy directPlay was already visible, so it
+            // is always qualified (never null), otherwise the sweep would erase it.
+            val lastPlayedAt = when {
+                e.has("schema") -> e.nullableLong("lastPlayedAt")
+                !directPlay -> legacyQualifiedAt(parsedFiles)
+                else -> legacyQualifiedAt(parsedFiles) ?: addedAt.takeIf { it > 0L } ?: nowMs
+            }
             val entry = DownloadEntry(
                 e.getString("key"), e.getString("title"), e.getString("source"), metadata,
                 if (directPlay || e.isNull("engineId")) null else e.getString("engineId"),
                 destination,
-                (0 until files.length()).map { n -> files.getJSONObject(n).let { f ->
-                    val length = f.getLong("length")
-                    val progress = f.optDouble("progress", 0.0).let { if (it.isFinite()) it.coerceIn(0.0, 1.0) else 0.0 }
-                    val verifiedBytes = f.optLong("verifiedBytes", 0L)
-                    SavedFile(f.getInt("index"), f.getString("name"), f.getString("path"), length,
-                        if (f.isNull("uri")) null else f.getString("uri"),
-                        if (directPlay) 0.0 else progress,
-                        if (f.isNull("relativePath")) null else f.getString("relativePath"),
-                        verifiedBytes = if (directPlay) 0L else verifiedBytes,
-                        playbackPositionMs = f.optLong("playbackPositionMs", 0L).coerceAtLeast(0L),
-                        playbackDurationMs = f.optLong("playbackDurationMs", 0L).coerceAtLeast(0L),
-                        bookmarkUpdatedAt = f.optLong("bookmarkUpdatedAt", 0L).coerceAtLeast(0L))
-                } },
+                parsedFiles,
                 (0 until selected.length()).map { selected.getInt(it) }.toSet(),
                 paused || isDeleting || savedState == EntryLifecycleState.PAUSING || savedState == EntryLifecycleState.STOPPING,
                 status = null,
                 error = if (isDeleting) "Deletion was interrupted. Tap Remove to retry." else null,
-                addedAt = e.optLong("addedAt", 0L),
+                addedAt = addedAt,
                 generation = e.optLong("generation", 0L),
                 isDeleting = false,
                 lifecycleState = lifecycleState,
@@ -737,6 +824,8 @@ class DownloadStorage(private val context: Context) {
                 focusedFile = if (e.has("focusedFile") && !e.isNull("focusedFile")) e.optInt("focusedFile") else null,
                 downloadGroupUri = e.optString("downloadGroupUri", "").ifBlank { null },
                 directPlay = directPlay,
+                lastPlayedAt = lastPlayedAt,
+                media = parseMedia(e.optJSONObject("media")),
             )
             require(entry.key.isNotBlank()) { "Missing torrent identity" }
             require((!entry.metadataReady || entry.files.isNotEmpty()) && entry.files.map { it.index }.toSet().size == entry.files.size) { "Invalid torrent files" }

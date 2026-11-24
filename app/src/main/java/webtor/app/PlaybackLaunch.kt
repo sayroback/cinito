@@ -78,6 +78,11 @@ fun SavedFile.withPlaybackPosition(positionMs: Long, durationMs: Long, updatedAt
         else positionMs.coerceAtLeast(0L).let { if (durationMs > 0) it.coerceAtMost(durationMs) else it },
     playbackDurationMs = durationMs.coerceAtLeast(0L),
     bookmarkUpdatedAt = if (positionMs > 0L) updatedAt else 0L,
+    completedAt = if (durationMs > 0 && positionMs * 10 >= durationMs * 9) {
+        if (completedAt > 0L) completedAt else updatedAt
+    } else {
+        completedAt
+    },
 )
 
 /** Approximate prefetch hint only; the player's timestamp controls its seek. */
