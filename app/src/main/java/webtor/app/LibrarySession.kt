@@ -1041,9 +1041,10 @@ class LibrarySession(
         displayTitle: String? = null,
         reportedSeeders: Int? = null,
         reportedPeers: Int? = null,
+        media: LibraryMediaRef? = null,
     ) {
         if (commitInProgress || !beginUserWork()) {
-            Log.w(EngineHost.TAG, "openFileChooserForMagnet ignored: commitInProgress=$commitInProgress")
+            Log.w(EngineHost.TAG, "openFileChooserForMagnet ignored: commitInProgress=$commitInProgress shutdown=${isShuttingDown.get()} shutdownComplete=$shutdownComplete")
             return
         }
         Log.i(EngineHost.TAG, "openFileChooserForMagnet title=${displayTitle?.take(32)}")
@@ -1064,6 +1065,7 @@ class LibrarySession(
                         displayTitle = title,
                         reportedSeeders = reportedSeeders,
                         reportedPeers = reportedPeers,
+                        media = media,
                     )
                 },
                 magnetDraft = id,
@@ -1344,18 +1346,29 @@ class LibrarySession(
     }
 
     private fun commitPreparedDownload(directPlay: Boolean = false) {
-        if (commitInProgress || !beginUserWork()) return
+        if (commitInProgress || !beginUserWork()) {
+            Log.w(EngineHost.TAG, "commitPreparedDownload ignored: commitInProgress=$commitInProgress directPlay=$directPlay shutdown=${isShuttingDown.get()}")
+            return
+        }
         val commitGen = draftGeneration
+        Log.i(EngineHost.TAG, "commitPreparedDownload start directPlay=$directPlay gen=$commitGen prepareId=${_ui.value.prepare?.engineId} selected=${_ui.value.prepare?.selected?.size}")
         commitJob = scope.launch {
             val myJob = coroutineContext[Job]
             var committedDirectPlayEntry: DownloadEntry? = null
             var committedKey: String? = null
             try {
                 mutex.withLock {
-                    if (commitGen != draftGeneration || !beginUserWork()) return@withLock
-                    val draft = _ui.value.prepare ?: return@withLock
+                    if (commitGen != draftGeneration || !beginUserWork()) {
+                        Log.w(EngineHost.TAG, "commitPreparedDownload aborted in lock: commitGen=$commitGen draftGen=$draftGeneration")
+                        return@withLock
+                    }
+                    val draft = _ui.value.prepare ?: run {
+                        Log.w(EngineHost.TAG, "commitPreparedDownload aborted: prepare is null")
+                        return@withLock
+                    }
                     val targetMedia = _ui.value.quickStreamTarget?.media
                     val torrent = draft.torrent
+                    Log.i(EngineHost.TAG, "commitPreparedDownload locked id=${draft.engineId} ready=${torrent?.ready} selected=${draft.selected.size} directPlay=$directPlay")
                     if (torrent?.ready != true) {
                         if (directPlay) { setPrepareError("Esperando información del archivo. Mientras tanto puedes iniciar la descarga del magnet."); return@withLock }
                         val source = draft.source.trim()
@@ -1538,6 +1551,7 @@ class LibrarySession(
                             }
                             throw t
                         }
+                        Log.e(EngineHost.TAG, "commitPreparedDownload inner error key=$key directPlay=$directPlay", t)
                         _ui.update {
                             it.copy(
                                 library = it.library.filterNot { entry -> entry.key == key },
@@ -1572,6 +1586,17 @@ class LibrarySession(
                         }
                     }
                     throw t
+                }
+                Log.e(EngineHost.TAG, "commitPreparedDownload outer error key=$committedKey directPlay=$directPlay", t)
+                val msg = readableError(t)
+                _ui.update { state ->
+                    val k = committedKey
+                    state.copy(
+                        library = if (k != null) state.library.filterNot { it.key == k } else state.library,
+                        prepare = state.prepare?.copy(busy = false, error = msg),
+                        error = msg,
+                        sourceStatus = null,
+                    )
                 }
             } finally {
                 withContext(NonCancellable) {
@@ -2996,6 +3021,7 @@ class LibrarySession(
 
     private suspend fun addTorrent(source: String, sourceBytes: ByteArray? = null, commit: Boolean = true) {
         val generation = draftGeneration
+        Log.i(EngineHost.TAG, "addTorrent enter gen=$generation commit=$commit engineReady=${_ui.value.engineReady} net=${_ui.value.networkAllowed}")
         var torrentId = source
         var torrentBytes = sourceBytes
         if (torrentBytes == null && isHttpTorrentLink(source) && _ui.value.prepare?.source != source) {
@@ -3013,8 +3039,12 @@ class LibrarySession(
         var createdId: String? = null
         try {
             if (!_ui.value.engineReady) waitForEngine()
-            if (isShuttingDown.get() || generation != draftGeneration) return
+            if (isShuttingDown.get() || generation != draftGeneration) {
+                Log.w(EngineHost.TAG, "addTorrent aborted before lock: shutdown=${isShuttingDown.get()} gen=$generation/${draftGeneration}")
+                return
+            }
             if (!_ui.value.engineReady) {
+                Log.w(EngineHost.TAG, "addTorrent aborted: engineReady=false")
                 _ui.update {
                     it.copy(
                         error = "El motor de descargas no está activo. Cierra CiniTo y ábrelo de nuevo.",
@@ -3024,11 +3054,19 @@ class LibrarySession(
                 return
             }
             val hash = resolveLibraryHash(torrentId)
-            if (isShuttingDown.get() || generation != draftGeneration) return
+            if (isShuttingDown.get() || generation != draftGeneration) {
+                Log.w(EngineHost.TAG, "addTorrent aborted after hash: shutdown=${isShuttingDown.get()} gen=$generation/${draftGeneration}")
+                return
+            }
+            Log.d(EngineHost.TAG, "addTorrent waiting mutex hash=$hash")
             val addedId = mutex.withLock {
-                if (isShuttingDown.get() || generation != draftGeneration) return
+                if (isShuttingDown.get() || generation != draftGeneration) {
+                    Log.w(EngineHost.TAG, "addTorrent aborted inside lock: shutdown=${isShuttingDown.get()} gen=$generation/${draftGeneration}")
+                    return
+                }
                 val prev = _ui.value.prepare
                 if (prev != null && prev.source == torrentId && torrentBytes == null) {
+                    Log.i(EngineHost.TAG, "addTorrent reusing prev=${prev.engineId} commit=$commit")
                     if (commit) {
                         _ui.update {
                             it.copy(
@@ -3047,11 +3085,13 @@ class LibrarySession(
                 }
                 val existingByHash = hash?.let { h -> _ui.value.library.find { it.key.equals(h, true) } }
                 if (existingByHash != null) {
+                    Log.i(EngineHost.TAG, "addTorrent existingByHash=${existingByHash.key} isDeleting=${existingByHash.isDeleting} mode=${_ui.value.prepareMode}")
                     handleExistingInPrepare(existingByHash, torrentId)
                     return
                 }
                 if (torrentBytes == null && !_ui.value.networkAllowed) {
                     val blockMsg = _ui.value.networkReason ?: "Solo Wi-Fi activo (datos móviles bloqueados)"
+                    Log.w(EngineHost.TAG, "addTorrent blocked by network: $blockMsg")
                     _ui.update {
                         it.copy(
                             error = blockMsg,
@@ -3120,6 +3160,7 @@ class LibrarySession(
             }
         } catch (t: Throwable) {
             if (t is CancellationException) {
+                Log.d(EngineHost.TAG, "addTorrent cancelled gen=$generation createdId=$createdId")
                 createdId?.let { id ->
                     if (_ui.value.library.none { it.engineId == id }) {
                         withContext(io + NonCancellable) { runCatching { client.remove(id, true) } }
@@ -3127,6 +3168,7 @@ class LibrarySession(
                 }
                 throw t
             }
+            Log.e(EngineHost.TAG, "addTorrent failed gen=$generation", t)
             if (generation != draftGeneration || isShuttingDown.get()) return
             val msg = readableError(t)
             _ui.update { state ->

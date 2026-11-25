@@ -1,5 +1,6 @@
 package org.cinito.online.search
 
+import android.util.Log
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import org.jsoup.parser.Parser
@@ -16,9 +17,16 @@ class TorznabXmlParser(
     fun parse(xml: String): List<TorrentSearchResult> {
         if (xml.isBlank()) return emptyList()
         val doc = Jsoup.parse(xml, "", Parser.xmlParser())
-        return doc.select("channel > item").mapNotNull { item ->
-            runCatching { parseItem(item) }.getOrNull()
+        var discarded = 0
+        val results = doc.select("channel > item").mapNotNull { item ->
+            runCatching { parseItem(item) }
+                .onFailure { discarded++ }
+                .getOrNull()
         }
+        if (discarded > 0) {
+            Log.w(PROVIDER_LOG_TAG, "torznab $providerId: $discarded item(s) descartados por error de parseo")
+        }
+        return results
     }
 
     private fun parseItem(item: Element): TorrentSearchResult? {
@@ -41,13 +49,12 @@ class TorznabXmlParser(
         val pubDateEpoch = item.selectFirst("pubDate")?.ownText()?.let {
             runCatching { ZonedDateTime.parse(it, DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond() }.getOrNull()
         }
-        val catCode = item.select("torznab|attr[name=category]").firstOrNull()?.attr("value")?.toIntOrNull()
-        val category = when (catCode) {
-            in 2000..2999 -> SearchCategory.Movies
-            in 5000..5999 -> if (catCode == 5070) SearchCategory.Anime else SearchCategory.Series
-            in 6000..6999 -> SearchCategory.Adult
-            else -> SearchCategory.Other
-        }
+        // Varias categorías: gana la más específica según CATEGORY_PRIORITY (no la primera).
+        val category = item.select("torznab|attr[name=category]")
+            .mapNotNull { it.attr("value").toIntOrNull() }
+            .map { categoryOf(it) }
+            .minByOrNull { CATEGORY_PRIORITY.indexOf(it) }
+            ?: SearchCategory.Other
 
         return SearchUtils.makeResult(
             providerId = providerId,
@@ -59,6 +66,27 @@ class TorznabXmlParser(
             peers = peers,
             uploadDateEpochSec = pubDateEpoch,
             category = category,
+        )
+    }
+
+    private fun categoryOf(catCode: Int): SearchCategory = when (catCode) {
+        in 2000..2999 -> SearchCategory.Movies
+        in 5000..5999 -> if (catCode == 5070) SearchCategory.Anime else SearchCategory.Series
+        in 6000..6999 -> SearchCategory.Adult
+        else -> SearchCategory.Other
+    }
+
+    companion object {
+        /**
+         * Orden de especificidad (índice menor = gana). Adult va primero para que un ítem marcado
+         * como XXX no quede visible como Movies/Series; el spec solo listaba Anime > Series > Movies > Other.
+         */
+        private val CATEGORY_PRIORITY = listOf(
+            SearchCategory.Adult,
+            SearchCategory.Anime,
+            SearchCategory.Series,
+            SearchCategory.Movies,
+            SearchCategory.Other,
         )
     }
 }

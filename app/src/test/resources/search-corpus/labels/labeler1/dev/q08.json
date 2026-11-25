@@ -1,0 +1,16 @@
+{"queryId":"q08","labeler":"labeler1","labels":{
+"q08-01":{"audioLanguage":"Latino","season":3,"episode":null,"isCam":false,"isAlive":true,"isSeasonPack":true},
+"q08-02":{"audioLanguage":"Castellano","season":3,"episode":null,"isCam":false,"isAlive":true,"isSeasonPack":true},
+"q08-03":{"audioLanguage":"Latino","season":3,"episode":1,"isCam":false,"isAlive":true,"isSeasonPack":false},
+"q08-04":{"audioLanguage":"SpanishGeneric","season":3,"episode":4,"isCam":false,"isAlive":true,"isSeasonPack":false},
+"q08-05":{"audioLanguage":"Castellano","season":3,"episode":null,"isCam":false,"isAlive":true,"isSeasonPack":true},
+"q08-06":{"audioLanguage":"SubtitleOnly","season":3,"episode":null,"isCam":false,"isAlive":true,"isSeasonPack":true},
+"q08-07":{"audioLanguage":"Latino","season":3,"episode":null,"isCam":false,"isAlive":true,"isSeasonPack":true},
+"q08-08":{"audioLanguage":"SubtitleOnly","season":3,"episode":6,"isCam":false,"isAlive":true,"isSeasonPack":false},
+"q08-09":{"audioLanguage":"Unknown","season":3,"episode":6,"isCam":false,"isAlive":true,"isSeasonPack":false},
+"q08-10":{"audioLanguage":"Unknown","season":3,"episode":null,"isCam":false,"isAlive":true,"isSeasonPack":false},
+"q08-11":{"audioLanguage":"SubtitleOnly","season":3,"episode":null,"isCam":false,"isAlive":false,"isSeasonPack":true},
+"q08-12":{"audioLanguage":"SubtitleOnly","season":3,"episode":2,"isCam":false,"isAlive":true,"isSeasonPack":false},
+"q08-13":{"audioLanguage":"Other","season":3,"episode":null,"isCam":false,"isAlive":true,"isSeasonPack":true},
+"q08-14":{"audioLanguage":"Castellano","season":3,"episode":null,"isCam":false,"isAlive":false,"isSeasonPack":true}
+}}

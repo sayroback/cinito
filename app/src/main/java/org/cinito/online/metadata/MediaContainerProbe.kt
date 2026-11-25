@@ -48,7 +48,7 @@ data class ProbedTrack(
             AudioLanguageTag.Latino -> "Lat"
             AudioLanguageTag.Castellano -> "Cast"
             AudioLanguageTag.SpanishGeneric -> "Esp"
-            AudioLanguageTag.SubSpanish, AudioLanguageTag.Other -> {
+            AudioLanguageTag.SubSpanish, AudioLanguageTag.Other, AudioLanguageTag.Unknown -> {
                 if (!hasExplicitLanguage) {
                     null
                 } else {
@@ -63,7 +63,7 @@ data class ProbedTrack(
                 AudioLanguageTag.Latino -> "Español Latino"
                 AudioLanguageTag.Castellano -> "Castellano"
                 AudioLanguageTag.SpanishGeneric -> "Español"
-                AudioLanguageTag.SubSpanish, AudioLanguageTag.Other -> {
+                AudioLanguageTag.SubSpanish, AudioLanguageTag.Other, AudioLanguageTag.Unknown -> {
                     if (hasExplicitLanguage) TrackLanguageFormatter.formatLanguage(bcp47 ?: languageCode) else "Sin idioma etiquetado"
                 }
             }

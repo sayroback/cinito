@@ -43,6 +43,8 @@ data class TorrentSearchResult(
     val description: String? = null,
     val languageTag: AudioLanguageTag = AudioLanguageTag.Other,
     val languageEvidence: String? = null,
+    /** Confianza [0,1] de [languageTag]; etiquetas de audio < 0,95 ya se degradaron a Unknown. */
+    val languageConfidence: Double = 1.0,
     val sourceRecordId: String? = null,
 ) {
     val normalizedInfoHash: String?
@@ -70,6 +72,12 @@ data class SearchProviderInfo(
     val requiresImdbSearch: Boolean = supportsImdbSearch,
     val supportsAdultContent: Boolean = false,
     val hasStrictAdultCategory: Boolean = false,
+    /** El proveedor entrega peers reales (no 0 fijo). */
+    val reportsPeers: Boolean = true,
+    /** El proveedor entrega categoría por resultado; si no, el filtro de categoría es solo por proveedor. */
+    val reportsCategory: Boolean = true,
+    /** Límite duro de resultados por consulta que aplica el proveedor; null = desconocido. */
+    val maxResults: Int? = null,
 )
 
 data class TorznabConfig(
@@ -84,6 +92,7 @@ data class SearchRequestOptions(
     val broadGeneralSearch: Boolean = false,
     val hideAdultContent: Boolean = true,
     val adultOnly: Boolean = false,
+    val languageFilter: SearchLanguageFilter = SearchLanguageFilter.PrioritizeLatino,
 )
 
 interface TorrentSearchProvider {
@@ -101,6 +110,15 @@ interface TorrentSearchProvider {
         episode: Int? = null,
         mediaTypeHint: String? = null,
     ): List<TorrentSearchResult> = emptyList()
+    /** Variante con opciones de la petición (filtro de idioma, adulto). Por defecto delega en la básica. */
+    suspend fun searchByImdb(
+        imdbId: String,
+        category: SearchCategory,
+        season: Int?,
+        episode: Int?,
+        mediaTypeHint: String?,
+        options: SearchRequestOptions,
+    ): List<TorrentSearchResult> = searchByImdb(imdbId, category, season, episode, mediaTypeHint)
     suspend fun latest(category: SearchCategory): List<TorrentSearchResult> = emptyList()
     suspend fun enrichResult(result: TorrentSearchResult): TorrentSearchResult = result
 }
@@ -210,17 +228,56 @@ object SearchUtils {
 
     fun parseSizeToBytes(raw: String?): Long? {
         if (raw.isNullOrBlank()) return null
-        val match = Regex("""(?i)([\d.,]+)\s*(B|KB|KiB|MB|MiB|GB|GiB|TB|TiB)""").find(raw) ?: return null
-        val value = match.groupValues[1].replace(",", "").toDoubleOrNull() ?: return null
+        val match = Regex(
+            """(?i)(\d[\d.,]*)\s*(TiB|GiB|MiB|KiB|TB|GB|MB|KB|To|Go|Mo|Ko|B)\b""",
+        ).find(raw) ?: return null
+        val numeric = normalizeLocalizedDecimal(match.groupValues[1]) ?: return null
+        if (!numeric.isFinite() || numeric <= 0.0) return null
         val unit = match.groupValues[2].uppercase(Locale.ROOT)
-        val factor = when {
-            unit.startsWith("T") -> 1024.0 * 1024.0 * 1024.0 * 1024.0
-            unit.startsWith("G") -> 1024.0 * 1024.0 * 1024.0
-            unit.startsWith("M") -> 1024.0 * 1024.0
-            unit.startsWith("K") -> 1024.0
+        val factor = when (unit) {
+            "TIB" -> 1024.0 * 1024.0 * 1024.0 * 1024.0
+            "GIB" -> 1024.0 * 1024.0 * 1024.0
+            "MIB" -> 1024.0 * 1024.0
+            "KIB" -> 1024.0
+            "TB", "TO" -> 1000.0 * 1000.0 * 1000.0 * 1000.0
+            "GB", "GO" -> 1000.0 * 1000.0 * 1000.0
+            "MB", "MO" -> 1000.0 * 1000.0
+            "KB", "KO" -> 1000.0
             else -> 1.0
         }
-        return (value * factor).toLong()
+        val bytes = (numeric * factor).toLong()
+        return bytes.takeIf { it > 0L }
+    }
+
+    private fun normalizeLocalizedDecimal(rawNumber: String): Double? {
+        val cleaned = rawNumber.trim()
+        if (cleaned.isEmpty()) return null
+        val hasComma = ',' in cleaned
+        val hasDot = '.' in cleaned
+        val normalized = when {
+            hasComma && hasDot -> {
+                // Whichever separator appears last is the decimal point.
+                if (cleaned.lastIndexOf(',') > cleaned.lastIndexOf('.')) {
+                    cleaned.replace(".", "").replace(',', '.')
+                } else {
+                    cleaned.replace(",", "")
+                }
+            }
+            hasComma -> {
+                val parts = cleaned.split(',')
+                when {
+                    parts.size > 2 -> cleaned.replace(",", "")
+                    parts[1].length == 3 && parts[0].toLongOrNull()?.let { it >= 10L } == true ->
+                        cleaned.replace(",", "")
+                    else -> cleaned.replace(',', '.')
+                }
+            }
+            else -> {
+                val parts = cleaned.split('.')
+                if (parts.size > 2) cleaned.replace(".", "") else cleaned
+            }
+        }
+        return normalized.toDoubleOrNull()
     }
 
     fun stableId(providerId: String, key: String): String {
@@ -232,15 +289,24 @@ object SearchUtils {
     }
 
     private val SPAM_EXEC_SUFFIX = Regex("""(?i)(?:\.|[\s\-_]+downloader\.)(?:exe|msi|scr|bat|cmd|apk|lnk)\s*$""")
+    /**
+     * Título. "xXx" es franquicia (no adulto) si va seguido de ":", "(", año, "Reactivated",
+     * "Return of Xander Cage" o "State of the Union". "fetish", "erotica" y "vixen" son palabras comunes: fuera.
+     */
     private val ADULT_CONTENT_REGEX = Regex(
-        """(?i)(?:^|[\s.\-_(\[/,|])(xxx|porno?|hentai|nsfw|onlyfans|brazzers|bangbros|naughtyamerica|realitykings|mofos|blacked|tushy|vixen|javhd|jav|erotica|milf|bdsm|fetish|18\+|fc2|caribbeancom|1pondo|pornhub|xvideos|xnxx|fansly|manyvids|chaturbate|camsoda|stripchat|adult[\s._-]*(?:video|movie|film|pack)|hardcore[\s._-]*porn)(?:$|[\s.\-_)\]/,|])""",
+        """(?i)(?:^|[\s.\-_(\[/,|])(xxx(?![\s._-]*(?:[:(]|(?:19|20)\d{2}(?!\d)|reactivated(?!\p{L})|return[\s._-]+of[\s._-]+xander[\s._-]+cage|state[\s._-]+of[\s._-]+the[\s._-]+union))|porno?|hentai|nsfw|onlyfans|brazzers|bangbros|naughtyamerica|realitykings|mofos|blacked|tushy|javhd|jav|milf|bdsm|18\+|fc2|caribbeancom|1pondo|pornhub|xvideos|xnxx|fansly|manyvids|chaturbate|camsoda|stripchat|adult[\s._-]*(?:video|movie|film|pack)|hardcore[\s._-]*porn)(?:$|[\s.\-_)\]/,|])""",
+    )
+
+    /** Descripción: solo términos fuertes; las palabras comunes no bastan. */
+    private val ADULT_DESCRIPTION_REGEX = Regex(
+        """(?i)(?:^|[\s.\-_(\[/,|])(porno?|hentai|nsfw|onlyfans|brazzers|bangbros|pornhub|xvideos|xnxx|fansly|manyvids|chaturbate|camsoda|stripchat|adult[\s._-]*(?:video|movie|film|pack)|hardcore[\s._-]*porn)(?:$|[\s.\-_)\]/,|])""",
     )
 
     fun isExecutableSpam(title: String): Boolean = SPAM_EXEC_SUFFIX.containsMatchIn(title.trim())
 
     fun isAdultContent(title: String, description: String? = null): Boolean {
         if (ADULT_CONTENT_REGEX.containsMatchIn(title)) return true
-        return !description.isNullOrBlank() && ADULT_CONTENT_REGEX.containsMatchIn(description)
+        return !description.isNullOrBlank() && ADULT_DESCRIPTION_REGEX.containsMatchIn(description)
     }
 
     fun makeResult(
@@ -271,12 +337,13 @@ object SearchUtils {
             providerLanguageField = providerLanguageField,
             subtitleLanguageField = subtitleLanguageField,
         )
+        val normalizedSizeBytes = sizeBytes?.takeIf { it > 0L } ?: parseSizeToBytes(sizeText)
         return TorrentSearchResult(
             id = stableId(providerId, hash ?: title),
             title = title,
             parsed = parsed,
-            sizeText = sizeText ?: sizeBytes?.let(::formatBytes),
-            sizeBytes = sizeBytes,
+            sizeText = sizeText ?: normalizedSizeBytes?.let(::formatBytes),
+            sizeBytes = normalizedSizeBytes,
             seeders = seeders.coerceAtLeast(0),
             peers = peers.coerceAtLeast(0),
             providerId = providerId,
@@ -291,6 +358,7 @@ object SearchUtils {
             description = description?.takeIf { it.isNotBlank() },
             languageTag = lang.tag,
             languageEvidence = lang.matchedEvidence,
+            languageConfidence = lang.confidence,
             sourceRecordId = sourceRecordId,
         )
     }

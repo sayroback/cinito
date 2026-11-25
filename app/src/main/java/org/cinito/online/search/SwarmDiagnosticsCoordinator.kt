@@ -290,29 +290,6 @@ class SwarmDiagnosticsCoordinator(
         }
     }
 
-    suspend fun probeBatch(
-        candidates: List<TorrentSearchResult>,
-        maxCount: Int = 3,
-        season: Int? = null,
-        episode: Int? = null,
-        onEachResult: (SwarmProbeResult) -> Unit = {},
-    ): Map<String, SwarmProbeResult> {
-        if (engineClient == null || maxCount <= 0) return emptyMap()
-        val deduped = candidates
-            .distinctBy { it.normalizedInfoHash ?: it.id }
-            .filter { it.normalizedInfoHash != null }
-            .take(maxCount)
-        if (deduped.isEmpty()) return emptyMap()
-
-        val out = LinkedHashMap<String, SwarmProbeResult>(deduped.size)
-        for (candidate in deduped) {
-            val probed = probeSingle(candidate, season = season, episode = episode) ?: continue
-            out[probed.infoHash] = probed
-            onEachResult(probed)
-        }
-        return out
-    }
-
     private suspend fun runBoundedMeasurement(
         client: EngineClient,
         targetId: String,
@@ -553,6 +530,7 @@ class SwarmDiagnosticsCoordinator(
             ?.takeIf { it.isNotEmpty() }
             ?.joinToString(", ") { it.displayLabel }
 
+        // Flags de audio: solo desde pistas leídas del contenedor en esta prueba. Sin cabecera = false (no verificado).
         val probeResult = SwarmProbeResult(
             infoHash = hash,
             ttfmMs = ttfm,

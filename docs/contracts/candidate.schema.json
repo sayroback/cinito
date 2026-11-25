@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cinito:contracts:candidate:1",
+  "x-schema-version": "1",
+  "title": "Candidate",
+  "description": "Candidato normalizado: salida de SearchUtils.makeResult serializada. Los opcionales admiten null. Propiedades extra se toleran.",
+  "type": "object",
+  "required": [
+    "id",
+    "title",
+    "providerId",
+    "providerName",
+    "magnetUri",
+    "seeders",
+    "peers",
+    "languageTag",
+    "languageConfidence",
+    "category",
+    "parsed"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^.+:[0-9a-f]{16}$"
+    },
+    "title": {
+      "type": "string"
+    },
+    "providerId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "providerName": {
+      "type": "string"
+    },
+    "magnetUri": {
+      "type": "string"
+    },
+    "seeders": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "peers": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "languageTag": {
+      "type": "string",
+      "enum": ["Latino", "SpanishGeneric", "Castellano", "SubSpanish", "Unknown", "Other"]
+    },
+    "languageConfidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "languageEvidence": {
+      "type": ["string", "null"]
+    },
+    "category": {
+      "type": "string",
+      "enum": ["All", "Movies", "Series", "Anime", "Other", "Adult"]
+    },
+    "parsed": {
+      "type": "object",
+      "required": ["cleanTitle", "year", "season", "episode", "isSeasonPack"],
+      "properties": {
+        "cleanTitle": {
+          "type": "string"
+        },
+        "year": {
+          "type": ["integer", "null"]
+        },
+        "season": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "episode": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "isSeasonPack": {
+          "type": "boolean"
+        }
+      }
+    },
+    "sizeBytes": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "infoHash": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "uploadDateEpochSec": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "imdbId": {
+      "type": ["string", "null"]
+    },
+    "detailsUrl": {
+      "type": ["string", "null"],
+      "pattern": "^https://"
+    },
+    "posterUrl": {
+      "type": ["string", "null"],
+      "pattern": "^https://"
+    }
+  }
+}

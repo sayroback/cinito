@@ -281,4 +281,13 @@ class CinemaPlayerModelsTest {
         assertFalse(retried.isEnded)
         assertTrue(retried.isBuffering)
     }
+
+    @Test
+    fun latinoAndCastellanoPreferencesDoNotAcceptEachOtherButGenericEsDoesBoth() {
+        assertTrue(TrackLanguageFormatter.matchesLanguage("es-419", "lat"))
+        assertFalse(TrackLanguageFormatter.matchesLanguage("es-419", "es-es"))
+        assertFalse(TrackLanguageFormatter.matchesLanguage("castellano", "es-419"))
+        assertTrue(TrackLanguageFormatter.matchesLanguage("es", "es-es"))
+        assertTrue(TrackLanguageFormatter.matchesLanguage("es", "es-419"))
+    }
 }

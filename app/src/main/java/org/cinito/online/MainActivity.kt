@@ -116,6 +116,7 @@ import org.cinito.online.cast.WebOsCastMode
 import org.cinito.online.metadata.AudioTrackProbeRepository
 import org.cinito.online.metadata.EnginePreviewByteSource
 import org.cinito.online.metadata.MediaContainerProbe
+import org.cinito.online.metadata.MediaKind
 import org.cinito.online.metadata.MediaMetadata
 import org.cinito.online.metadata.MediaTitleParser
 import org.cinito.online.player.CinemaPlaybackRequest
@@ -1291,15 +1292,22 @@ class MainActivity : ComponentActivity() {
                                 isInMyList = titleKey(detailsEntry) in savedTitleKeys,
                                 onToggleMyList = { toggleMyListForEntry(detailsEntry) },
                                 onFindSource = {
-                                    val parsedTitle = MediaTitleParser.parse(detailsEntry.title)
-                                    val query = buildString {
-                                        append(detailsEntry.media?.title ?: parsedTitle.cleanTitle.ifBlank { detailsEntry.title })
-                                        detailsEntry.media?.year?.let { append(" $it") }
-                                    }.trim()
+                                    val lib = detailsEntry.media
+                                    val parsed = card.parsedTitle
+                                    val media = card.metadata ?: MediaMetadata(
+                                        id = lib?.id.orEmpty(),
+                                        type = lib?.type ?: if (parsed.kind == MediaKind.SERIES || parsed.kind == MediaKind.ANIME || parsed.season != null) "series" else "movie",
+                                        title = lib?.title ?: parsed.cleanTitle.ifBlank { detailsEntry.title },
+                                        year = lib?.year ?: parsed.year,
+                                        posterUrl = lib?.posterUrl,
+                                    )
                                     selectedDetailsKey = null
                                     selectedLibrarySection = null
-                                    vm.explore.onSearchQueryChange(query)
-                                    vm.explore.submitSearch()
+                                    vm.explore.searchSourcesForLibraryMedia(
+                                        media = media,
+                                        season = lib?.season ?: parsed.season,
+                                        episode = lib?.episode ?: parsed.episode,
+                                    )
                                     currentTab = MainTab.Search
                                 },
                             )
@@ -1340,9 +1348,9 @@ class MainActivity : ComponentActivity() {
                                 onToggleShowAll = vm.explore::toggleDetailShowAll,
                                 onRetrySearch = vm.explore::retryDetailSearch,
                                 onInspectResult = vm.explore::enrichDetailResult,
-                                onDiagnoseTop = { vm.explore.diagnoseDetailTop() },
+                                onDiagnoseTop = { ordered -> vm.explore.diagnoseDetailTop(orderedResults = ordered) },
                                 onDiagnoseResult = vm.explore::diagnoseDetailCandidate,
-                                onStartScan = { n -> vm.explore.startProgressiveDetailScan(batchSize = n) },
+                                onStartScan = { n, ordered -> vm.explore.startProgressiveDetailScan(batchSize = n, orderedResults = ordered) },
                                 onPauseScan = vm.explore::pauseDetailScan,
                                 onResumeScan = vm.explore::resumeDetailScan,
                                 onStreamResult = { res, season, ep, titleLabel ->
@@ -1656,6 +1664,7 @@ class MainActivity : ComponentActivity() {
                                         enabledProviderIds = prefs.enabledProviderIds,
                                         disabledAdultProviderIds = prefs.disabledAdultProviderIds,
                                         torznabConfigs = torznabConfigs,
+                                        builtinProviderInfos = app.searchService.allBuiltinInfos(),
                                         library = engineState.library,
                                         hideAdultContent = prefs.hideAdultContent,
                                         adultOnlySearch = prefs.adultOnlySearch,
@@ -1673,9 +1682,9 @@ class MainActivity : ComponentActivity() {
                                         onLanguageFilterChange = vm.explore::setSearchLanguageFilter,
                                         onRetrySearch = vm.explore::retrySearch,
                                         onInspectResult = vm.explore::enrichSearchResult,
-                                        onDiagnoseTop = { vm.explore.diagnoseSearchTop() },
+                                        onDiagnoseTop = { ordered -> vm.explore.diagnoseSearchTop(orderedResults = ordered) },
                                         onDiagnoseResult = vm.explore::diagnoseSearchCandidate,
-                                        onStartScan = { n -> vm.explore.startProgressiveSearchScan(batchSize = n) },
+                                        onStartScan = { n, ordered -> vm.explore.startProgressiveSearchScan(batchSize = n, orderedResults = ordered) },
                                         onPauseScan = vm.explore::pauseSearchScan,
                                         onResumeScan = vm.explore::resumeSearchScan,
                                         onStreamResult = { res, season, ep ->
@@ -1685,6 +1694,7 @@ class MainActivity : ComponentActivity() {
                                                 season = season,
                                                 episode = ep,
                                                 displayTitle = res.parsed.cleanTitle,
+                                                media = vm.explore.currentSearchMedia(),
                                                 onOpenExistingDetails = { key -> selectedDetailsKey = key },
                                             )
                                         },
@@ -1693,6 +1703,7 @@ class MainActivity : ComponentActivity() {
                                                 result = res,
                                                 directPlay = false,
                                                 displayTitle = res.parsed.cleanTitle,
+                                                media = vm.explore.currentSearchMedia(),
                                                 onOpenExistingDetails = { key -> selectedDetailsKey = key },
                                             )
                                         },
@@ -2042,6 +2053,7 @@ class MainActivity : ComponentActivity() {
                 displayTitle = titleLabel,
                 reportedSeeders = result.seeders,
                 reportedPeers = result.peers,
+                media = mediaRef,
             )
         }
     }

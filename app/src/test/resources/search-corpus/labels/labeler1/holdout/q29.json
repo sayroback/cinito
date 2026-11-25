@@ -1,0 +1,18 @@
+{
+  "queryId": "q29",
+  "labeler": "labeler1",
+  "labels": {
+    "q29-01": {"audioLanguage": "SpanishGeneric", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q29-02": {"audioLanguage": "Latino", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q29-03": {"audioLanguage": "Other", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q29-04": {"audioLanguage": "SubtitleOnly", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q29-05": {"audioLanguage": "Castellano", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q29-06": {"audioLanguage": "SpanishGeneric", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q29-07": {"audioLanguage": "Unknown", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q29-08": {"audioLanguage": "Other", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q29-09": {"audioLanguage": "Latino", "season": null, "episode": null, "isCam": false, "isAlive": false, "isSeasonPack": false},
+    "q29-10": {"audioLanguage": "Latino", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q29-11": {"audioLanguage": "Unknown", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q29-12": {"audioLanguage": "SpanishGeneric", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false}
+  }
+}

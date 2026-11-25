@@ -47,7 +47,7 @@ object TrackLanguageFormatter {
     )
 
     private val LANGUAGE_GROUPS = listOf(
-        setOf("es", "spa", "es-419", "es-mx", "es-es", "lat", "castellano", "espanol", "spanish"),
+        setOf("es", "spa", "es-419", "es-mx", "es-es", "lat", "latino", "castellano", "espanol", "spanish"),
         setOf("en", "eng", "english", "ing"),
         setOf("ja", "jpn", "jap", "japanese"),
         setOf("fr", "fre", "fra", "french"),
@@ -70,11 +70,25 @@ object TrackLanguageFormatter {
         return if (name.isNotBlank() && !name.equals(raw, ignoreCase = true)) name else raw.uppercase(Locale.ROOT)
     }
 
+    private val LATINO_VARIANTS = setOf("es-419", "es-mx", "lat", "latino")
+    private val CASTELLANO_VARIANTS = setOf("es-es", "castellano")
+
+    /** true = latino, false = castellano, null = genérico (p. ej. "es", "spa") o no español. */
+    private fun spanishVariantIsLatino(norm: String): Boolean? = when (norm) {
+        in LATINO_VARIANTS -> true
+        in CASTELLANO_VARIANTS -> false
+        else -> null
+    }
+
     fun matchesLanguage(preferred: String, candidate: String?): Boolean {
         val prefNorm = preferred.trim().lowercase(Locale.ROOT).replace('_', '-')
         val candNorm = candidate?.trim()?.lowercase(Locale.ROOT)?.replace('_', '-').orEmpty()
         if (prefNorm.isEmpty() || candNorm.isEmpty()) return false
         if (prefNorm == candNorm || candNorm.startsWith("$prefNorm-")) return true
+        // Latino y castellano no se aceptan entre sí; el genérico "es" sigue aceptando ambos.
+        val prefLatino = spanishVariantIsLatino(prefNorm)
+        val candLatino = spanishVariantIsLatino(candNorm)
+        if (prefLatino != null && candLatino != null && prefLatino != candLatino) return false
         val prefBase = prefNorm.substringBefore('-')
         val candBase = candNorm.substringBefore('-')
         if (prefBase == candBase) return true

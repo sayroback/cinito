@@ -7,17 +7,21 @@ import org.cinito.online.metadata.MediaEpisode
 import org.cinito.online.metadata.MediaMetadata
 import org.cinito.online.metadata.MediaTitleParser
 import org.cinito.online.search.PlayabilityAssessment
+import org.cinito.online.search.PlayabilityContext
 import org.cinito.online.search.PlayabilityScorer
 import org.cinito.online.search.PlayabilityVerdict
 import org.cinito.online.search.ProviderFailure
 import org.cinito.online.search.SearchCategory
 import org.cinito.online.search.SearchLanguageFilter
-import org.cinito.online.search.SearchService
 import org.cinito.online.search.SearchSortOrder
 import org.cinito.online.search.SearchTitleResolution
 import org.cinito.online.search.SwarmProbeResult
 import org.cinito.online.search.TorrentSearchResult
 import org.cinito.online.search.TrackerSwarmStats
+import org.cinito.online.search.core.AutoPick
+import org.cinito.online.search.core.AutoPickOutcome
+import org.cinito.online.search.core.SearchRanker
+import org.cinito.online.search.core.SearchRequest
 import webtor.app.DownloadEntry
 import java.util.Locale
 
@@ -76,6 +80,8 @@ data class CatalogDetailState(
     val completedProviders: Int = 0,
     val totalProviders: Int = 0,
     val failures: List<ProviderFailure> = emptyList(),
+    /** Causa visible cuando no hay resultados y la búsqueda terminó. */
+    val emptyReason: org.cinito.online.search.core.SearchEmptyReason? = null,
     val isSearching: Boolean = false,
     val isScrapingSwarm: Boolean = false,
     val swarmStatsByHash: Map<String, TrackerSwarmStats> = emptyMap(),
@@ -148,6 +154,8 @@ data class SearchUiState(
     val activeImdbId: String? = null,
     val activeSeasonHint: Int? = null,
     val activeEpisodeHint: Int? = null,
+    /** Duración esperada del título de origen (ficha). Null en búsquedas libres. */
+    val activeExpectedDurationMinutes: Int? = null,
     val category: SearchCategory = SearchCategory.All,
     val sortOrder: SearchSortOrder = SearchSortOrder.BestPlayability,
     val languageFilter: SearchLanguageFilter = SearchLanguageFilter.PrioritizeLatino,
@@ -157,6 +165,8 @@ data class SearchUiState(
     val completedProviders: Int = 0,
     val totalProviders: Int = 0,
     val failures: List<ProviderFailure> = emptyList(),
+    /** Causa visible cuando no hay resultados y la búsqueda terminó. */
+    val emptyReason: org.cinito.online.search.core.SearchEmptyReason? = null,
     val isSearching: Boolean = false,
     val isScrapingSwarm: Boolean = false,
     val swarmStatsByHash: Map<String, TrackerSwarmStats> = emptyMap(),
@@ -507,40 +517,120 @@ fun buildCatalogLibraryIndex(titles: List<String>): CatalogLibraryIndex {
     return CatalogLibraryIndex(map)
 }
 
-private val CAM_RELEASE_REGEX = Regex("""(?i)\b(hdcam|camrip|cam|hdts|telesync|telecine|workprint|wp|scr|screener|ts)\b""")
-
 /**
- * Picks the healthiest immediate stream candidate matching the active [languageFilter]
- * (preferring healthy seeders, non-CAM releases, preferred language tier, and 1080p/720p streamable bitrates).
+ * Selección automática "Reproducir". Delega en [AutoPick]: mismo ranking que la lista visible
+ * más exclusiones explícitas (no relevante al título, S/E distinto, muerto, CAM).
+ * Sin fallback silencioso: sin candidato devuelve [AutoPickOutcome.Missed] con el motivo.
  */
+fun pickAutoStream(
+    results: List<TorrentSearchResult>,
+    languageFilter: SearchLanguageFilter,
+    sortOrder: SearchSortOrder = SearchSortOrder.BestPlayability,
+    playabilityContext: PlayabilityContext = PlayabilityContext(),
+    scrapeStatsByHash: Map<String, TrackerSwarmStats> = emptyMap(),
+    probeResultsByHash: Map<String, SwarmProbeResult> = emptyMap(),
+    media: MediaMetadata? = null,
+    requestedSeason: Int? = null,
+    requestedEpisode: Int? = null,
+): AutoPickOutcome = AutoPick.pick(
+    results = results,
+    languageFilter = languageFilter,
+    sortOrder = sortOrder,
+    playabilityContext = playabilityContext,
+    scrapeStatsByHash = scrapeStatsByHash,
+    probeResultsByHash = probeResultsByHash,
+    isRelevant = { result -> media == null || isRelevantCatalogResult(result, media) },
+    requestedSeason = requestedSeason,
+    requestedEpisode = requestedEpisode,
+)
+
+/** Compatibilidad: el candidato de [pickAutoStream] o null si no hay ninguno. */
 fun pickBestAutoStreamResult(
     results: List<TorrentSearchResult>,
     languageFilter: SearchLanguageFilter,
-    playabilityContext: org.cinito.online.search.PlayabilityContext = org.cinito.online.search.PlayabilityContext(),
-    scrapeStatsByHash: Map<String, org.cinito.online.search.TrackerSwarmStats> = emptyMap(),
-    probeResultsByHash: Map<String, org.cinito.online.search.SwarmProbeResult> = emptyMap(),
+    playabilityContext: PlayabilityContext = PlayabilityContext(),
+    scrapeStatsByHash: Map<String, TrackerSwarmStats> = emptyMap(),
+    probeResultsByHash: Map<String, SwarmProbeResult> = emptyMap(),
     media: MediaMetadata? = null,
-): TorrentSearchResult? {
-    val relevantPool = if (media != null) {
-        results.filter { isRelevantCatalogResult(it, media) }.ifEmpty { results }
-    } else {
-        results
-    }
-    val (sorted, assessments) = SearchService.evaluatePlayabilityAndSort(
-        results = relevantPool,
-        sortOrder = SearchSortOrder.BestPlayability,
+): TorrentSearchResult? = (
+    pickAutoStream(
+        results = results,
+        languageFilter = languageFilter,
+        playabilityContext = playabilityContext,
+        scrapeStatsByHash = scrapeStatsByHash,
+        probeResultsByHash = probeResultsByHash,
+        media = media,
+    ) as? AutoPickOutcome.Picked
+)?.result
+
+/**
+ * Única descripción de una búsqueda para la pestaña Buscar y la ficha de detalle (paridad D10).
+ * `skipTitleResolution` se deriva: con IMDb y título alterno la resolución ya está hecha.
+ */
+fun buildExploreSearchRequest(
+    query: String,
+    category: SearchCategory,
+    sortOrder: SearchSortOrder,
+    languageFilter: SearchLanguageFilter,
+    alternateQuery: String?,
+    imdbId: String?,
+    season: Int?,
+    episode: Int?,
+    expectedDurationMinutes: Int?,
+    broadGeneralSearch: Boolean,
+    hideAdultContent: Boolean,
+    adultOnly: Boolean,
+    disabledAdultProviderIds: Set<String>,
+): SearchRequest = SearchRequest(
+    query = query,
+    category = category,
+    sortOrder = sortOrder,
+    languageFilter = languageFilter,
+    alternateQuery = alternateQuery,
+    imdbId = imdbId,
+    season = season,
+    episode = episode,
+    expectedDurationMinutes = expectedDurationMinutes,
+    skipTitleResolution = imdbId != null && alternateQuery != null,
+    broadGeneralSearch = broadGeneralSearch,
+    hideAdultContent = hideAdultContent,
+    adultOnly = adultOnly,
+    disabledAdultProviderIds = disabledAdultProviderIds,
+)
+
+/**
+ * Hashes para el scrape UDP: los primeros [limit] de la lista rankeada y filtrada por idioma
+ * (con el orden elegido), no de los crudos. Con [media], solo títulos relevantes, con el mismo
+ * respaldo que la lista de detalle. No excluye `Dead`: el scrape puede revivir fuentes sin datos.
+ */
+fun pickScrapeCandidates(
+    results: List<TorrentSearchResult>,
+    sortOrder: SearchSortOrder,
+    languageFilter: SearchLanguageFilter,
+    playabilityContext: PlayabilityContext,
+    scrapeStatsByHash: Map<String, TrackerSwarmStats> = emptyMap(),
+    probeResultsByHash: Map<String, SwarmProbeResult> = emptyMap(),
+    media: MediaMetadata? = null,
+    limit: Int,
+): List<TorrentSearchResult> {
+    if (results.isEmpty()) return emptyList()
+    val (ranked, _) = SearchRanker.evaluate(
+        results = results,
+        sortOrder = sortOrder,
         languageFilter = languageFilter,
         playabilityContext = playabilityContext,
         scrapeStatsByHash = scrapeStatsByHash,
         probeResultsByHash = probeResultsByHash,
     )
-    if (sorted.isEmpty()) return null
-    val liveNonDead = sorted.filter {
-        assessments[it.id]?.verdict != org.cinito.online.search.PlayabilityVerdict.Dead
-    }.ifEmpty { sorted }
-    val cleanReleases = liveNonDead.filterNot { CAM_RELEASE_REGEX.containsMatchIn(it.title) }
-        .ifEmpty { liveNonDead }
-    return cleanReleases.firstOrNull()
+    val scoped = if (media != null) {
+        ranked.filter { isRelevantCatalogResult(it, media) }.ifEmpty { ranked }
+    } else {
+        ranked
+    }
+    return scoped
+        .filter { it.normalizedInfoHash != null }
+        .distinctBy { it.normalizedInfoHash }
+        .take(limit)
 }
 
 data class FilteredSearchResults(

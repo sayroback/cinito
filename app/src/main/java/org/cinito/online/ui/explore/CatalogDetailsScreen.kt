@@ -104,6 +104,7 @@ import org.cinito.online.search.SearchLanguageFilter
 import org.cinito.online.search.SearchService
 import org.cinito.online.search.SearchSortOrder
 import org.cinito.online.search.TorrentSearchResult
+import org.cinito.online.search.core.AutoPickOutcome
 import org.cinito.online.ui.library.PosterFallbackTile
 import org.cinito.online.ui.theme.CinemaColors
 import org.cinito.online.ui.theme.CinemaCompactPill
@@ -134,9 +135,9 @@ fun CatalogDetailsScreen(
     onToggleShowAll: () -> Unit,
     onRetrySearch: () -> Unit,
     onInspectResult: (TorrentSearchResult) -> Unit,
-    onDiagnoseTop: (() -> Unit)? = null,
+    onDiagnoseTop: ((List<TorrentSearchResult>) -> Unit)? = null,
     onDiagnoseResult: ((TorrentSearchResult) -> Unit)? = null,
-    onStartScan: ((Int) -> Unit)? = null,
+    onStartScan: ((Int, List<TorrentSearchResult>) -> Unit)? = null,
     onPauseScan: (() -> Unit)? = null,
     onResumeScan: (() -> Unit)? = null,
     onStreamResult: (TorrentSearchResult, Int?, Int?, String) -> Unit,
@@ -151,6 +152,8 @@ fun CatalogDetailsScreen(
     BackHandler(onBack = onBack)
 
     val media = detail.media
+    val seasonArg = if (media.type == "series") detail.selectedSeason else null
+    val epArg = if (media.type == "series") detail.selectedEpisode else null
     val listState = remember(detail.cacheKey) {
         LazyListState(detail.scrollIndex, detail.scrollOffset)
     }
@@ -206,22 +209,32 @@ fun CatalogDetailsScreen(
             v == PlayabilityVerdict.Optimal || v == PlayabilityVerdict.Good
         }
     }
-    val bestAuto = remember(
+    // Paridad P2: mismos insumos que la lista visible; el CTA es el primer elemento rankeado.
+    val autoOutcome = remember(
         detail.rawResults,
         detail.languageFilter,
+        detail.sortOrder,
         playabilityContext,
         detail.swarmStatsByHash,
         detail.probeResultsByHash,
+        media,
+        seasonArg,
+        epArg,
     ) {
-        pickBestAutoStreamResult(
+        pickAutoStream(
             results = detail.rawResults,
             languageFilter = detail.languageFilter,
+            sortOrder = detail.sortOrder,
             playabilityContext = playabilityContext,
             scrapeStatsByHash = detail.swarmStatsByHash,
             probeResultsByHash = detail.probeResultsByHash,
             media = media,
+            requestedSeason = seasonArg,
+            requestedEpisode = epArg,
         )
     }
+    val bestAuto = (autoOutcome as? AutoPickOutcome.Picked)?.result
+    val autoMissReason = (autoOutcome as? AutoPickOutcome.Missed)?.reason
     val matchingLibraryEntry = remember(media, library, detail.rawResults) {
         findMatchingLibraryEntry(media, library, detail.rawResults)
     }
@@ -286,12 +299,21 @@ fun CatalogDetailsScreen(
         detail.languageFilter,
         detail.showAllResults,
     ) { mutableStateOf(latestIds) }
-    LaunchedEffect(latestIds, listState.firstVisibleItemIndex, listState.isScrollInProgress, detail.isSearching) {
+    val anchoredSet = remember(anchoredIds) { anchoredIds.toHashSet() }
+    val newSinceAnchor = remember(latestIds, anchoredSet) { latestIds.count { it !in anchoredSet } }
+    LaunchedEffect(
+        latestIds,
+        listState.firstVisibleItemIndex,
+        listState.isScrollInProgress,
+        detail.isSearching,
+        detail.probeResultsByHash.isEmpty(),
+        detail.swarmScan.status,
+    ) {
         val atTop = listState.firstVisibleItemIndex <= 2 && !listState.isScrollInProgress
         val noProbesYet = detail.probeResultsByHash.isEmpty()
         val scanning = detail.swarmScan.status == SwarmScanStatus.Running
-        // A single-card test must update in place; reorder only on demand, while scanning at top, or before any probe.
-        if (anchoredIds.isEmpty() || detail.isSearching || noProbesYet || (scanning && atTop)) {
+        // D11: con scroll o lejos del inicio, la vista congelada no cambia; el resto se aplica con "Aplicar reorden".
+        if (anchoredIds.isEmpty() || (atTop && (detail.isSearching || noProbesYet || scanning))) {
             anchoredIds = latestIds
         }
     }
@@ -512,8 +534,6 @@ fun CatalogDetailsScreen(
                 verticalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
             ) {
                 // Canonical order (§6.2): 2. Single primary CTA + context line
-                val seasonArg = if (media.type == "series") detail.selectedSeason else null
-                val epArg = if (media.type == "series") detail.selectedEpisode else null
                 val findSourcesClickLabel = stringResource(R.string.a11y_find_sources_for, media.title)
                 val isFindSourceAction = matchingLibraryEntry == null && bestAuto == null && !detail.isSearching
                 Column(verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs)) {
@@ -629,6 +649,15 @@ fun CatalogDetailsScreen(
                             text = "${stringResource(R.string.detail_auto_selection)}: $bestSummary",
                             style = MaterialTheme.typography.bodySmall.tabular(),
                             color = CinemaColors.Secondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (matchingLibraryEntry == null && autoMissReason != null && !detail.isSearching) {
+                        Text(
+                            text = autoPickMissMessage(autoMissReason),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CinemaColors.Gold,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -975,6 +1004,17 @@ fun CatalogDetailsScreen(
                     }
                 }
 
+                languageGroupingHint(detail.languageFilter, detail.sortOrder)?.let { hint ->
+                    Text(
+                        text = hint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CinemaColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = CinemaSpacing.screen),
+                    )
+                }
+
                 // Second row: language filter chips + reorder + swarm scan controls
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = CinemaSpacing.screen),
@@ -994,7 +1034,7 @@ fun CatalogDetailsScreen(
                     if (hasPendingReorder) {
                         item(key = "pending_reorder") {
                             CinemaCompactPill(
-                                label = "Mover ↑",
+                                label = pendingReorderLabel(newSinceAnchor),
                                 selected = true,
                                 accentBorderColor = CinemaColors.PrimarySoft.copy(alpha = 0.7f),
                                 selectedContainerColor = CinemaColors.PrimaryMuted,
@@ -1003,56 +1043,22 @@ fun CatalogDetailsScreen(
                             )
                         }
                     }
-                    if (onStartScan != null && sortedResults.isNotEmpty() && !detail.isSearching) {
-                        val scan = detail.swarmScan
-                        if (scan.status == SwarmScanStatus.Idle || scan.status == SwarmScanStatus.Completed) {
-                            if (scan.status == SwarmScanStatus.Completed) {
-                                item(key = "scan_completed") {
-                                    Text(
-                                        text = "✓${scan.ok} ✗${scan.dead}",
-                                        style = MaterialTheme.typography.labelMedium.tabular(),
-                                        color = CinemaColors.TextSecondary,
-                                        maxLines = 1,
-                                        modifier = Modifier.padding(horizontal = CinemaSpacing.xxs),
-                                    )
-                                }
-                            }
-                            if (scan.status == SwarmScanStatus.Idle) {
-                                items(listOf(3, 5), key = { "scan_$it" }) { n ->
-                                    CinemaCompactPill(
-                                        label = "▶ Probar $n",
-                                        selected = false,
-                                        accentBorderColor = CinemaColors.Secondary.copy(alpha = 0.7f),
-                                        onClick = { onStartScan(n) },
-                                    )
-                                }
-                            }
-                        } else {
-                            item(key = "scan_running") {
-                                val running = scan.status == SwarmScanStatus.Running
-                                CinemaCompactPill(
-                                    label = if (running) "⏸ ${scan.done}/${scan.total}" else "▶ Siguientes · ${scan.done}/${scan.total} ✓${scan.ok}",
-                                    selected = true,
-                                    accentBorderColor = (if (running) CinemaColors.Gold else CinemaColors.Secondary).copy(alpha = 0.7f),
-                                    selectedContainerColor = (if (running) CinemaColors.Gold else CinemaColors.Secondary).copy(alpha = 0.18f),
-                                    selectedTextColor = if (running) CinemaColors.Gold else CinemaColors.Secondary,
-                                    onClick = { (if (running) onPauseScan else onResumeScan)?.invoke() },
-                                )
-                            }
-                        }
-                    } else if (onStartScan == null && onDiagnoseTop != null && sortedResults.isNotEmpty() && !detail.isSearching) {
-                        item(key = "diagnose_top") {
-                            val isProbing = detail.probingHashes.isNotEmpty()
-                            CinemaCompactPill(
-                                label = if (isProbing) "Probando…" else "Test Top 3",
-                                selected = isProbing,
-                                accentBorderColor = (if (isProbing) CinemaColors.Gold else CinemaColors.Secondary).copy(alpha = 0.7f),
-                                selectedContainerColor = CinemaColors.Gold.copy(alpha = 0.18f),
-                                selectedTextColor = if (isProbing) CinemaColors.Gold else CinemaColors.Secondary,
-                                onClick = { if (!isProbing) onDiagnoseTop() },
-                            )
-                        }
-                    }
+                }
+
+                // D11: el escaneo y "Probar N" operan sobre la lista visible, no sobre el total rankeado.
+                if (!detail.isSearching && displayList.isNotEmpty() && (onStartScan != null || onDiagnoseTop != null)) {
+                    SwarmScanBar(
+                        scan = detail.swarmScan,
+                        resultCount = displayList.size,
+                        probingActive = detail.probingHashes.isNotEmpty(),
+                        hasPendingReorder = false,
+                        onStartScan = onStartScan?.let { fn -> { n -> fn(n, displayList) } },
+                        onPauseScan = onPauseScan,
+                        onResumeScan = onResumeScan,
+                        onDiagnoseTop = onDiagnoseTop?.let { fn -> { fn(displayList) } },
+                        onApplyReorder = { anchoredIds = latestIds },
+                        modifier = Modifier.padding(horizontal = CinemaSpacing.screen),
+                    )
                 }
 
                 if (!detail.isSearching && detail.failures.isNotEmpty()) {
@@ -1096,7 +1102,7 @@ fun CatalogDetailsScreen(
                         verticalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
                     ) {
                         Text(
-                            text = "No se encontraron fuentes con \"${detail.languageFilter.label}\".",
+                            text = emptySourcesMessage(detail.emptyReason),
                             style = MaterialTheme.typography.bodyMedium,
                             color = CinemaColors.TextSecondary,
                         )
@@ -1126,8 +1132,6 @@ fun CatalogDetailsScreen(
             }
         }
 
-        val seasonArg = if (media.type == "series") detail.selectedSeason else null
-        val epArg = if (media.type == "series") detail.selectedEpisode else null
         items(displayList, key = { it.id }) { res ->
             val canInspect = res.description == null && !res.sourceRecordId.isNullOrBlank()
             val inLibrary = isResultInLibrary(res, library)

@@ -7,14 +7,18 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
-import org.cinito.online.metadata.AudioLanguageTag
+import org.cinito.online.metadata.MediaKind
 import org.cinito.online.metadata.MediaTitleParser
 import org.cinito.online.network.HardenedNetworkClient
 import org.cinito.online.network.NetworkSafety
-import java.util.Locale
+import org.cinito.online.search.core.LanguageRules
+import org.cinito.online.search.core.SearchEmptyReason
+import org.cinito.online.search.core.SearchRanker
+import org.cinito.online.search.core.SearchRequest
 import java.util.concurrent.ConcurrentHashMap
 
 enum class SearchSortOrder(val label: String) {
@@ -65,6 +69,8 @@ data class SearchBatchUpdate(
     val failures: List<ProviderFailure>,
     val isFinished: Boolean,
     val resolvedContext: SearchTitleResolution? = null,
+    /** Causa visible cuando [results] está vacío y la búsqueda terminó. */
+    val emptyReason: SearchEmptyReason? = null,
 )
 
 class SearchService(
@@ -147,15 +153,83 @@ class SearchService(
         titleResolver = titleResolver,
     )
 
+    /** Resultados por índice de query. Lo ya escrito sobrevive a la cancelación por timeout. */
+    private class QuerySlots(size: Int) {
+        private val lock = Any()
+        private val slots = arrayOfNulls<List<TorrentSearchResult>>(size)
+
+        fun put(index: Int, hits: List<TorrentSearchResult>) = synchronized(lock) { slots[index] = hits }
+
+        fun snapshot(): List<TorrentSearchResult> = synchronized(lock) { slots.filterNotNull().flatten() }
+    }
+
+    /** Resultado de un proveedor: lo recuperado (parcial o completo) y el fallo si lo hubo. */
+    private class ProviderRun(val results: List<TorrentSearchResult>, val error: Throwable?)
+
+    /**
+     * Ejecuta las queries de un proveedor. Un fallo de una query no cancela las demás.
+     * Solo falla si todas fallan; en ese caso relanza el primer error.
+     */
     private suspend fun searchQueries(
         provider: TorrentSearchProvider,
         queries: List<String>,
         category: SearchCategory,
         options: SearchRequestOptions,
-    ): List<TorrentSearchResult> = coroutineScope {
-        queries.map { q ->
-            async { provider.search(q, category, options) }
-        }.awaitAll().flatten()
+        slots: QuerySlots,
+    ): List<TorrentSearchResult> = supervisorScope {
+        val outcomes = queries.mapIndexed { index, q ->
+            async {
+                try {
+                    val hits = provider.search(q, category, options)
+                    slots.put(index, hits)
+                    Result.success(hits)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "query fallo provider=${provider.info.id} ${describeThrowable(e)}", e)
+                    Result.failure(e)
+                }
+            }
+        }.awaitAll()
+        if (outcomes.isNotEmpty() && outcomes.all { it.isFailure }) {
+            throw outcomes.first { it.isFailure }.exceptionOrNull()!!
+        }
+        outcomes.flatMap { it.getOrNull().orEmpty() }
+    }
+
+    /**
+     * Sin categoría garantizada por el proveedor, la categoría se infiere del título.
+     * Adult y All no filtran; Other tampoco (no hay regla definida para ella).
+     */
+    private fun matchesCategoryByTitle(category: SearchCategory, title: String): Boolean {
+        val parsed = MediaTitleParser.parse(title)
+        return when (category) {
+            SearchCategory.Movies -> parsed.kind == MediaKind.MOVIE || parsed.kind == MediaKind.OTHER
+            SearchCategory.Series -> parsed.kind == MediaKind.SERIES || parsed.season != null || parsed.episode != null
+            SearchCategory.Anime -> parsed.kind == MediaKind.ANIME
+            SearchCategory.All, SearchCategory.Other, SearchCategory.Adult -> true
+        }
+    }
+
+    /** Filtros por resultado de un proveedor: adulto y, si no reporta categoría, categoría por título. */
+    private fun applyProviderPolicies(
+        results: List<TorrentSearchResult>,
+        provider: TorrentSearchProvider,
+        category: SearchCategory,
+        effectiveAdultOnly: Boolean,
+        hideAdultContent: Boolean,
+    ): List<TorrentSearchResult> {
+        val adultFiltered = when {
+            effectiveAdultOnly && !provider.info.hasStrictAdultCategory ->
+                results.filter {
+                    it.category == SearchCategory.Adult || SearchUtils.isAdultContent(it.title, it.description)
+                }
+            effectiveAdultOnly -> results
+            hideAdultContent -> results.filterNot { SearchUtils.isAdultContent(it.title, it.description) }
+            else -> results
+        }
+        if (provider.info.reportsCategory || effectiveAdultOnly) return adultFiltered
+        return adultFiltered.filter { matchesCategoryByTitle(category, it.title) }
     }
 
     fun allBuiltinInfos(): List<SearchProviderInfo> = builtinProviders.map { it.info }
@@ -186,6 +260,7 @@ class SearchService(
         }
     }
 
+    /** Firma con parámetros sueltos. Construye un [SearchRequest] y delega en la firma nueva. */
     fun searchStreaming(
         query: String,
         category: SearchCategory,
@@ -202,7 +277,48 @@ class SearchService(
         hideAdultContent: Boolean = true,
         adultOnly: Boolean = false,
         disabledAdultProviderIds: Set<String> = emptySet(),
+    ): Flow<SearchBatchUpdate> = searchStreaming(
+        request = SearchRequest(
+            query = query,
+            category = category,
+            sortOrder = sortOrder,
+            languageFilter = languageFilter,
+            alternateQuery = alternateQuery,
+            imdbId = imdbId,
+            season = seasonHint,
+            episode = episodeHint,
+            skipTitleResolution = skipTitleResolution,
+            broadGeneralSearch = broadGeneralSearch,
+            hideAdultContent = hideAdultContent,
+            adultOnly = adultOnly,
+            disabledAdultProviderIds = disabledAdultProviderIds,
+        ),
+        enabledProviderIds = enabledProviderIds,
+        torznabConfigs = torznabConfigs,
+    )
+
+    /**
+     * Búsqueda en streaming. Emite lotes parciales; el último tiene isFinished = true y,
+     * si no hay resultados, la causa en emptyReason.
+     */
+    fun searchStreaming(
+        request: SearchRequest,
+        enabledProviderIds: Set<String>,
+        torznabConfigs: List<TorznabConfig>,
     ): Flow<SearchBatchUpdate> = channelFlow {
+        val query = request.query
+        val category = request.category
+        val sortOrder = request.sortOrder
+        val languageFilter = request.languageFilter
+        val alternateQuery = request.alternateQuery
+        val imdbId = request.imdbId
+        val seasonHint = request.season
+        val episodeHint = request.episode
+        val skipTitleResolution = request.skipTitleResolution
+        val broadGeneralSearch = request.broadGeneralSearch
+        val hideAdultContent = request.hideAdultContent
+        val adultOnly = request.adultOnly
+        val disabledAdultProviderIds = request.disabledAdultProviderIds
         val trimmed = query.trim()
         if (trimmed.isEmpty()) {
             send(
@@ -212,6 +328,7 @@ class SearchService(
                     totalProviders = 0,
                     failures = emptyList(),
                     isFinished = true,
+                    emptyReason = SearchEmptyReason.NoHits,
                 ),
             )
             return@channelFlow
@@ -253,25 +370,32 @@ class SearchService(
             null
         }
 
-        val providers = activeProviders(enabledProviderIds, torznabConfigs)
-            .filter {
-                if (effectiveAdultOnly) {
-                    it.info.supportsAdultContent && it.info.id !in disabledAdultProviderIds
-                } else {
-                    category == SearchCategory.All || category in it.info.categories
-                }
+        val enabledList = activeProviders(enabledProviderIds, torznabConfigs)
+        val categoryList = enabledList.filter {
+            if (effectiveAdultOnly) {
+                it.info.supportsAdultContent && it.info.id !in disabledAdultProviderIds
+            } else {
+                category == SearchCategory.All || category in it.info.categories
             }
-            .filter {
-                effectiveAdultOnly ||
-                    languageFilter != SearchLanguageFilter.OnlyLatino ||
-                    it.info.supportsNonEnglishQueries ||
-                    it.info.isTorznab
-            }
-            .filter { provider ->
-                !provider.info.requiresImdbSearch || effectiveImdbId != null
-            }
+        }
+        val languageList = categoryList.filter {
+            effectiveAdultOnly ||
+                languageFilter != SearchLanguageFilter.OnlyLatino ||
+                it.info.supportsNonEnglishQueries ||
+                it.info.isTorznab
+        }
+        val providers = languageList.filter { provider ->
+            !provider.info.requiresImdbSearch || effectiveImdbId != null
+        }
 
         if (providers.isEmpty()) {
+            // Causa del primer filtro que dejó la lista vacía.
+            val reason = when {
+                enabledList.isEmpty() -> SearchEmptyReason.NoProviderEnabled
+                categoryList.isEmpty() -> SearchEmptyReason.NoProviderForCategory
+                languageList.isEmpty() -> SearchEmptyReason.NoProviderForLanguage
+                else -> SearchEmptyReason.NoProviderForImdb
+            }
             send(
                 SearchBatchUpdate(
                     results = emptyList(),
@@ -280,6 +404,7 @@ class SearchService(
                     failures = emptyList(),
                     isFinished = true,
                     resolvedContext = resolutionBanner,
+                    emptyReason = reason,
                 ),
             )
             return@channelFlow
@@ -290,12 +415,39 @@ class SearchService(
         val failures = mutableListOf<ProviderFailure>()
         var doneCount = 0
 
+        val effectiveQueryLangFilter = if (effectiveAdultOnly) SearchLanguageFilter.AllLanguages else languageFilter
         val requestOptions = SearchRequestOptions(
             broadGeneralSearch = broadGeneralSearch,
             hideAdultContent = if (effectiveAdultOnly) false else hideAdultContent,
             adultOnly = effectiveAdultOnly,
+            languageFilter = effectiveQueryLangFilter,
         )
-        val effectiveQueryLangFilter = if (effectiveAdultOnly) SearchLanguageFilter.AllLanguages else languageFilter
+
+        // Emite el snapshot actual. Llamar con [mutex] tomado.
+        suspend fun publishSnapshot() {
+            val snapshot = applyLanguageFilterAndSort(
+                results = deduplicateResults(aggregated),
+                sortOrder = sortOrder,
+                languageFilter = effectiveQueryLangFilter,
+            )
+            val finished = doneCount >= providers.size
+            val emptyReason = when {
+                !finished || snapshot.isNotEmpty() -> null
+                failures.size >= providers.size -> SearchEmptyReason.AllProvidersFailed
+                else -> SearchEmptyReason.NoHits
+            }
+            send(
+                SearchBatchUpdate(
+                    results = snapshot,
+                    completedProviders = doneCount,
+                    totalProviders = providers.size,
+                    failures = failures.toList(),
+                    isFinished = finished,
+                    resolvedContext = resolutionBanner,
+                    emptyReason = emptyReason,
+                ),
+            )
+        }
 
         coroutineScope {
             providers.map { provider ->
@@ -314,21 +466,7 @@ class SearchService(
                                     message = "Pausa temporal tras fallos repetidos",
                                 ),
                             )
-                            val snapshot = applyLanguageFilterAndSort(
-                                results = deduplicateResults(aggregated),
-                                sortOrder = sortOrder,
-                                languageFilter = effectiveQueryLangFilter,
-                            )
-                            send(
-                                SearchBatchUpdate(
-                                    results = snapshot,
-                                    completedProviders = doneCount,
-                                    totalProviders = providers.size,
-                                    failures = failures.toList(),
-                                    isFinished = doneCount >= providers.size,
-                                    resolvedContext = resolutionBanner,
-                                ),
-                            )
+                            publishSnapshot()
                         }
                         return@async
                     }
@@ -342,8 +480,10 @@ class SearchService(
                         maxQueries = provider.info.maxQueriesPerSearch,
                     )
                     Log.d(TAG, "start provider=${provider.info.id} queries=${queriesForProvider.size} timeoutMs=$timeoutMs")
+                    val slots = QuerySlots(queriesForProvider.size)
                     var phase = "init"
-                    val outcome: Result<List<TorrentSearchResult>> = try {
+                    // Timeout: se conservan los resultados de las queries ya completadas (parciales).
+                    val outcome: ProviderRun = try {
                         val hits = withTimeoutOrNull(timeoutMs) {
                             if (provider.info.supportsImdbSearch && effectiveImdbId != null && !effectiveAdultOnly) {
                                 phase = "imdb"
@@ -353,78 +493,72 @@ class SearchService(
                                     season = seasonHint ?: parsedQuery.season,
                                     episode = episodeHint ?: parsedQuery.episode,
                                     mediaTypeHint = resolved?.mediaType,
+                                    options = requestOptions,
                                 )
                                 if (imdbHits.isNotEmpty() || provider.info.requiresImdbSearch) {
                                     imdbHits
                                 } else {
                                     phase = "text"
-                                    searchQueries(provider, queriesForProvider, category, requestOptions)
+                                    searchQueries(provider, queriesForProvider, category, requestOptions, slots)
                                 }
                             } else {
                                 phase = "text"
-                                searchQueries(provider, queriesForProvider, category, requestOptions)
+                                searchQueries(provider, queriesForProvider, category, requestOptions, slots)
                             }
-                        } ?: throw ProviderTimeoutException("Timeout (${timeoutMs / 1000}s) en fase $phase")
-                        Result.success(hits)
+                        }
+                        if (hits != null) {
+                            ProviderRun(results = hits, error = null)
+                        } else {
+                            val partial = slots.snapshot()
+                            ProviderRun(
+                                results = partial,
+                                error = ProviderTimeoutException(
+                                    "Timeout (${timeoutMs / 1000}s) en fase $phase; ${partial.size} resultados parciales",
+                                ),
+                            )
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        Result.failure(e)
+                        ProviderRun(results = slots.snapshot(), error = e)
                     }
                     val elapsedMs = (clockMs() - startedAt).coerceAtLeast(1L)
-                    outcome.onSuccess { list ->
-                        Log.d(TAG, "ok provider=${provider.info.id} results=${list.size} elapsedMs=$elapsedMs")
-                    }.onFailure { err ->
+                    val error = outcome.error
+                    if (error == null) {
+                        Log.d(TAG, "ok provider=${provider.info.id} results=${outcome.results.size} elapsedMs=$elapsedMs")
+                    } else {
                         Log.w(
                             TAG,
-                            "fail provider=${provider.info.id} fase=$phase elapsedMs=$elapsedMs ${describeThrowable(err)}",
-                            err,
+                            "fail provider=${provider.info.id} fase=$phase elapsedMs=$elapsedMs ${describeThrowable(error)}",
+                            error,
                         )
                     }
                     recordProviderOutcome(
                         providerId = provider.info.id,
-                        success = outcome.isSuccess,
+                        success = error == null,
                         elapsedMs = elapsedMs,
                     )
                     mutex.withLock {
                         doneCount++
-                        outcome.onSuccess { list ->
-                            val filteredList = when {
-                                effectiveAdultOnly && !provider.info.hasStrictAdultCategory ->
-                                    list.filter {
-                                        it.category == SearchCategory.Adult ||
-                                            SearchUtils.isAdultContent(it.title, it.description)
-                                    }
-                                effectiveAdultOnly -> list
-                                hideAdultContent ->
-                                    list.filterNot { SearchUtils.isAdultContent(it.title, it.description) }
-                                else -> list
-                            }
-                            aggregated.addAll(filteredList)
-                        }.onFailure { err ->
+                        aggregated.addAll(
+                            applyProviderPolicies(
+                                results = outcome.results,
+                                provider = provider,
+                                category = category,
+                                effectiveAdultOnly = effectiveAdultOnly,
+                                hideAdultContent = hideAdultContent,
+                            ),
+                        )
+                        if (error != null) {
                             failures.add(
                                 ProviderFailure(
                                     providerId = provider.info.id,
                                     providerName = provider.info.name,
-                                    message = failureSummary(err),
+                                    message = failureSummary(error),
                                 ),
                             )
                         }
-                        val snapshot = applyLanguageFilterAndSort(
-                            results = deduplicateResults(aggregated),
-                            sortOrder = sortOrder,
-                            languageFilter = effectiveQueryLangFilter,
-                        )
-                        send(
-                            SearchBatchUpdate(
-                                results = snapshot,
-                                completedProviders = doneCount,
-                                totalProviders = providers.size,
-                                failures = failures.toList(),
-                                isFinished = doneCount >= providers.size,
-                                resolvedContext = resolutionBanner,
-                            ),
-                        )
+                        publishSnapshot()
                     }
                 }
             }.awaitAll()
@@ -581,6 +715,7 @@ class SearchService(
             probeResultsByHash = probeResultsByHash,
         ).first
 
+        /** Aceptación por idioma, prioridad de tier y orden. Delega en [SearchRanker] (fuente única). */
         fun evaluatePlayabilityAndSort(
             results: List<TorrentSearchResult>,
             sortOrder: SearchSortOrder,
@@ -588,88 +723,21 @@ class SearchService(
             playabilityContext: PlayabilityContext = PlayabilityContext(),
             scrapeStatsByHash: Map<String, TrackerSwarmStats> = emptyMap(),
             probeResultsByHash: Map<String, SwarmProbeResult> = emptyMap(),
-        ): Pair<List<TorrentSearchResult>, Map<String, PlayabilityAssessment>> {
-            val filtered = when (languageFilter) {
-                SearchLanguageFilter.OnlyLatino -> results.filter {
-                    it.languageTag == AudioLanguageTag.Latino ||
-                        it.languageTag == AudioLanguageTag.SpanishGeneric
-                }
-                SearchLanguageFilter.SpanishAll -> results.filter {
-                    it.languageTag != AudioLanguageTag.Other
-                }
-                SearchLanguageFilter.PrioritizeLatino, SearchLanguageFilter.AllLanguages -> results
-            }
-            val assessments = HashMap<String, PlayabilityAssessment>(filtered.size)
-            for (item in filtered) {
-                val hash = item.normalizedInfoHash
-                assessments[item.id] = PlayabilityScorer.evaluate(
-                    result = item,
-                    context = playabilityContext,
-                    scrape = hash?.let(scrapeStatsByHash::get),
-                    probe = hash?.let(probeResultsByHash::get),
-                )
-            }
-            val baseSorted = sortResults(filtered, sortOrder, assessments)
-            if (languageFilter != SearchLanguageFilter.PrioritizeLatino) return baseSorted to assessments
+        ): Pair<List<TorrentSearchResult>, Map<String, PlayabilityAssessment>> = SearchRanker.evaluate(
+            results = results,
+            sortOrder = sortOrder,
+            languageFilter = languageFilter,
+            playabilityContext = playabilityContext,
+            scrapeStatsByHash = scrapeStatsByHash,
+            probeResultsByHash = probeResultsByHash,
+        )
 
-            // When prioritizing Latino in BestPlayability, push Dead (0 live seeders) below playable releases,
-            // then group by language tier, and rank the best options (verified flow, score) within each tier
-            val finalSorted = if (sortOrder == SearchSortOrder.BestPlayability) {
-                baseSorted.sortedWith(
-                    compareBy<TorrentSearchResult> { assessments[it.id]?.verdict == PlayabilityVerdict.Dead }
-                        .thenBy { tagPriority(it.languageTag) }
-                        .thenBy { !hasVerifiedFlow(assessments[it.id]) }
-                        .thenByDescending { assessments[it.id]?.score ?: 0 }
-                        .thenByDescending { assessments[it.id]?.probe?.measuredDownloadBps ?: 0L }
-                        .thenByDescending { assessments[it.id]?.effectiveSeeders ?: it.seeders },
-                )
-            } else {
-                baseSorted.sortedBy { tagPriority(it.languageTag) }
-            }
-            return finalSorted to assessments
-        }
-
-        private fun hasVerifiedFlow(assessment: PlayabilityAssessment?): Boolean =
-            (assessment?.probe?.measuredDownloadBps ?: 0L) > 0L
-
-        private fun tagPriority(tag: AudioLanguageTag): Int = when (tag) {
-            AudioLanguageTag.Latino -> 0
-            AudioLanguageTag.SpanishGeneric -> 1
-            AudioLanguageTag.SubSpanish -> 2
-            AudioLanguageTag.Castellano -> 3
-            AudioLanguageTag.Other -> 4
-        }
-
+        /** Orden sin agrupar por idioma. Delega en [SearchRanker.sortBy]. */
         fun sortResults(
             results: List<TorrentSearchResult>,
             sortOrder: SearchSortOrder,
             assessments: Map<String, PlayabilityAssessment> = emptyMap(),
-        ): List<TorrentSearchResult> = when (sortOrder) {
-            SearchSortOrder.BestPlayability -> results.sortedWith(
-                compareBy<TorrentSearchResult> {
-                    (assessments[it.id] ?: PlayabilityScorer.evaluate(it)).verdict == PlayabilityVerdict.Dead
-                }
-                    .thenBy { !hasVerifiedFlow(assessments[it.id]) }
-                    .thenByDescending {
-                        assessments[it.id]?.score ?: PlayabilityScorer.evaluate(it).score
-                    }
-                    .thenByDescending { assessments[it.id]?.probe?.measuredDownloadBps ?: 0L }
-                    .thenByDescending { assessments[it.id]?.effectiveSeeders ?: it.seeders }
-                    .thenByDescending { it.uploadDateEpochSec ?: 0L },
-            )
-            SearchSortOrder.SeedersDesc -> results.sortedWith(
-                compareByDescending<TorrentSearchResult> { it.seeders }
-                    .thenByDescending { it.peers }
-                    .thenByDescending { it.uploadDateEpochSec ?: 0L },
-            )
-            SearchSortOrder.NewestDesc -> results.sortedWith(
-                compareByDescending<TorrentSearchResult> { it.uploadDateEpochSec ?: 0L }
-                    .thenByDescending { it.seeders },
-            )
-            SearchSortOrder.SizeDesc -> results.sortedByDescending { it.sizeBytes ?: 0L }
-            SearchSortOrder.SizeAsc -> results.sortedBy { it.sizeBytes ?: Long.MAX_VALUE }
-            SearchSortOrder.TitleAsc -> results.sortedBy { it.title.lowercase(Locale.ROOT) }
-        }
+        ): List<TorrentSearchResult> = SearchRanker.sortBy(results, sortOrder, assessments)
 
         fun deduplicateResults(items: List<TorrentSearchResult>): List<TorrentSearchResult> {
             val byKey = LinkedHashMap<String, TorrentSearchResult>()
@@ -689,7 +757,8 @@ class SearchService(
         private fun mergeDuplicates(a: TorrentSearchResult, b: TorrentSearchResult): TorrentSearchResult {
             val primary = if (a.seeders >= b.seeders) a else b
             val secondary = if (a.seeders >= b.seeders) b else a
-            val bestLang = if (tagPriority(a.languageTag) <= tagPriority(b.languageTag)) a else b
+            // Mejor etiqueta de idioma por tier; su confianza viaja con ella.
+            val bestLang = if (LanguageRules.tier(a.languageTag) <= LanguageRules.tier(b.languageTag)) a else b
             return primary.copy(
                 posterUrl = primary.posterUrl ?: secondary.posterUrl,
                 imdbId = primary.imdbId ?: secondary.imdbId,
@@ -701,6 +770,7 @@ class SearchService(
                 sourceRecordId = primary.sourceRecordId ?: secondary.sourceRecordId,
                 languageTag = bestLang.languageTag,
                 languageEvidence = bestLang.languageEvidence,
+                languageConfidence = bestLang.languageConfidence,
             )
         }
     }

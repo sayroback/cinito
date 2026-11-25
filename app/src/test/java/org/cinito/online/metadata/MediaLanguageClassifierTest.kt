@@ -22,8 +22,10 @@ class MediaLanguageClassifierTest {
         val vose = MediaLanguageClassifier.classify("Poor.Things.2023.1080p.VOSE.Sub.Esp.mkv")
         assertEquals(AudioLanguageTag.SubSpanish, vose.tag)
 
+        // Cambio por diseño: SpanishGeneric (0,90) queda bajo la compuerta de 0,95 y sale como Unknown.
         val generic = MediaLanguageClassifier.classify("Intensamente.2015.Dual.Español.1080p.mkv")
-        assertEquals(AudioLanguageTag.SpanishGeneric, generic.tag)
+        assertEquals(AudioLanguageTag.Unknown, generic.tag)
+        assertEquals(0.90, generic.confidence, 0.001)
 
         val eng = MediaLanguageClassifier.classify("Dune.Part.Two.2024.1080p.WEBRip.x265-YTS.mp4")
         assertEquals(AudioLanguageTag.Other, eng.tag)
@@ -52,7 +54,9 @@ class MediaLanguageClassifierTest {
             description = "Fuente: Torrentio · Dual Audio / 🇬🇧 / 🇵🇹",
             providerLanguageField = "Dual Audio / 🇬🇧 / 🇵🇹",
         )
-        assertEquals(AudioLanguageTag.Other, portugueseDual.tag)
+        // Cambio por diseño: "Dual Audio" sin idioma español es ambiguo (Unknown 0,5), ya no Other.
+        assertEquals(AudioLanguageTag.Unknown, portugueseDual.tag)
+        assertEquals(0.5, portugueseDual.confidence, 0.001)
 
         val galaxyRgSubOnly = MediaLanguageClassifier.classify(
             title = "Inside.Out.2.2024.1080p.WEBRip.1400MB.DD5.1.x264-GalaxyRG",
@@ -125,12 +129,52 @@ class MediaLanguageClassifierTest {
             providerLanguageField = "Spanish",
             subtitleLanguageField = "Spanish",
         )
-        assertEquals(AudioLanguageTag.SpanishGeneric, bothAudioAndSubtitleFields.tag)
+        // Cambio por diseño: SpanishGeneric (0,90) bajo la compuerta de 0,95 → Unknown.
+        assertEquals(AudioLanguageTag.Unknown, bothAudioAndSubtitleFields.tag)
 
         val audioSectionAfterSubSection = MediaLanguageClassifier.classify(
             title = "Inception.2010.1080p.BluRay",
             description = "Subtitles: English, Spanish\n--Audio\nLanguage: Español Latino",
         )
         assertEquals(AudioLanguageTag.Latino, audioSectionAfterSubSection.tag)
+    }
+
+    @Test
+    fun subtitleCuesAfterLanguageAreSubtitlesAndPriorCuesStillWork() {
+        assertEquals(AudioLanguageTag.SubSpanish, MediaLanguageClassifier.classify("Esp Sub").tag)
+        assertEquals(AudioLanguageTag.SubSpanish, MediaLanguageClassifier.classify("Español Sub").tag)
+        assertEquals(AudioLanguageTag.SubSpanish, MediaLanguageClassifier.classify("Movie ESP Sub").tag)
+        assertEquals(AudioLanguageTag.SubSpanish, MediaLanguageClassifier.classify("Movie 2024 1080p LAT SUB").tag)
+        assertEquals(AudioLanguageTag.SubSpanish, MediaLanguageClassifier.classify("Movie.SUB.ESP").tag)
+        assertEquals(
+            AudioLanguageTag.SubSpanish,
+            MediaLanguageClassifier.classify(title = "Movie 2024 1080p", description = "Subs: Esp | Audio: Eng").tag,
+        )
+    }
+
+    @Test
+    fun latinoWinsWhenTitleNamesBothCastellanoAndLatino() {
+        // Orden de reglas se conserva: LATINO se evalúa antes que CASTELLANO.
+        val both = MediaLanguageClassifier.classify("Pelicula.2024.1080p.Castellano.y.Latino.mkv")
+        assertEquals(AudioLanguageTag.Latino, both.tag)
+        assertEquals(0.98, both.confidence, 0.001)
+    }
+
+    @Test
+    fun confidenceFollowsRuleThatMatched() {
+        assertEquals(0.98, MediaLanguageClassifier.classify("Movie.2024.LATINO.mkv").confidence, 0.001)
+        assertEquals(0.97, MediaLanguageClassifier.classify("Movie.2024.CASTELLANO.mkv").confidence, 0.001)
+        assertEquals(0.98, MediaLanguageClassifier.classify("Movie.2024.SUB.ESP.mkv").confidence, 0.001)
+        assertEquals(1.0, MediaLanguageClassifier.classify("Movie.2024.mkv").confidence, 0.001)
+    }
+
+    @Test
+    fun trackMetadataMatchesWholeWordsOnly() {
+        assertEquals(AudioLanguageTag.Other, MediaLanguageClassifier.classifyTrackMetadata(null, null, "Platinum"))
+        assertEquals(AudioLanguageTag.SpanishGeneric, MediaLanguageClassifier.classifyTrackMetadata("spa", null, "Platinum"))
+        assertEquals(AudioLanguageTag.Other, MediaLanguageClassifier.classifyTrackMetadata("eng", null, "Latin Dance"))
+        assertEquals(AudioLanguageTag.Other, MediaLanguageClassifier.classifyTrackMetadata("eng", null, "Spain Documentary"))
+        assertEquals(AudioLanguageTag.Latino, MediaLanguageClassifier.classifyTrackMetadata("spa", null, "Español (México)"))
+        assertEquals(AudioLanguageTag.Castellano, MediaLanguageClassifier.classifyTrackMetadata("spa", null, "Español (España)"))
     }
 }

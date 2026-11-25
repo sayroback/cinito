@@ -69,7 +69,7 @@ fun languageBadgeColors(tag: AudioLanguageTag): Pair<Color, Color> = when (tag) 
     AudioLanguageTag.SpanishGeneric -> CinemaColors.PrimaryMuted to CinemaColors.PrimarySoft
     AudioLanguageTag.Castellano -> CinemaColors.Gold.copy(alpha = 0.22f) to CinemaColors.Gold
     AudioLanguageTag.SubSpanish -> Color(0xFF9C7BFF).copy(alpha = 0.22f) to Color(0xFFCDB9FF)
-    AudioLanguageTag.Other -> CinemaColors.SurfaceBright to CinemaColors.TextSecondary
+    AudioLanguageTag.Other, AudioLanguageTag.Unknown -> CinemaColors.SurfaceBright to CinemaColors.TextSecondary
 }
 
 @Composable
@@ -315,7 +315,7 @@ private fun AudioTrackDetailRow(
         AudioLanguageTag.Latino -> "Español Latino"
         AudioLanguageTag.Castellano -> "Castellano"
         AudioLanguageTag.SpanishGeneric -> "Español"
-        AudioLanguageTag.SubSpanish, AudioLanguageTag.Other -> {
+        AudioLanguageTag.SubSpanish, AudioLanguageTag.Other, AudioLanguageTag.Unknown -> {
             if (track.hasExplicitLanguage) TrackLanguageFormatter.formatLanguage(track.bcp47 ?: track.languageCode)
             else "Sin etiqueta de idioma"
         }

@@ -69,15 +69,19 @@ import org.cinito.online.search.PlayabilityContext
 import org.cinito.online.search.PlayabilityVerdict
 import org.cinito.online.search.SearchCategory
 import org.cinito.online.search.SearchLanguageFilter
+import org.cinito.online.search.SearchProviderInfo
 import org.cinito.online.search.SearchService
 import org.cinito.online.search.SearchSortOrder
 import org.cinito.online.search.TorrentSearchResult
 import org.cinito.online.search.TorznabConfig
+import org.cinito.online.search.core.SearchEmptyReason
 import org.cinito.online.ui.explore.SearchUiState
 import org.cinito.online.ui.explore.SwarmScanStatus
 import org.cinito.online.ui.explore.TorrentReleaseCard
 import org.cinito.online.ui.explore.filterSearchPlayableResults
 import org.cinito.online.ui.explore.isResultInLibrary
+import org.cinito.online.ui.explore.languageGroupingHint
+import org.cinito.online.ui.explore.pendingReorderLabel
 import org.cinito.online.ui.theme.CinemaColors
 import org.cinito.online.ui.theme.CinemaCompactPill
 import org.cinito.online.ui.theme.CinemaCompactSearchField
@@ -93,6 +97,8 @@ fun SearchScreen(
     recentQueries: List<String>,
     enabledProviderIds: Set<String>,
     disabledAdultProviderIds: Set<String> = emptySet(),
+    /** Infos de los motores integrados (SearchService.allBuiltinInfos()). Fuente de supportsAdultContent. */
+    builtinProviderInfos: List<SearchProviderInfo> = emptyList(),
     torznabConfigs: List<TorznabConfig>,
     library: List<DownloadEntry>,
     hideAdultContent: Boolean = true,
@@ -111,9 +117,9 @@ fun SearchScreen(
     onLanguageFilterChange: (SearchLanguageFilter) -> Unit,
     onRetrySearch: () -> Unit,
     onInspectResult: (TorrentSearchResult) -> Unit,
-    onDiagnoseTop: (() -> Unit)? = null,
+    onDiagnoseTop: ((List<TorrentSearchResult>) -> Unit)? = null,
     onDiagnoseResult: ((TorrentSearchResult) -> Unit)? = null,
-    onStartScan: ((Int) -> Unit)? = null,
+    onStartScan: ((Int, List<TorrentSearchResult>) -> Unit)? = null,
     onPauseScan: (() -> Unit)? = null,
     onResumeScan: (() -> Unit)? = null,
     onStreamResult: (TorrentSearchResult, Int?, Int?) -> Unit,
@@ -130,16 +136,22 @@ fun SearchScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
     val isAdultMode = !hideAdultContent && (adultOnlySearch || state.category == SearchCategory.Adult)
-    val activeProviderCount = remember(enabledProviderIds, disabledAdultProviderIds, torznabConfigs, isAdultMode) {
+    val activeProviderCount = remember(
+        enabledProviderIds,
+        disabledAdultProviderIds,
+        torznabConfigs,
+        isAdultMode,
+        builtinProviderInfos,
+    ) {
         if (isAdultMode) {
-            val nonAdultProviders = setOf(
-                "yts", "nyaa", "torrentio", "eztv", "internetarchive",
-                "limetorrents", "bitsearch", "torrentscsv", "subsplease",
-            )
+            // Mismo criterio que SearchService: supportsAdultContent && no deshabilitado en modo +18.
+            val adultBuiltinIds = builtinProviderInfos
+                .filter { it.supportsAdultContent }
+                .mapTo(HashSet()) { it.id.lowercase(Locale.ROOT) }
             val disabledLower = disabledAdultProviderIds.mapTo(HashSet()) { it.lowercase(Locale.ROOT) }
             enabledProviderIds.count {
                 val id = it.lowercase(Locale.ROOT)
-                id !in nonAdultProviders && id !in disabledLower
+                id in adultBuiltinIds && id !in disabledLower
             } + torznabConfigs.count { SearchCategory.Adult in it.categories }
         } else {
             enabledProviderIds.size + torznabConfigs.size
@@ -189,13 +201,11 @@ fun SearchScreen(
     val hiddenDeadCount = filteredResults.hiddenDeadCount
     val latestIds = remember(visibleResults) { visibleResults.map { it.id } }
     val resultsById = remember(visibleResults) { visibleResults.associateBy { it.id } }
-    val topRecommendedId = remember(visibleResults, assessmentsById, state.sortOrder) {
-        if (state.sortOrder != SearchSortOrder.BestPlayability) null
-        else visibleResults.firstOrNull()?.id?.takeIf { id ->
-            val v = assessmentsById[id]?.verdict
-            v == PlayabilityVerdict.Optimal || v == PlayabilityVerdict.Good
-        }
-    }
+    val effectiveEmptyReason = SearchEmptyMessages.effectiveReason(
+        explicit = state.emptyReason,
+        totalProviders = state.totalProviders,
+        failureCount = state.failures.size,
+    )
 
     val listState = remember(state.submittedQuery, state.category) {
         LazyListState(state.scrollIndex, state.scrollOffset)
@@ -217,10 +227,26 @@ fun SearchScreen(
             anchoredIds = latestIds
         }
     }
+    // Lista que el usuario ve. Escaneo, "Probar N" y "Mejor" operan sobre ella (plan D11).
     val displayResults = remember(anchoredIds, resultsById) {
         anchoredIds.mapNotNull { resultsById[it] }
     }
     val hasPendingReorder = anchoredIds != latestIds
+    val newSinceAnchor = remember(latestIds, anchoredIds) {
+        val anchoredSet = anchoredIds.toHashSet()
+        latestIds.count { it !in anchoredSet }
+    }
+    val applyReorder: () -> Unit = {
+        anchoredIds = latestIds
+        coroutineScope.launch { listState.animateScrollToItem(0) }
+    }
+    val topRecommendedId = remember(displayResults, assessmentsById, state.sortOrder) {
+        if (state.sortOrder != SearchSortOrder.BestPlayability) null
+        else displayResults.firstOrNull()?.id?.takeIf { id ->
+            val v = assessmentsById[id]?.verdict
+            v == PlayabilityVerdict.Optimal || v == PlayabilityVerdict.Good
+        }
+    }
     LaunchedEffect(listState) {
         snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
             .distinctUntilChanged()
@@ -428,12 +454,34 @@ fun SearchScreen(
                     onClick = { if (!isAdultMode) onLanguageFilterChange(filter) },
                 )
             }
+            if (hasPendingReorder) {
+                item(key = "pending_reorder") {
+                    CinemaCompactPill(
+                        label = pendingReorderLabel(newSinceAnchor),
+                        selected = true,
+                        accentBorderColor = CinemaColors.PrimarySoft.copy(alpha = 0.7f),
+                        selectedContainerColor = CinemaColors.PrimaryMuted,
+                        selectedTextColor = CinemaColors.PrimarySoft,
+                        onClick = applyReorder,
+                    )
+                }
+            }
         }
         if (isAdultMode) {
             Text(
                 text = "Idioma: Todos en +18",
                 style = MaterialTheme.typography.labelSmall,
                 color = CinemaColors.TextSecondary,
+                modifier = Modifier.padding(start = CinemaSpacing.screen, end = CinemaSpacing.screen, bottom = 6.dp),
+            )
+        }
+        languageGroupingHint(state.languageFilter, state.sortOrder)?.let { hint ->
+            Text(
+                text = hint,
+                style = MaterialTheme.typography.labelSmall,
+                color = CinemaColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(start = CinemaSpacing.screen, end = CinemaSpacing.screen, bottom = 6.dp),
             )
         }
@@ -606,167 +654,33 @@ fun SearchScreen(
             return@Column
         }
 
-        if (!state.isSearching && visibleResults.isNotEmpty()) {
-            val scan = state.swarmScan
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp),
-                color = CinemaColors.Surface,
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 46.dp)
-                            .padding(horizontal = CinemaSpacing.screen, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        when (scan.status) {
-                            SwarmScanStatus.Idle -> {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    listOf(3, 5).forEach { n ->
-                                        Surface(
-                                            onClick = { onStartScan?.invoke(n) },
-                                            enabled = onStartScan != null,
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = CinemaColors.Secondary.copy(alpha = 0.16f),
-                                            border = BorderStroke(1.dp, CinemaColors.Secondary.copy(alpha = 0.42f)),
-                                        ) {
-                                            Text(
-                                                text = "▶ Probar $n",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = CinemaColors.Secondary,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            SwarmScanStatus.Running -> {
-                                Surface(
-                                    onClick = { onPauseScan?.invoke() },
-                                    enabled = onPauseScan != null,
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = CinemaColors.Gold.copy(alpha = 0.16f),
-                                    border = BorderStroke(1.dp, CinemaColors.Gold.copy(alpha = 0.45f)),
-                                ) {
-                                    Text(
-                                        text = "⏸ Pausar · ${scan.done}/${scan.total}",
-                                        style = MaterialTheme.typography.labelMedium.tabular(),
-                                        color = CinemaColors.Gold,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                    )
-                                }
-                            }
-
-                            SwarmScanStatus.Paused -> {
-                                val pausedLabel = "▶ Siguientes · ${scan.done}/${scan.total} ✓${scan.ok}"
-                                Surface(
-                                    onClick = { onResumeScan?.invoke() },
-                                    enabled = onResumeScan != null,
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = CinemaColors.Secondary.copy(alpha = 0.16f),
-                                    border = BorderStroke(1.dp, CinemaColors.Secondary.copy(alpha = 0.42f)),
-                                ) {
-                                    Text(
-                                        text = pausedLabel,
-                                        style = MaterialTheme.typography.labelMedium.tabular(),
-                                        color = CinemaColors.Secondary,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                    )
-                                }
-                            }
-
-                            SwarmScanStatus.Completed -> {
-                                Text(
-                                    text = "✓ ${scan.done}/${scan.total} probadas",
-                                    style = MaterialTheme.typography.labelMedium.tabular(),
-                                    color = CinemaColors.Secondary,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (scan.status != SwarmScanStatus.Idle) {
-                                Text(
-                                    text = "✓ ${scan.ok} · ✗ ${scan.dead}",
-                                    style = MaterialTheme.typography.labelSmall.tabular(),
-                                    color = CinemaColors.TextSecondary,
-                                    maxLines = 1,
-                                )
-                            } else {
-                                Text(
-                                    text = "${visibleResults.size} opciones",
-                                    style = MaterialTheme.typography.labelSmall.tabular(),
-                                    color = CinemaColors.TextSecondary,
-                                    maxLines = 1,
-                                )
-                            }
-                            if (hasPendingReorder) {
-                                Surface(
-                                    onClick = {
-                                        anchoredIds = latestIds
-                                        coroutineScope.launch { listState.animateScrollToItem(0) }
-                                    },
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = CinemaColors.PrimaryMuted,
-                                    border = BorderStroke(1.dp, CinemaColors.Primary.copy(alpha = 0.45f)),
-                                ) {
-                                    Text(
-                                        text = "Mover verificadas ↑",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = CinemaColors.PrimarySoft,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    if (scan.status == SwarmScanStatus.Running) {
-                        LinearProgressIndicator(
-                            progress = {
-                                if (scan.total > 0) scan.done.toFloat() / scan.total.toFloat() else 0f
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(2.dp),
-                            color = CinemaColors.Secondary,
-                            trackColor = CinemaColors.SurfaceBright,
-                        )
-                    } else {
-                        HorizontalDivider(
-                            thickness = 0.5.dp,
-                            color = CinemaColors.HairlineBorder,
-                        )
-                    }
-                }
-            }
-        }
-
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (!state.isSearching && state.failures.isNotEmpty()) {
+            if (!state.isSearching && visibleResults.isNotEmpty() && (onStartScan != null || onDiagnoseTop != null)) {
+                item(key = "swarm_scan_bar") {
+                    org.cinito.online.ui.explore.SwarmScanBar(
+                        scan = state.swarmScan,
+                        resultCount = visibleResults.size,
+                        visibleCount = displayResults.size,
+                        probingActive = state.probingHashes.isNotEmpty(),
+                        // El aviso de reorden vive en la fila de idiomas (visible también durante la búsqueda).
+                        hasPendingReorder = false,
+                        onStartScan = onStartScan?.let { fn -> { n -> fn(n, displayResults) } },
+                        onPauseScan = onPauseScan,
+                        onResumeScan = onResumeScan,
+                        onDiagnoseTop = onDiagnoseTop?.let { fn -> { fn(displayResults) } },
+                        onApplyReorder = applyReorder,
+                    )
+                }
+            }
+            // Con lista vacía y todos los proveedores caídos, el detalle va en el bloque de vacío.
+            val showPartialFailures = state.failures.isNotEmpty() &&
+                !(visibleResults.isEmpty() && effectiveEmptyReason == SearchEmptyReason.AllProvidersFailed)
+            if (!state.isSearching && showPartialFailures) {
                 item(key = "failures_note") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -774,7 +688,7 @@ fun SearchScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "${state.failures.size} proveedor(es) no respondieron: ${state.failures.joinToString { it.providerName }}",
+                            text = SearchEmptyMessages.partialFailuresBanner(state.failures),
                             style = MaterialTheme.typography.bodySmall,
                             color = CinemaColors.Gold,
                             modifier = Modifier.weight(1f),
@@ -794,21 +708,36 @@ fun SearchScreen(
                             modifier = Modifier.fillMaxWidth().padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            val altNote = state.resolvedContext?.originalTitle
+                            val altTitle = state.resolvedContext?.originalTitle
                                 ?.takeIf { !it.equals(state.submittedQuery, ignoreCase = true) }
-                                ?.let { " (ni como \"$it\")" }
-                                .orEmpty()
+                            val message = when {
+                                hiddenDeadCount > 0 -> SearchEmptyMessages.Message(
+                                    SearchEmptyMessages.hiddenDeadMessage(hiddenDeadCount),
+                                )
+                                isAdultMode && effectiveEmptyReason == SearchEmptyReason.NoHits -> SearchEmptyMessages.Message(
+                                    SearchEmptyMessages.adultNoHits(state.submittedQuery, altTitle),
+                                )
+                                else -> SearchEmptyMessages.forReason(
+                                    reason = effectiveEmptyReason,
+                                    query = state.submittedQuery,
+                                    category = state.category,
+                                    languageFilter = state.languageFilter,
+                                    failures = state.failures,
+                                    alternateTitle = altTitle,
+                                )
+                            }
                             Text(
-                                text = if (hiddenDeadCount > 0) {
-                                    "Se ocultaron $hiddenDeadCount resultados sin fuentes"
-                                } else if (isAdultMode) {
-                                    "Sin resultados +18 para \"${state.submittedQuery}\"$altNote. Solo se consultaron fuentes compatibles con contenido +18."
-                                } else {
-                                    "Sin resultados para \"${state.submittedQuery}\"$altNote en ${state.category.label} con \"${state.languageFilter.label}\"."
-                                },
+                                text = message.title,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = CinemaColors.TextSecondary,
                             )
+                            message.detail?.let { detail ->
+                                Text(
+                                    text = detail,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = CinemaColors.TextSecondary,
+                                )
+                            }
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
