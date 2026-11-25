@@ -59,12 +59,13 @@
       "isSeasonPack": true
     },
     "q08-08": {
-      "audioLanguage": "SubtitleOnly",
+      "audioLanguage": "SpanishGeneric",
       "season": 3,
       "episode": 6,
       "isCam": false,
       "isAlive": true,
-      "isSeasonPack": false
+      "isSeasonPack": false,
+      "adjudicacion": "Money Heist es producción en español: el audio original es español; VOSE/SUB ESP sobre él no es audio no español. Corregido por el lead (§10.3)."
     },
     "q08-09": {
       "audioLanguage": "Unknown",
@@ -91,12 +92,13 @@
       "isSeasonPack": true
     },
     "q08-12": {
-      "audioLanguage": "SubtitleOnly",
+      "audioLanguage": "SpanishGeneric",
       "season": 3,
       "episode": 2,
       "isCam": false,
       "isAlive": true,
-      "isSeasonPack": false
+      "isSeasonPack": false,
+      "adjudicacion": "Money Heist es producción en español: el audio original es español; VOSE/SUB ESP sobre él no es audio no español. Corregido por el lead (§10.3)."
     },
     "q08-13": {
       "audioLanguage": "Other",

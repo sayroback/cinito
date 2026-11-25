@@ -27,15 +27,17 @@ object MediaLanguageClassifier {
     private const val CONF_LATINO = 0.98
     private const val CONF_CASTELLANO = 0.97
     private const val CONF_SUB = 0.98
-    private const val CONF_SPANISH_GENERIC = 0.90
+    // Español sin región: el idioma es explícito (ESP/Español/Spanish); solo falta la región.
+    private const val CONF_SPANISH_GENERIC = 0.98
     private const val CONF_AMBIGUOUS_DUAL = 0.5
     private const val CONF_OTHER = 1.0
 
     private val LATINO_REGEX = Regex(
         """(?i)(?:^|[\s.\-_(\[/,|])(latino|audio[\s._-]*lat(?:ino)?|latam|dual[\s._-]*lat(?:ino)?|esp[\s._-]*lat(?:ino)?|espa[nñ]ol[\s._-]*latino|es-?419|es-?mx|latin[\s._-]*spanish|lat)(?:$|[\s.\-_)\]/,|])"""
     )
+    private val NON_AUDIO_REGEX = Regex("""(?i)(?:^|[\s.\-_(\[])(pdf|epub|mobi|cbr|cbz|docx?)(?:$|[\s.\-_)\]])""")
     private val CASTELLANO_REGEX = Regex(
-        """(?i)(?:^|[\s.\-_(\[/,|])(castellano|(?:audio[\s._-]*cast|[(\[]\s*cast\s*[)\]])|espa[nñ]ol[\s._-]*espa[nñ]a|esp[\s._-]*es|es-?es|spanish[\s._-]*spain)(?:$|[\s.\-_)\]/,|])"""
+        """(?i)(?:^|[\s.\-_(\[/,|])(castellano|(?:audio[\s._-]*cast|[(\[]\s*cast\s*[)\]])|(?-i:CAST)|espa[nñ]ol[\s._-]*espa[nñ]a|esp[\s._-]*es|es-?es|spanish[\s._-]*spain)(?:$|[\s.\-_)\]/,|])"""
     )
     private val SUB_SPANISH_REGEX = Regex(
         """(?i)(?:^|[\s.\-_(\[/,|])(vose|sub(?:s|titles?|t[ií]tulos?|titulado)?[\s._:-]*(?:esp(?:a[nñ]ol)?|espanol|spanish|es|lat(?:ino)?)|espa[nñ]ol[\s._-]*sub(?:titulado)?|(?:esp(?:a[nñ]ol)?|spanish|lat(?:ino)?)[\s._-]*subs?(?:titles?)?)(?:$|[\s.\-_)\]/,|])"""
@@ -173,6 +175,10 @@ object MediaLanguageClassifier {
         providerLanguageField: String? = null,
         subtitleLanguageField: String? = null,
     ): LanguageClassification {
+        // Documentos (PDF, EPUB, cómics, Word) no tienen pista de audio: su "ESP" es idioma del texto.
+        if (NON_AUDIO_REGEX.containsMatchIn(title)) {
+            return LanguageClassification(tag = AudioLanguageTag.Unknown, matchedEvidence = null, confidence = CONF_OTHER)
+        }
         val raw = detect(title, description, extraPaths, providerLanguageField, subtitleLanguageField)
         return LanguageClassification(
             tag = LanguageRules.gate(raw.tag, raw.confidence),

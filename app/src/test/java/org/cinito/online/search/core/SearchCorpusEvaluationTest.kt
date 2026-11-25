@@ -50,6 +50,10 @@ class SearchCorpusEvaluationTest {
     @Test fun evaluateCorpusWriteReportAndGate() {
         val evalQueries = CorpusSplit.values().flatMap { loadEvalQueries(it) }
         val tally = Tally()
+        File(MISSES_PATH).apply {
+            parentFile.mkdirs()
+            writeText("metrica\tsplit\tquery\tfiltro\tcid\tetiqueta_clasif\tgold\ttitulo\n")
+        }
         File(M9_MISSES_PATH).apply {
             parentFile.mkdirs()
             writeText("split\tquery\tfiltro\tcid\ttitulo\tparsedS\tparsedE\tparsedPack\tgoldAudio\tgoldS\tgoldE\tgoldPack\n")
@@ -183,6 +187,7 @@ class SearchCorpusEvaluationTest {
                         val tag = eq.byId[r.id]?.goldTag ?: return@forEach
                         tally.add("M1", split, f, bit(accepted(tag)), 1L)
                         tally.add("M3", split, f, bit(!accepted(tag)), 1L)
+                        if (!accepted(tag)) dumpMiss("M3", split, f, eq, r, tag)
                     }
                     val visible = ranked.mapTo(HashSet()) { it.id }
                     eq.candidates.filter { it.goldTag?.let(accepted) == true }.forEach { c ->
@@ -192,6 +197,7 @@ class SearchCorpusEvaluationTest {
                 SearchLanguageFilter.SpanishAll -> ranked.forEach { r ->
                     val tag = eq.byId[r.id]?.goldTag ?: return@forEach
                     tally.add("M4", split, f, bit(tag == AudioLanguageTag.SubSpanish), 1L)
+                    if (tag == AudioLanguageTag.SubSpanish) dumpMiss("M4", split, f, eq, r, tag)
                 }
                 else -> Unit
             }
@@ -400,11 +406,21 @@ class SearchCorpusEvaluationTest {
 
     private fun ratio(num: Long, den: Long): Double? = if (den == 0L) null else num.toDouble() / den
 
+    /** Diagnóstico report-only: cada fallo de M3/M4 con etiqueta del clasificador y gold. */
+    private fun dumpMiss(metric: String, split: String, filter: String, eq: EvalQuery, r: TorrentSearchResult, gold: AudioLanguageTag?) {
+        File(MISSES_PATH).appendText(
+            listOf(metric, split, eq.query.queryId, filter, eq.byId[r.id]?.cid.orEmpty(), r.languageTag.name, gold?.name, r.title)
+                .joinToString("\t") + "\n",
+        )
+    }
+
     private companion object {
         const val TOP_N = 5
         const val REPORT_PATH = "build/reports/search-eval/report.json"
         /** Diagnóstico report-only: cada fallo de M9 en top-5 (no altera métricas ni gates). */
         const val M9_MISSES_PATH = "build/reports/search-eval/m9-misses.tsv"
+        /** Diagnóstico report-only de fallos de M3/M4 (clasificador vs gold). */
+        const val MISSES_PATH = "build/reports/search-eval/idioma-misses.tsv"
 
         val METRICS = listOf(
             MetricSpec("M1", "Pureza (OnlyLatino): gold Latino o SpanishGeneric", "referencia plan >= 0,95", gate = false),

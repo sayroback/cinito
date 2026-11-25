@@ -29,9 +29,10 @@ class SearchUtilsAdultAndLanguageTest {
 
     @Test
     fun espSoloIsUnknownWithGatedConfidence() {
+        // "ESP" explícito es audio español sin región: SpanishGeneric (0,98). Solo "Dual"/"MULTi" sin idioma son Unknown.
         val result = MediaLanguageClassifier.classify("Movie.2024.1080p.ESP.mkv")
-        assertEquals(AudioLanguageTag.Unknown, result.tag)
-        assertEquals(0.90, result.confidence, 0.001)
+        assertEquals(AudioLanguageTag.SpanishGeneric, result.tag)
+        assertEquals(0.98, result.confidence, 0.001)
     }
 
     @Test
@@ -62,8 +63,8 @@ class SearchUtilsAdultAndLanguageTest {
             title = "Movie.2024.1080p.ESP",
             magnetUri = magnet,
         )
-        assertEquals(AudioLanguageTag.Unknown, generic.languageTag)
-        assertEquals(0.90, generic.languageConfidence, 0.001)
+        assertEquals(AudioLanguageTag.SpanishGeneric, generic.languageTag)
+        assertEquals(0.98, generic.languageConfidence, 0.001)
 
         val latino = SearchUtils.makeResult(
             providerId = "test",

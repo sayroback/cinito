@@ -289,17 +289,17 @@ Suite unitaria: 510 tests, 0 fallos. Métricas sobre dev + holdout (informe en `
 
 | Métrica | Resultado | Estado |
 |---|---|---|
-| M3 contaminación OnlyLatino | 0 / 106 | gate 0, cumple |
-| M4 fuga de subtítulos en SpanishAll | 0 / 166 | gate 0, cumple |
 | M6 inversión muerto sobre vivo en top-5 | 0 / 549 | gate 0, cumple (ver 10.3) |
 | M7 violaciones de orden en pares adyacentes | 0 / 5796 | gate 0, cumple |
 | M12 AutoPick devuelve Dead | 0 / 120 | gate 0, cumple |
 | P2 paridad AutoPick = primer vivo de SearchRanker | 120 / 120 | gate 1,0, cumple |
-| M1 pureza latina (OnlyLatino) | 1,00 (106 / 106) | referencia ≥ 0,95 |
-| M2 recall latino | 0,99 (106 / 107) | referencia ≥ 0,80 |
+| M1 pureza latina (OnlyLatino: Latino o SpanishGeneric) | 1,00 (140 / 140) | referencia ≥ 0,95 |
+| M2 recall (OnlyLatino) | 0,95 (140 / 148); dev 0,94, holdout 0,96 | referencia ≥ 0,80 |
+| M3 contaminación OnlyLatino | 0 / 140 | gate 0, cumple |
+| M4 fuga de subtítulos en SpanishAll | 0 / 202 | gate 0, cumple |
 | M5 P@1 Optimal o Good | 1,00 (120 / 120) | referencia ≥ 0,80 |
 | M8 tiers respetados | 1,00 (347 / 347) | objetivo 1,0 |
-| M9 precisión de episodio en top-5 | 0,91 (183 / 201); dev 0,89, holdout 1,00 | referencia ≥ 0,90 |
+| M9 precisión de episodio en top-5 | 0,942 (196 / 208); dev 0,93, holdout 1,00 | referencia ≥ 0,90 |
 | Kappa entre anotadores | dev 0,88; holdout 0,94 | informativo |
 
 Antes de corregir el parser, M9 era 0,83 (dev 0,80). Los fallos eran de parseo, no de ranking: `isSeasonPack` marcaba packs en títulos con episodio ("S2 - 01", "Season 1 Episode 1", "Temporada 2 Capitulo 5").
@@ -325,6 +325,6 @@ Antes de corregir el parser, M9 era 0,83 (dev 0,80). Los fallos eran de parseo, 
 - Latencia y M10 sin medir (el corpus no tiene red).
 - Idioma de Torrentio y TPB no verificable sin red; los `imdbId` del corpus no están verificados.
 - `infoHash`: `makeResult` guarda el btih tal cual. El contrato pasa en dev; holdout no se revisó para base32.
-- §8.1 decidida por el usuario: `SpanishGeneric` entra en `OnlyLatino`. M1–M3 miden ese conjunto aceptado. Resultado: M1 1,00 (106 / 106), M3 0 (gate), M2 0,73 (106 / 146), bajo la referencia 0,80. Causa: el clasificador casi nunca emite `SpanishGeneric` (un "ESP" aislado queda en `Unknown` por diseño), así que el gold de `SpanishGeneric` no llega a la lista. Ampliar la aceptación no sube el recall por sí solo; hace falta revisar cómo se etiqueta "Español" sin región.
+- §8.1 decidida por el usuario: `SpanishGeneric` entra en `OnlyLatino`. M1–M3 miden ese conjunto aceptado. Causa del recall bajo (M2 0,73): el clasificador dejaba "ESP", "Español" o "Spanish" sin región en `Unknown` por la compuerta 0,90 < 0,95. Decisión tomada por evidencia: esos términos son audio español explícito, así que `SpanishGeneric` pasa con confianza 0,98. Dual/MULTi sin idioma siguen en `Unknown`. Documentos (pdf, epub, cbr, cbz, mobi, docx) devuelven `Unknown`: no tienen audio. "CAST" en mayúsculas es `Castellano`. Corrección de gold (declarada): `q08-08` y `q08-12` (Money Heist, serie de producción española, audio original en español) pasan de `SubtitleOnly` a `SpanishGeneric`.
 - Sin decidir (§8): 5 (`Dead` oculto por defecto; etiqueta "Sin fuentes vivas" por confirmar), 6 (telemetría no implementada).
 - Aplicadas: 2 (Castellano antes que SubSpanish), 4 (Torrentio `language=latino` solo en OnlyLatino, también por IMDb). En 3 se aplicó tier-first en `PrioritizeLatino`, no solo desempate; es una desviación del recomendado y conviene confirmarla.

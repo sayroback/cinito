@@ -263,9 +263,8 @@ class SearchServiceTest {
             val hits = provider.search("Duna Latino", SearchCategory.Movies)
             assertEquals(1, hits.size)
             val initial = hits.first()
-            // "Dual Español" sin región es ambiguo: confianza 0,90 < 0,95 → Unknown (diseño del plan §3.4).
-            // Solo el enriquecimiento con descripción confirma Latino.
-            assertEquals(AudioLanguageTag.Unknown, initial.languageTag)
+            // "Dual Español" sin región: SpanishGeneric (0,98). El enriquecimiento con descripción confirma Latino.
+            assertEquals(AudioLanguageTag.SpanishGeneric, initial.languageTag)
             assertEquals("777", initial.sourceRecordId)
             assertEquals(64, initial.seeders)
 

@@ -22,10 +22,10 @@ class MediaLanguageClassifierTest {
         val vose = MediaLanguageClassifier.classify("Poor.Things.2023.1080p.VOSE.Sub.Esp.mkv")
         assertEquals(AudioLanguageTag.SubSpanish, vose.tag)
 
-        // Cambio por diseño: SpanishGeneric (0,90) queda bajo la compuerta de 0,95 y sale como Unknown.
+        // Español sin región es audio español explícito: SpanishGeneric pasa la compuerta (0,98).
         val generic = MediaLanguageClassifier.classify("Intensamente.2015.Dual.Español.1080p.mkv")
-        assertEquals(AudioLanguageTag.Unknown, generic.tag)
-        assertEquals(0.90, generic.confidence, 0.001)
+        assertEquals(AudioLanguageTag.SpanishGeneric, generic.tag)
+        assertEquals(0.98, generic.confidence, 0.001)
 
         val eng = MediaLanguageClassifier.classify("Dune.Part.Two.2024.1080p.WEBRip.x265-YTS.mp4")
         assertEquals(AudioLanguageTag.Other, eng.tag)
@@ -129,8 +129,8 @@ class MediaLanguageClassifierTest {
             providerLanguageField = "Spanish",
             subtitleLanguageField = "Spanish",
         )
-        // Cambio por diseño: SpanishGeneric (0,90) bajo la compuerta de 0,95 → Unknown.
-        assertEquals(AudioLanguageTag.Unknown, bothAudioAndSubtitleFields.tag)
+        // Idioma de audio "Spanish" sin región: SpanishGeneric (0,98), pasa la compuerta.
+        assertEquals(AudioLanguageTag.SpanishGeneric, bothAudioAndSubtitleFields.tag)
 
         val audioSectionAfterSubSection = MediaLanguageClassifier.classify(
             title = "Inception.2010.1080p.BluRay",

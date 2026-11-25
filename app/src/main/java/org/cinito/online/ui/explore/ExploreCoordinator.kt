@@ -98,6 +98,8 @@ class ExploreCoordinator(
                 .map { it.hideAdultContent }
                 .distinctUntilChanged()
                 .collect { hideAdult ->
+                    // La caché de ficha se filtró con el ajuste anterior: invalidarla en ambos sentidos.
+                    _discover.update { it.copy(detailCache = emptyMap()) }
                     if (hideAdult) {
                         var resetAdultCategory = false
                         _search.update { cur ->
