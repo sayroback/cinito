@@ -950,13 +950,13 @@ class TorrentioProvider(
     ): List<TorrentSearchResult> {
         val trimmed = query.trim()
         val imdbMatch = IMDB_REGEX.find(trimmed) ?: return emptyList()
-        return fetchByImdb(
+        return fetchWithLanguageFilter(
             imdbId = imdbMatch.value.lowercase(),
             category = category,
             season = null,
             episode = null,
             mediaTypeHint = null,
-            latinoOnly = options.languageFilter == SearchLanguageFilter.OnlyLatino,
+            options = options,
         )
     }
 
@@ -972,6 +972,16 @@ class TorrentioProvider(
 
     /** Ruta con filtro: `language=latino` solo con OnlyLatino (paridad con la búsqueda por texto). */
     override suspend fun searchByImdb(
+        imdbId: String,
+        category: SearchCategory,
+        season: Int?,
+        episode: Int?,
+        mediaTypeHint: String?,
+        options: SearchRequestOptions,
+    ): List<TorrentSearchResult> = fetchWithLanguageFilter(imdbId, category, season, episode, mediaTypeHint, options)
+
+    /** `language=latino` solo con OnlyLatino. Nota: Torrentio no filtra por ese parámetro (mismo conjunto de hashes); el filtro real es el clasificador. */
+    private suspend fun fetchWithLanguageFilter(
         imdbId: String,
         category: SearchCategory,
         season: Int?,

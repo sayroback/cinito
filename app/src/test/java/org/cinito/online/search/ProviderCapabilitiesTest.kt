@@ -24,7 +24,11 @@ class ProviderCapabilitiesTest {
             val provider = TorrentioProvider(client(), baseUrl = base)
             val imdb = "tt2056785"
 
-            provider.search(imdb, SearchCategory.Movies, SearchRequestOptions())
+            provider.search(
+                imdb,
+                SearchCategory.Movies,
+                SearchRequestOptions(languageFilter = SearchLanguageFilter.AllLanguages),
+            )
             val plain = server.takeRequest().path.orEmpty()
             assertFalse("Sin OnlyLatino no debe ir language=latino: $plain", plain.contains("language=latino"))
 

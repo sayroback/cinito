@@ -16,6 +16,7 @@ import org.cinito.online.metadata.MediaTitleParser
 import org.cinito.online.network.HardenedNetworkClient
 import org.cinito.online.network.NetworkSafety
 import org.cinito.online.search.core.LanguageRules
+import org.cinito.online.search.core.ProviderLanguageProfiles
 import org.cinito.online.search.core.SearchEmptyReason
 import org.cinito.online.search.core.SearchRanker
 import org.cinito.online.search.core.SearchRequest
@@ -319,6 +320,7 @@ class SearchService(
         val hideAdultContent = request.hideAdultContent
         val adultOnly = request.adultOnly
         val disabledAdultProviderIds = request.disabledAdultProviderIds
+        val rawServerQuery = request.rawServerQuery
         val trimmed = query.trim()
         if (trimmed.isEmpty()) {
             send(
@@ -380,9 +382,13 @@ class SearchService(
         }
         val languageList = categoryList.filter {
             effectiveAdultOnly ||
-                languageFilter != SearchLanguageFilter.OnlyLatino ||
-                it.info.supportsNonEnglishQueries ||
-                it.info.isTorznab
+                (
+                    rawServerQuery ||
+                    (
+                        (languageFilter != SearchLanguageFilter.OnlyLatino || it.info.supportsNonEnglishQueries || it.info.isTorznab) &&
+                            !ProviderLanguageProfiles.excluded(it.info.id, languageFilter)
+                    )
+                )
         }
         val providers = languageList.filter { provider ->
             !provider.info.requiresImdbSearch || effectiveImdbId != null
@@ -415,7 +421,7 @@ class SearchService(
         val failures = mutableListOf<ProviderFailure>()
         var doneCount = 0
 
-        val effectiveQueryLangFilter = if (effectiveAdultOnly) SearchLanguageFilter.AllLanguages else languageFilter
+        val effectiveQueryLangFilter = if (effectiveAdultOnly || rawServerQuery) SearchLanguageFilter.AllLanguages else languageFilter
         val requestOptions = SearchRequestOptions(
             broadGeneralSearch = broadGeneralSearch,
             hideAdultContent = if (effectiveAdultOnly) false else hideAdultContent,
@@ -472,7 +478,15 @@ class SearchService(
                     }
                     val startedAt = clockMs()
                     val timeoutMs = adaptiveTimeoutMs(provider.info.id)
-                    val queriesForProvider = buildQueriesForProvider(
+                    val profileBase = effectiveAlternate?.trim()?.takeIf { it.isNotBlank() }
+                        ?: trimmed.substringBefore(':').trim().ifBlank { trimmed }
+                    val queriesForProvider = if (rawServerQuery) {
+                        listOf(trimmed)
+                    } else ProviderLanguageProfiles.queries(
+                        provider.info.id,
+                        effectiveQueryLangFilter,
+                        profileBase,
+                    )?.take(provider.info.maxQueriesPerSearch.coerceAtLeast(1)) ?: buildQueriesForProvider(
                         primary = trimmed,
                         alternate = effectiveAlternate,
                         languageFilter = effectiveQueryLangFilter,

@@ -115,6 +115,7 @@ fun SearchScreen(
     onCategoryChange: (SearchCategory) -> Unit,
     onSortOrderChange: (SearchSortOrder) -> Unit,
     onLanguageFilterChange: (SearchLanguageFilter) -> Unit,
+    onRawServerQueryChange: (Boolean) -> Unit = {},
     onRetrySearch: () -> Unit,
     onInspectResult: (TorrentSearchResult) -> Unit,
     onDiagnoseTop: ((List<TorrentSearchResult>) -> Unit)? = null,
@@ -435,12 +436,22 @@ fun SearchScreen(
                     onClick = { onCategoryChange(cat) },
                 )
             }
+            item(key = "raw_server_query") {
+                CinemaCompactPill(
+                    label = "Búsqueda literal",
+                    selected = state.rawServerQuery,
+                    accentBorderColor = CinemaColors.Primary,
+                    selectedContainerColor = CinemaColors.PrimaryMuted,
+                    selectedTextColor = Color.White,
+                    onClick = { onRawServerQueryChange(!state.rawServerQuery) },
+                )
+            }
         }
 
         LazyRow(
             modifier = Modifier
                 .padding(bottom = if (isAdultMode) 2.dp else 8.dp)
-                .alpha(if (isAdultMode) 0.42f else 1f),
+                .alpha(if (isAdultMode || state.rawServerQuery) 0.42f else 1f),
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -451,7 +462,7 @@ fun SearchScreen(
                     accentBorderColor = CinemaColors.Secondary.copy(alpha = 0.7f),
                     selectedContainerColor = CinemaColors.Secondary.copy(alpha = 0.18f),
                     selectedTextColor = CinemaColors.Secondary,
-                    onClick = { if (!isAdultMode) onLanguageFilterChange(filter) },
+                    onClick = { if (!isAdultMode && !state.rawServerQuery) onLanguageFilterChange(filter) },
                 )
             }
             if (hasPendingReorder) {

@@ -1320,6 +1320,15 @@ class ExploreCoordinator(
         _search.update { it.copy(hideDeadResults = hide) }
     }
 
+    fun setRawServerQuery(enabled: Boolean) {
+        val cur = _search.value
+        if (cur.rawServerQuery == enabled) return
+        _search.update { it.copy(rawServerQuery = enabled) }
+        if (cur.submittedQuery.isNotBlank()) {
+            runSearchTabQuery(force = true, mergeExisting = false)
+        }
+    }
+
     fun setSearchLanguageFilter(filter: SearchLanguageFilter) {
         val cur = _search.value
         if (cur.languageFilter == filter) return
@@ -1397,6 +1406,7 @@ class ExploreCoordinator(
             hideAdultContent = prefs.hideAdultContent,
             adultOnly = effectiveAdultOnly,
             disabledAdultProviderIds = prefs.disabledAdultProviderIds,
+            rawServerQuery = snap.rawServerQuery,
         )
 
         searchTabJob?.cancel()

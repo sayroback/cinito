@@ -25,4 +25,9 @@ data class SearchRequest(
     val hideAdultContent: Boolean = true,
     val adultOnly: Boolean = false,
     val disabledAdultProviderIds: Set<String> = emptySet(),
+    /**
+     * Búsqueda literal: el texto tal cual, sin sufijos de idioma, sin filtro de idioma enviado a
+     * los proveedores ni aplicado localmente (el orden elegido sí se aplica).
+     */
+    val rawServerQuery: Boolean = false,
 )

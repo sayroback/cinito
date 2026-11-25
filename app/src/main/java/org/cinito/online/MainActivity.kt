@@ -1680,6 +1680,7 @@ class MainActivity : ComponentActivity() {
                                         onCategoryChange = vm.explore::setSearchCategory,
                                         onSortOrderChange = vm.explore::setSearchSortOrder,
                                         onLanguageFilterChange = vm.explore::setSearchLanguageFilter,
+                                        onRawServerQueryChange = vm.explore::setRawServerQuery,
                                         onRetrySearch = vm.explore::retrySearch,
                                         onInspectResult = vm.explore::enrichSearchResult,
                                         onDiagnoseTop = { ordered -> vm.explore.diagnoseSearchTop(orderedResults = ordered) },

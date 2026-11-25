@@ -254,8 +254,8 @@ class SearchCorpusEvaluationTest {
                 val dead = bit(a?.verdict == PlayabilityVerdict.Dead)
                 val unverified = bit(bps <= 0L)
                 val score = (a?.score ?: 0).toLong()
-                if (filter == SearchLanguageFilter.PrioritizeLatino) {
-                    listOf(dead, LanguageRules.tier(r.languageTag).toLong(), unverified, -score, -bps, -eff)
+                if (filter == SearchLanguageFilter.PrioritizeLatino || filter == SearchLanguageFilter.OnlyLatino) {
+                    listOf(dead, LanguageRules.rank(r).toLong(), unverified, -score, -bps, -eff)
                 } else {
                     listOf(dead, unverified, -score, -bps, -eff, -upload)
                 }
@@ -266,8 +266,10 @@ class SearchCorpusEvaluationTest {
             SearchSortOrder.SizeAsc -> listOf(size ?: Long.MAX_VALUE, -eff)
             SearchSortOrder.TitleAsc -> listOf(r.title.lowercase(Locale.ROOT))
         }
-        return if (filter == SearchLanguageFilter.PrioritizeLatino && sortOrder != SearchSortOrder.BestPlayability) {
-            listOf<Any>(LanguageRules.tier(r.languageTag).toLong()) + base
+        return if ((filter == SearchLanguageFilter.PrioritizeLatino || filter == SearchLanguageFilter.OnlyLatino) &&
+            sortOrder != SearchSortOrder.BestPlayability
+        ) {
+            listOf<Any>(LanguageRules.rank(r).toLong()) + base
         } else {
             base
         }

@@ -15,8 +15,8 @@ import java.util.Locale
  * Filtro + evaluación + orden. Función pura: misma entrada, misma salida.
  *
  * Reglas de orden:
- * - Con [SearchLanguageFilter.PrioritizeLatino] la lista se agrupa por [LanguageRules.tier];
- *   dentro de cada grupo se aplica el orden elegido. Con [SearchSortOrder.BestPlayability],
+ * - Con [SearchLanguageFilter.PrioritizeLatino] y [SearchLanguageFilter.OnlyLatino] la lista se agrupa por
+ *   [LanguageRules.rank] (Latino confirmado por probe primero); dentro de cada grupo se aplica el orden elegido. Con [SearchSortOrder.BestPlayability],
  *   los `Dead` van al final antes de agrupar y el desempate es verificado > score > bps > fuentes.
  * - Con otros filtros el orden elegido es la clave única.
  * - "Más seeders" y tamaño usan fuentes efectivas (scrape/probe si existen, si no el dato del proveedor).
@@ -54,13 +54,13 @@ object SearchRanker {
         languageFilter: SearchLanguageFilter,
         assessments: Map<String, PlayabilityAssessment> = emptyMap(),
     ): List<TorrentSearchResult> {
-        if (languageFilter != SearchLanguageFilter.PrioritizeLatino) {
+        if (languageFilter != SearchLanguageFilter.PrioritizeLatino && languageFilter != SearchLanguageFilter.OnlyLatino) {
             return sortBy(results, sortOrder, assessments)
         }
         if (sortOrder == SearchSortOrder.BestPlayability) {
             return results.sortedWith(
                 compareBy<TorrentSearchResult> { assessments[it.id]?.verdict == PlayabilityVerdict.Dead }
-                    .thenBy { LanguageRules.tier(it.languageTag) }
+                    .thenBy { LanguageRules.rank(it) }
                     .thenBy { !hasVerifiedFlow(assessments[it.id]) }
                     .thenByDescending { assessments[it.id]?.score ?: 0 }
                     .thenByDescending { assessments[it.id]?.probe?.measuredDownloadBps ?: 0L }
@@ -68,7 +68,7 @@ object SearchRanker {
             )
         }
         // Agrupa por idioma; dentro de cada grupo respeta el orden elegido (sortedBy es estable).
-        return sortBy(results, sortOrder, assessments).sortedBy { LanguageRules.tier(it.languageTag) }
+        return sortBy(results, sortOrder, assessments).sortedBy { LanguageRules.rank(it) }
     }
 
     fun sortBy(

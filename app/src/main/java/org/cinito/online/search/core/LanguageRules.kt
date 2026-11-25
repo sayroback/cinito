@@ -48,6 +48,24 @@ object LanguageRules {
         AudioLanguageTag.Other -> 5
     }
 
+    /** Evidencia que marca un Latino confirmado por pista real del contenedor (no por título). */
+    const val EVIDENCE_VERIFIED_LATINO = "pista verificada: latino"
+
+    /**
+     * Prioridad de orden: el Latino confirmado por probe va antes que cualquier otra etiqueta,
+     * incluido el Latino solo por título. El resto conserva [tier].
+     */
+    fun rank(result: TorrentSearchResult): Int =
+        if (result.languageTag == AudioLanguageTag.Latino &&
+            result.languageEvidence == EVIDENCE_VERIFIED_LATINO
+        ) {
+            CONFIRMED_LATINO_RANK
+        } else {
+            tier(result.languageTag)
+        }
+
+    private const val CONFIRMED_LATINO_RANK = -1
+
     /**
      * Una pista de audio verificada por probe sube la evidencia del resultado (confianza 1,0).
      * Nunca la baja: sin verificación se conserva la etiqueta de título/metadatos.
@@ -55,11 +73,11 @@ object LanguageRules {
     fun withVerifiedAudio(result: TorrentSearchResult, probe: SwarmProbeResult?): TorrentSearchResult {
         if (probe == null) return result
         return when {
-            probe.hasVerifiedLatinoAudio && result.languageTag != AudioLanguageTag.Latino ->
+            probe.hasVerifiedLatinoAudio && result.languageEvidence != EVIDENCE_VERIFIED_LATINO ->
                 result.copy(
                     languageTag = AudioLanguageTag.Latino,
                     languageConfidence = 1.0,
-                    languageEvidence = "pista verificada: latino",
+                    languageEvidence = EVIDENCE_VERIFIED_LATINO,
                 )
             probe.hasVerifiedSpanishAudio && result.languageTag in UPGRADABLE_TO_SPANISH ->
                 result.copy(

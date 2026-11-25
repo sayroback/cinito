@@ -156,6 +156,8 @@ data class SearchUiState(
     val activeEpisodeHint: Int? = null,
     /** Duración esperada del título de origen (ficha). Null en búsquedas libres. */
     val activeExpectedDurationMinutes: Int? = null,
+    /** Búsqueda literal: sin filtros de idioma a proveedores ni local. Desactivada por defecto. */
+    val rawServerQuery: Boolean = false,
     val category: SearchCategory = SearchCategory.All,
     val sortOrder: SearchSortOrder = SearchSortOrder.BestPlayability,
     val languageFilter: SearchLanguageFilter = SearchLanguageFilter.PrioritizeLatino,
@@ -193,6 +195,7 @@ data class SearchUiState(
             lang.name,
             activeSeasonHint?.toString().orEmpty(),
             activeEpisodeHint?.toString().orEmpty(),
+            rawServerQuery.toString(),
             broadGeneralSearch.toString(),
             hideAdultContent.toString(),
             adultOnly.toString(),
@@ -581,6 +584,7 @@ fun buildExploreSearchRequest(
     hideAdultContent: Boolean,
     adultOnly: Boolean,
     disabledAdultProviderIds: Set<String>,
+    rawServerQuery: Boolean = false,
 ): SearchRequest = SearchRequest(
     query = query,
     category = category,
@@ -596,6 +600,7 @@ fun buildExploreSearchRequest(
     hideAdultContent = hideAdultContent,
     adultOnly = adultOnly,
     disabledAdultProviderIds = disabledAdultProviderIds,
+    rawServerQuery = rawServerQuery,
 )
 
 /**
