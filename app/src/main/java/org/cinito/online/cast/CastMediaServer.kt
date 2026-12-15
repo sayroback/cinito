@@ -16,6 +16,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.cinito.online.player.TrackLabels
 import org.cinito.online.player.TrackLanguageFormatter
 import org.cinito.online.settings.SubtitleStyleConfig
 import webtor.app.PlaybackItem
@@ -85,7 +86,7 @@ class CastMediaServer(
         runCatching { context?.assets?.open(path)?.use { it.readBytes() } }.getOrNull()
     },
     private val hostIpProvider: () -> String? = { findLocalLanIpv4Address() },
-) {
+) : TvBridge {
     private val localClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
@@ -139,7 +140,7 @@ class CastMediaServer(
     @Volatile private var boundListener: ScopedListener? = null
     @Volatile private var lastLoggedReportStatus: CastPlaybackStatus? = null
 
-    fun currentMediaId(): Long = currentSnapshot?.mediaId ?: mediaSeq.get()
+    override fun currentMediaId(): Long = currentSnapshot?.mediaId ?: mediaSeq.get()
 
     fun currentSessionToken(): String = sessionTokenHex
 
@@ -253,13 +254,13 @@ class CastMediaServer(
         track
     }
 
-    fun updateSubtitleSelection(index: Int?) {
+    override fun updateSubtitleSelection(index: Int?) {
         synchronized(stateLock) {
             currentSnapshot = currentSnapshot?.copy(activeSubtitleIndex = index)
         }
     }
 
-    fun updateAudioSelection(index: Int?) {
+    override fun updateAudioSelection(index: Int?) {
         synchronized(stateLock) {
             currentSnapshot = currentSnapshot?.copy(activeAudioIndex = index)
         }
@@ -271,16 +272,35 @@ class CastMediaServer(
         }
     }
 
-    fun enqueueTvCommand(type: String, positionMs: Long = 0L, audioIndex: Int? = null) {
+    /**
+     * Replaces the TV-side audio track list of the active snapshot, only when [sourceUri] is the media it publishes.
+     * Commands, media id and the HTTP server are left untouched.
+     */
+    fun updateAudioTracks(sourceUri: String, audioTracks: List<CastAudioTrack>) {
         synchronized(stateLock) {
             val snap = currentSnapshot ?: return
+            if (snap.sourceUri != sourceUri) return
+            currentSnapshot = snap.copy(audioTracks = audioTracks)
+        }
+    }
+
+    override fun enqueueTvCommand(type: String, positionMs: Long, audioIndex: Int?) {
+        synchronized(stateLock) {
+            val snap = currentSnapshot ?: run {
+                CastLog.w("Server", "enqueueTvCommand($type) rejected: no active media snapshot")
+                throw IllegalStateException("enqueueTvCommand($type): no active media snapshot on the TV bridge")
+            }
             val cmd = PendingCommand(
                 seq = commandSeq.incrementAndGet(),
                 type = type,
                 positionMs = positionMs.coerceAtLeast(0L),
                 audioIndex = audioIndex,
             )
-            currentSnapshot = snap.copy(commands = (snap.commands + cmd).takeLast(MAX_COMMAND_QUEUE_SIZE))
+            val queued = snap.commands + cmd
+            if (queued.size > MAX_COMMAND_QUEUE_SIZE) {
+                CastLog.w("Server", "command queue full: dropped ${queued.size - MAX_COMMAND_QUEUE_SIZE} oldest command(s) for $type")
+            }
+            currentSnapshot = snap.copy(commands = queued.takeLast(MAX_COMMAND_QUEUE_SIZE))
         }
     }
 
@@ -295,11 +315,14 @@ class CastMediaServer(
         }
     }
 
-    fun setTvReportListener(expectedMediaId: Long = currentMediaId(), listener: ((TvBridgeReport) -> Unit)?) {
+    override fun setTvReportListener(expectedMediaId: Long, listener: ((TvBridgeReport) -> Unit)?) {
         boundListener = if (listener == null) null else ScopedListener(expectedMediaId, listener)
     }
 
-    fun clearTvReportListener(expectedMediaId: Long) {
+    /** Binds [listener] to the media currently published. */
+    fun setTvReportListener(listener: ((TvBridgeReport) -> Unit)?) = setTvReportListener(currentMediaId(), listener)
+
+    override fun clearTvReportListener(expectedMediaId: Long) {
         val current = boundListener
         if (current != null && current.mediaId == expectedMediaId) {
             boundListener = null
@@ -469,6 +492,7 @@ class CastMediaServer(
                 val snap = currentSnapshot
                 when {
                     segments.size == 2 && segments[1].startsWith("media") -> {
+                        CastLog.i("HTTP", "media $method range=${headers["range"] ?: "-"}")
                         serveMedia(out, snap, isHead, headers["range"])
                     }
                     segments.size == 3 && segments[1] == "sub" -> {
@@ -562,9 +586,11 @@ class CastMediaServer(
                 val trObj = elem as? kotlinx.serialization.json.JsonObject ?: return@mapIndexedNotNull null
                 val trIndex = trObj["index"]?.jsonPrimitive?.intOrNull ?: idx
                 val trLang = trObj["language"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
-                val trLabel = trObj["name"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
-                    ?: trLang?.let(TrackLanguageFormatter::formatLanguage)
-                    ?: "Pista ${trIndex + 1}"
+                val trLabel = TrackLabels.receiverAudioLabel(
+                    name = trObj["name"]?.jsonPrimitive?.content,
+                    languageCode = trLang,
+                    index = trIndex,
+                )
                 val region = org.cinito.online.metadata.MediaLanguageClassifier.classifyTrackMetadata(
                     languageCode = trLang,
                     bcp47 = trLang,

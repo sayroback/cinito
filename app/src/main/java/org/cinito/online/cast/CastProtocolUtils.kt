@@ -637,6 +637,20 @@ internal object CastLog {
             else Log.e(TAG, "[$area] $msg")
         }
     }
+
+    /** Structured info event: `[area] name k=v k=v`. Values containing whitespace are quoted; null prints as `-`. */
+    fun event(area: String, name: String, vararg fields: Pair<String, Any?>) {
+        runCatching {
+            val tail = fields.joinToString(" ") { (key, value) -> "$key=${formatEventValue(value)}" }
+            Log.i(TAG, if (tail.isEmpty()) "[$area] $name" else "[$area] $name $tail")
+        }
+    }
+
+    private fun formatEventValue(value: Any?): String {
+        if (value == null) return "-"
+        val text = value.toString()
+        return if (text.isEmpty() || text.any { it.isWhitespace() }) "\"$text\"" else text
+    }
 }
 
 internal object CastDebugOverrides {

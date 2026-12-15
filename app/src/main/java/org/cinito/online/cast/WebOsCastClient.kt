@@ -21,7 +21,7 @@ import kotlin.math.roundToInt
  *    automatic/user-selectable launch into LG webOS Browser receiver (`/watch`) with bidirectional sync.
  */
 class WebOsCastClient(
-    private val mediaServer: CastMediaServer,
+    private val mediaServer: TvBridge,
     private val ssapKeyStore: SsapKeyStore,
     private val initialPreferredMode: WebOsCastMode = WebOsCastMode.Auto,
     private val onModeResolved: (mode: WebOsCastMode, modeLabel: String, pairingPromptDevice: String?) -> Unit = { _, _, _ -> },
@@ -85,19 +85,29 @@ class WebOsCastClient(
             if (!isActive || connectedHost != device.host || ssap.isConnected || statusCallback == null) {
                 return@launch
             }
-            val ok = runCatching {
+            val ok = try {
                 ssap.connect(
                     host = device.host,
                     preferredPort = device.ssapPort ?: 3000,
                     onPairingPrompt = {},
                 )
-            }.getOrDefault(false)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                CastLog.w("WebOS", "background SSAP reconnect failed", err)
+                false
+            }
             if (!ok || !isActive || connectedHost != device.host || statusCallback == null) {
                 return@launch
             }
-            detectedTvApp = runCatching {
+            detectedTvApp = try {
                 WebOsSsapClient.CINITO_RECEIVER_APP_ID in ssap.listLaunchPoints()
-            }.getOrDefault(detectedTvApp)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                CastLog.w("WebOS", "listLaunchPoints failed (reconnect)", err)
+                detectedTvApp
+            }
             onUpdate(
                 CastRemoteUpdate(
                     status = null,
@@ -129,7 +139,14 @@ class WebOsCastClient(
         )
         connectedHost = if (ok) device.host else null
         detectedTvApp = if (ok) {
-            runCatching { WebOsSsapClient.CINITO_RECEIVER_APP_ID in ssap.listLaunchPoints() }.getOrDefault(false)
+            try {
+                WebOsSsapClient.CINITO_RECEIVER_APP_ID in ssap.listLaunchPoints()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                CastLog.w("WebOS", "listLaunchPoints failed", err)
+                false
+            }
         } else {
             false
         }
@@ -169,7 +186,7 @@ class WebOsCastClient(
                 activeBridgeAlive = true
                 activeModeResolved = WebOsCastMode.ReceiverApp
                 onModeResolved(WebOsCastMode.ReceiverApp, "App CiniTo TV · Lista", null)
-                runCatching { ssap.showToast("CiniTo TV listo en ${device.name}") }
+                showToastBestEffort("CiniTo TV listo en ${device.name}")
                 return@withContext true
             }
         }
@@ -190,7 +207,7 @@ class WebOsCastClient(
         if (ssapOk) {
             val label = if (device.hasDlna) "LG webOS · Lista para enviar" else "LG webOS conectado"
             onModeResolved(currentPreferredMode, label, null)
-            runCatching { ssap.showToast("CiniTo conectado · Elige qué ver") }
+            showToastBestEffort("CiniTo conectado · Elige qué ver")
             return@withContext true
         }
 
@@ -316,12 +333,16 @@ class WebOsCastClient(
             // Strategy 2: LG hardware DLNA (best for 4K MKV / HEVC / AC3 / HDR on stock retail LG TVs) + SSAP volume
             if ((currentPreferredMode == WebOsCastMode.Auto || currentPreferredMode == WebOsCastMode.Dlna) && device.hasDlna) {
                 if (ssapConnected && (currentPreferredMode == WebOsCastMode.Dlna || activeModeResolved == WebOsCastMode.Browser)) {
-                    runCatching {
+                    try {
                         ssap.request(
                             "ssap://system.launcher/close",
                             buildJsonObject { put("id", JsonPrimitive(WebOsSsapClient.WEBOS_BROWSER_APP_ID)) },
                         )
                         delay(300L)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (err: Throwable) {
+                        CastLog.w("WebOS", "close Browser before DLNA failed", err)
                     }
                 }
                 val dlnaOk = tryDlnaOrThrow(
@@ -386,8 +407,13 @@ class WebOsCastClient(
                 !dlnaReportedSubCap -> dlnaSubCap
                 else -> null
             }
+            // LG's DLNA RenderingControl reports a stale/zero volume while SSAP is connected
+            // (verified: SSAP 68, DLNA 0 -> slider snapped back). SSAP audio is the single source.
+            val ssapOwnsAudio = ssap.isConnected
             onUpdate(
                 update.copy(
+                    volume = if (ssapOwnsAudio) null else update.volume,
+                    isMuted = if (ssapOwnsAudio) null else update.isMuted,
                     audioCapabilityOverride = update.audioCapabilityOverride ?: dlnaAudioCap,
                     subtitleCapabilityOverride = resolvedSubCap,
                 ),
@@ -521,7 +547,7 @@ class WebOsCastClient(
             onUpdate(CastRemoteUpdate(CastPlaybackStatus.Buffering, positionMs, 0L))
         }
         if (announceToast) {
-            runCatching { ssap.showToast("CiniTo conectado en ${device.name}") }
+            showToastBestEffort("CiniTo conectado en ${device.name}")
         }
     }
 
@@ -548,7 +574,7 @@ class WebOsCastClient(
         when (transport) {
             ActiveTransport.Bridge -> mediaServer.enqueueTvCommand("PLAY")
             ActiveTransport.Dlna -> dlna.play()
-            ActiveTransport.None -> if (ssap.isConnected) ssap.request("ssap://media.controls/play")
+            ActiveTransport.None -> ssapMediaControl("ssap://media.controls/play")
         }
     }
 
@@ -556,7 +582,7 @@ class WebOsCastClient(
         when (transport) {
             ActiveTransport.Bridge -> mediaServer.enqueueTvCommand("PAUSE")
             ActiveTransport.Dlna -> dlna.pause()
-            ActiveTransport.None -> if (ssap.isConnected) ssap.request("ssap://media.controls/pause")
+            ActiveTransport.None -> ssapMediaControl("ssap://media.controls/pause")
         }
     }
 
@@ -564,19 +590,42 @@ class WebOsCastClient(
         when (transport) {
             ActiveTransport.Bridge -> mediaServer.enqueueTvCommand("SEEK", positionMs)
             ActiveTransport.Dlna -> dlna.seekTo(positionMs)
-            ActiveTransport.None -> Unit
+            ActiveTransport.None -> error("Sin canal de control con el TV para seek")
         }
     }
 
     override suspend fun setVolume(fraction: Float) {
         val percent = (fraction.coerceIn(0f, 1f) * 100f).roundToInt().coerceIn(0, 100)
-        if (ssap.isConnected && ssap.setVolume(percent)) return
-        if (transport == ActiveTransport.Dlna) dlna.setVolume(fraction)
+        if (ssap.isConnected && ssap.setVolume(percent)) {
+            CastLog.i("WebOS", "setVolume($percent) via SSAP ok")
+            return
+        }
+        CastLog.w("WebOS", "setVolume($percent) SSAP failed connected=${ssap.isConnected} transport=$transport; DLNA fallback")
+        if (transport != ActiveTransport.Dlna) error("Sin canal de volumen con el TV (transport=$transport)")
+        dlna.setVolume(fraction)
     }
 
     override suspend fun setMuted(muted: Boolean) {
         if (ssap.isConnected && ssap.setMuted(muted)) return
-        if (transport == ActiveTransport.Dlna) dlna.setMuted(muted)
+        if (transport != ActiveTransport.Dlna) error("Sin canal de silencio con el TV (transport=$transport)")
+        dlna.setMuted(muted)
+    }
+
+    /** Sends a SSAP media control; throws when the TV is not reachable or does not answer, so the caller reports it. */
+    private suspend fun ssapMediaControl(uri: String) {
+        check(ssap.isConnected) { "Sin control SSAP con el TV ($uri)" }
+        checkNotNull(ssap.request(uri)) { "Sin respuesta SSAP del TV ($uri)" }
+    }
+
+    /** Toast on the TV is cosmetic: a failure is logged, never propagated to the caller. */
+    private suspend fun showToastBestEffort(message: String) {
+        try {
+            ssap.showToast(message)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            CastLog.w("WebOS", "showToast failed", err)
+        }
     }
 
     override suspend fun selectSubtitleIndex(index: Int?) {

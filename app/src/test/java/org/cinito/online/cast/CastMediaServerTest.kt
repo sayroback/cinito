@@ -317,6 +317,44 @@ class CastMediaServerTest {
     }
 
     @Test
+    fun updateAudioTracksReplacesListOnlyForTheSnapshotSourceAndKeepsCommands() {
+        val sourceUri = upstream.url("/video.bin").toString()
+        val published = server.publish(
+            sourceUri = sourceUri,
+            mimeType = "video/x-matroska",
+            title = "Dune.2024.mkv",
+            subtitles = emptyList(),
+            audioTracks = emptyList(),
+        )!!
+        server.enqueueTvCommand("PLAY", positionMs = 0L)
+
+        server.updateAudioTracks(
+            sourceUri = upstream.url("/other.mkv").toString(),
+            audioTracks = listOf(CastAudioTrack(0, "Ignored", "en", "AAC")),
+        )
+        http.newCall(Request.Builder().url(published.sessionUrl).build()).execute().use { resp ->
+            val obj = json.parseToJsonElement(resp.body!!.string()).jsonObject
+            assertEquals(0, obj["audioTracks"]?.jsonArray?.size)
+        }
+
+        server.updateAudioTracks(
+            sourceUri = sourceUri,
+            audioTracks = listOf(
+                CastAudioTrack(0, "Español Latino · EAC3", "es-419", "EAC3"),
+                CastAudioTrack(1, "English · TRUEHD", "en", "TRUEHD"),
+            ),
+        )
+        http.newCall(Request.Builder().url(published.sessionUrl).build()).execute().use { resp ->
+            val obj = json.parseToJsonElement(resp.body!!.string()).jsonObject
+            val tracks = obj["audioTracks"]?.jsonArray!!
+            assertEquals(2, tracks.size)
+            assertEquals("es-419", tracks[0].jsonObject["language"]?.jsonPrimitive?.content)
+            assertEquals(published.mediaId, obj["mediaId"]?.jsonPrimitive?.longOrNull)
+            assertEquals("PLAY", obj["command"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        }
+    }
+
+    @Test
     fun enqueuesFifoCommandsBoundedTo16AndClearsConfirmedByAfterSeqOrAckCmdSeq() {
         val reports = CopyOnWriteArrayList<TvBridgeReport>()
         val published = server.publish(

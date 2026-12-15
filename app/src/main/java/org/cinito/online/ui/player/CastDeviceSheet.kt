@@ -27,8 +27,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.automirrored.filled.VolumeOff
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CastConnected
@@ -51,17 +49,12 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -78,8 +71,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
 import org.cinito.online.cast.CastAudioControlCapability
+import org.cinito.online.cast.CastCapabilityPolicy
 import org.cinito.online.cast.CastDevice
 import org.cinito.online.cast.CastPlaybackStatus
 import org.cinito.online.cast.CastProtocol
@@ -88,6 +81,7 @@ import org.cinito.online.cast.CastSubtitleControlCapability
 import org.cinito.online.cast.CastSubtitleKind
 import org.cinito.online.cast.CastVendor
 import org.cinito.online.cast.WebOsCastMode
+import org.cinito.online.ui.player.remote.CastVolumeControl
 import org.cinito.online.ui.theme.CinemaColors
 import org.cinito.online.ui.theme.CinemaSizes
 import org.cinito.online.ui.theme.CinemaSpacing
@@ -493,61 +487,12 @@ fun CastDeviceSheetContent(
                             }
                         }
 
-                        var scrubbingVol by remember { mutableStateOf(false) }
-                        var volDraft by remember { mutableFloatStateOf(castState.volume) }
-                        var lastVolChangeAtMs by remember { mutableLongStateOf(0L) }
-                        LaunchedEffect(castState.volume) {
-                            if (scrubbingVol && System.currentTimeMillis() - lastVolChangeAtMs > 1_200L) {
-                                scrubbingVol = false
-                            }
-                            if (!scrubbingVol) {
-                                volDraft = castState.volume
-                            }
-                        }
-                        LaunchedEffect(scrubbingVol, lastVolChangeAtMs) {
-                            if (scrubbingVol) {
-                                delay(1_800L)
-                                scrubbingVol = false
-                            }
-                        }
-                        val shownVol = if (scrubbingVol) volDraft else castState.volume
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            IconButton(
-                                onClick = { onToggleMute(!castState.isMuted) },
-                                modifier = Modifier.size(CinemaSizes.touchMin),
-                            ) {
-                                Icon(
-                                    imageVector = if (castState.isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-                                    contentDescription = if (castState.isMuted) "Activar sonido" else "Silenciar TV",
-                                    tint = if (castState.isMuted) CinemaColors.Danger else CinemaColors.TextSecondary,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                            Slider(
-                                value = shownVol,
-                                onValueChange = {
-                                    scrubbingVol = true
-                                    volDraft = it
-                                    lastVolChangeAtMs = System.currentTimeMillis()
-                                },
-                                onValueChangeFinished = {
-                                    scrubbingVol = false
-                                    onVolumeChange(volDraft)
-                                },
-                                valueRange = 0f..1f,
-                                colors = SliderDefaults.colors(
-                                    thumbColor = CinemaColors.Primary,
-                                    activeTrackColor = CinemaColors.Primary,
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.24f),
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .semantics {
-                                        contentDescription = "Volumen del televisor"
-                                        stateDescription = "${(shownVol * 100).toInt()} por ciento"
-                                    },
-                            )
-                        }
+                        CastVolumeControl(
+                            volume = castState.volume,
+                            isMuted = castState.isMuted,
+                            onVolumeChange = onVolumeChange,
+                            onToggleMute = onToggleMute,
+                        )
 
                         if (castState.hasActiveMedia && castState.audioTracks.isNotEmpty()) {
                             val canSwitchAudio = castState.audioControlCapability == CastAudioControlCapability.NativeSwitch
@@ -587,8 +532,7 @@ fun CastDeviceSheetContent(
                         }
 
                         if (castState.hasActiveMedia) {
-                            val isDlnaSubCapable = castState.subtitleControlCapability == CastSubtitleControlCapability.DlnaNativeToggle ||
-                                castState.subtitleControlCapability == CastSubtitleControlCapability.MixedExternalAndNative
+                            val isDlnaSubCapable = CastCapabilityPolicy.supportsNativeSubtitleToggle(castState.subtitleControlCapability)
                             if (isDlnaSubCapable) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),

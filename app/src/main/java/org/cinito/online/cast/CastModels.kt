@@ -164,6 +164,8 @@ data class CastSessionState(
     val playlist: List<PlaybackItem> = emptyList(),
     val currentPlaylistIndex: Int = 0,
     val errorMessage: String? = null,
+    /** One-shot feedback for a failed remote command (seek, play/pause). Auto-clears; never replaces [errorMessage]. */
+    val commandNotice: String? = null,
 ) {
     val isConnected: Boolean get() = connectedDevice != null
     val hasActiveMedia: Boolean get() = activeSourceUri != null

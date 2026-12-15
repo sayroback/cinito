@@ -46,6 +46,7 @@ object TrackLanguageFormatter {
         "und" to "Sin idioma",
     )
 
+    /** Tabla única de equivalencias; el primer código de cada grupo es el canónico. */
     private val LANGUAGE_GROUPS = listOf(
         setOf("es", "spa", "es-419", "es-mx", "es-es", "lat", "latino", "castellano", "espanol", "spanish"),
         setOf("en", "eng", "english", "ing"),
@@ -57,7 +58,18 @@ object TrackLanguageFormatter {
         setOf("ko", "kor", "korean"),
         setOf("zh", "zho", "chi", "chinese"),
         setOf("ru", "rus", "russian"),
+        setOf("hi", "hin"),
     )
+
+    /** Subetiqueta primaria canónica ("es-419" -> "es", "fre" -> "fr"); null si está vacía. */
+    fun canonicalPrimaryLanguage(raw: String?): String? {
+        val token = raw?.trim()?.lowercase(Locale.ROOT)
+            ?.substringBefore('-')
+            ?.substringBefore('_')
+            ?.takeIf { it.isNotBlank() }
+            ?: return null
+        return LANGUAGE_GROUPS.firstOrNull { token in it }?.first() ?: token
+    }
 
     fun formatLanguage(code: String?): String {
         val raw = code?.trim()?.lowercase(Locale.ROOT)?.replace('_', '-').orEmpty()

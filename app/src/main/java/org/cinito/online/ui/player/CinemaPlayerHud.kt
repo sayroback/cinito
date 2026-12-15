@@ -112,6 +112,7 @@ import org.cinito.online.player.FormattedPlayerMedia
 import org.cinito.online.player.NextEpisodePromptMode
 import org.cinito.online.player.P2pBufferingStatus
 import org.cinito.online.player.PlayerAspectMode
+import org.cinito.online.ui.player.timeline.SeekStepButton
 import org.cinito.online.ui.theme.CinemaColors
 import org.cinito.online.ui.theme.CinemaRadius
 import org.cinito.online.ui.theme.CinemaSizes
@@ -434,12 +435,14 @@ fun PlayerCenterTransport(
                     onClick = onPreviousEpisode,
                 )
             }
-            BorderlessTransportButton(
+            SeekStepButton(
                 icon = Icons.Default.Replay10,
-                contentDescription = "Retroceder 10 segundos",
+                description = "Retroceder 10 segundos",
+                forward = false,
+                onStep = onSeekBy,
+                modifier = Modifier,
                 size = sideSize,
                 iconSize = if (wide) 36.dp else 32.dp,
-                onClick = { onSeekBy(-10_000L) },
             )
 
             Box(
@@ -479,12 +482,14 @@ fun PlayerCenterTransport(
                 }
             }
 
-            BorderlessTransportButton(
+            SeekStepButton(
                 icon = Icons.Default.Forward10,
-                contentDescription = "Adelantar 10 segundos",
+                description = "Adelantar 10 segundos",
+                forward = true,
+                onStep = onSeekBy,
+                modifier = Modifier,
                 size = sideSize,
                 iconSize = if (wide) 36.dp else 32.dp,
-                onClick = { onSeekBy(10_000L) },
             )
             if (showEpisodeButtons && state.hasNextEpisode) {
                 BorderlessTransportButton(

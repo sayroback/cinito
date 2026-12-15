@@ -2,6 +2,7 @@ package org.cinito.online.metadata
 
 import android.content.Context
 import android.net.Uri
+import org.cinito.online.player.TrackLabels
 import org.cinito.online.player.TrackLanguageFormatter
 import webtor.app.EngineHost
 import java.io.Closeable
@@ -28,7 +29,7 @@ data class ProbedTrack(
         get() {
             if (kind != ProbeTrackKind.Subtitle) return false
             val raw = rawCodecId?.trim()?.uppercase(Locale.ROOT).orEmpty()
-            if (raw.startsWith("S_TEXT/") || raw == "S_VOBSUB" && false) return true
+            if (raw.startsWith("S_TEXT/")) return true
             if (raw.contains("PGS") || raw.contains("VOBSUB") || raw.contains("DVDSUB")) return false
             val c = codec?.trim()?.uppercase(Locale.ROOT).orEmpty()
             return c in setOf("SRT", "ASS", "SSA", "WEBVTT", "VTT", "UTF8", "TX3G", "SUBRIP", "TEXT")
@@ -59,19 +60,9 @@ data class ProbedTrack(
 
     val displayLabel: String
         get() {
-            val langLabel = when (regionTag) {
-                AudioLanguageTag.Latino -> "Español Latino"
-                AudioLanguageTag.Castellano -> "Castellano"
-                AudioLanguageTag.SpanishGeneric -> "Español"
-                AudioLanguageTag.SubSpanish, AudioLanguageTag.Other, AudioLanguageTag.Unknown -> {
-                    if (hasExplicitLanguage) TrackLanguageFormatter.formatLanguage(bcp47 ?: languageCode) else "Sin idioma etiquetado"
-                }
-            }
-            return listOfNotNull(
-                langLabel,
-                name?.takeIf { it.isNotBlank() && !it.equals(langLabel, ignoreCase = true) },
-                codec?.takeIf { it.isNotBlank() },
-            ).joinToString(" · ")
+            val langLabel = TrackLabels.regionalLanguageName(regionTag)
+                ?: if (hasExplicitLanguage) TrackLanguageFormatter.formatLanguage(bcp47 ?: languageCode) else "Sin idioma etiquetado"
+            return TrackLabels.probeLabel(langLabel, name, codec)
         }
 
     companion object {
@@ -104,6 +95,8 @@ data class ContainerProbeResult(
     val containerFormat: String,
     val tracks: List<ProbedTrack>,
     val isFastStartMp4: Boolean? = null,
+    /** True when the header could not be read yet (moov after mdat on a live stream): unknown, not "no audio". */
+    val isDeferred: Boolean = false,
 ) {
     val audioTracks: List<ProbedTrack> get() = tracks.filter { it.kind == ProbeTrackKind.Audio }
     val subtitleTracks: List<ProbedTrack> get() = tracks.filter { it.kind == ProbeTrackKind.Subtitle }
@@ -602,12 +595,12 @@ object MediaContainerProbe {
                 (firstMdatOffset >= 0L || type == "ftyp")
             ) {
                 // moov sits after mdat in a live stream: reading it would stall on the file tail.
-                return ContainerProbeResult("MP4", emptyList(), isFastStartMp4 = false)
+                return ContainerProbeResult("MP4", emptyList(), isFastStartMp4 = false, isDeferred = true)
             }
         }
 
         if (moovOffset < 0L && firstMdatOffset >= 0L && !source.allowFarSeek) {
-            return ContainerProbeResult("MP4", emptyList(), isFastStartMp4 = false)
+            return ContainerProbeResult("MP4", emptyList(), isFastStartMp4 = false, isDeferred = true)
         }
         if (moovOffset < 0L || moovSize <= 0L) return null
         val tracks = mutableListOf<ProbedTrack>()

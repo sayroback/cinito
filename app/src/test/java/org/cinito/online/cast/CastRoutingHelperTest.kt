@@ -81,6 +81,37 @@ class CastRoutingHelperTest {
     }
 
     @Test
+    fun extractFileIndexFromStreamUriParsesTorrentFilePath() {
+        assertEquals(
+            4,
+            CastRoutingHelper.extractFileIndexFromStreamUri("http://127.0.0.1:41234/torrent/abcd1234/file/4"),
+        )
+        assertEquals(
+            7,
+            CastRoutingHelper.extractFileIndexFromStreamUri("http://127.0.0.1:41234/torrent/abcd/file/7?token=1"),
+        )
+    }
+
+    @Test
+    fun resolveProbeReturnsNullForUnrecognizedSourceUriWithoutHashPrimaryFallback() {
+        val probe = ContainerProbeResult(
+            containerFormat = "matroska",
+            tracks = listOf(ProbedTrack(ProbeTrackKind.Audio, "eng", "en", "English", "AC3", AudioLanguageTag.Other)),
+        )
+        val hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val map = mapOf(AudioTrackProbeRepository.hashPrimaryKey(hash) to probe)
+
+        assertNull(
+            CastRoutingHelper.resolveProbe(
+                probes = map,
+                entry = null,
+                sourceUri = "content://media/unknown",
+                infoHashHint = hash,
+            ),
+        )
+    }
+
+    @Test
     fun resolveEmbeddedSubtitleLabelsReadsProbedSubtitlesByHashAndFileIndex() = runTest {
         val probe = ContainerProbeResult(
             containerFormat = "matroska",
@@ -113,13 +144,13 @@ class CastRoutingHelperTest {
             contentUri = "content://media/2",
         )
 
-        val labels = CastRoutingHelper.resolveEmbeddedSubtitleLabels(repo, hash.uppercase(), 2, "Movie.2025.mkv")
+        val labels = CastRoutingHelper.resolveEmbeddedSubtitleLabels(repo, hash.uppercase(), 2)
         assertEquals(2, labels.size)
         assertEquals("Español Latino · Latino · SRT", labels[0])
         assertEquals("Inglés · ASS", labels[1])
         assertEquals(
             emptyList<String>(),
-            CastRoutingHelper.resolveEmbeddedSubtitleLabels(repo, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 0, "Other.mkv"),
+            CastRoutingHelper.resolveEmbeddedSubtitleLabels(repo, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 0),
         )
     }
 }

@@ -2,6 +2,7 @@ package org.cinito.online.metadata
 
 import android.content.Context
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -30,6 +31,7 @@ import webtor.core.EngineClient
 import webtor.core.TorrentFile
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 fun interface ProbeSourceOpener {
     fun open(
@@ -132,6 +134,19 @@ class AudioTrackProbeRepository(
 
     private val unavailableLocalUris = MutableStateFlow<Set<String>>(emptySet())
 
+    // Enfriamiento en memoria (no persistido) para fuentes con cabecera diferida.
+    private val deferredUntil = ConcurrentHashMap<String, Long>()
+
+    private fun inDeferredCooldown(keys: Collection<String>): Boolean {
+        val now = System.currentTimeMillis()
+        return keys.any { (deferredUntil[it] ?: 0L) > now }
+    }
+
+    private fun markDeferred(keys: Collection<String>) {
+        val until = System.currentTimeMillis() + DEFERRED_COOLDOWN_MS
+        keys.forEach { deferredUntil[it] = until }
+    }
+
     fun cachedForEntry(entryKey: String?, fileIndex: Int): ContainerProbeResult? =
         lookupFromMap(_probes.value, entryKey = entryKey, infoHash = null, fileIndex = fileIndex)
 
@@ -166,6 +181,7 @@ class AudioTrackProbeRepository(
             }
         }
         if (contentUri.isNullOrBlank() && engineId.isNullOrBlank()) return null
+        if (!forceRefresh && inDeferredCooldown(targetKeys)) return null
 
         return runDeduplicated(primaryKey, targetKeys) {
             val probed = probeSemaphore.withPermit {
@@ -177,6 +193,11 @@ class AudioTrackProbeRepository(
                         runCatching { probeRunner.probe(s) }.getOrNull()
                     }
                 }
+            }
+            // Resultado diferido: no es éxito ni fallo; no se guarda ni se marca no disponible (se reintenta en la siguiente pasada).
+            if (probed?.isDeferred == true) {
+                markDeferred(targetKeys)
+                return@runDeduplicated null
             }
             if (probed != null) {
                 storeProbeResult(targetKeys, probed, setHashPrimaryIfEmpty = infoHash)
@@ -209,6 +230,7 @@ class AudioTrackProbeRepository(
 
         if (!forceRefresh && resolvedHash != null) {
             cachedForHash(resolvedHash, preferredFileIndex)?.let { return it }
+            if (inDeferredCooldown(listOf(hashKey(resolvedHash, preferredFileIndex ?: -1)))) return null
         }
         val driver = magnetDriver ?: return null
 
@@ -223,6 +245,14 @@ class AudioTrackProbeRepository(
                 )
             }
             val outcome = attempt.outcome
+            // Cabecera diferida (moov al final en stream en vivo): desconocido, no se guarda ni se marca como fallo.
+            if (outcome != null && outcome.result.isDeferred) {
+                val deferredHash = outcome.infoHash?.takeIf { it.isNotBlank() } ?: resolvedHash
+                if (deferredHash != null) {
+                    markDeferred(listOf(hashKey(deferredHash, outcome.fileIndex), hashKey(deferredHash, preferredFileIndex ?: -1)))
+                }
+                return@runDeduplicated null
+            }
             if (outcome != null) {
                 val finalHash = outcome.infoHash?.takeIf { it.isNotBlank() } ?: resolvedHash
                 val keys = buildList {
@@ -280,6 +310,7 @@ class AudioTrackProbeRepository(
                 if (eKey in _probes.value) return@forEachIndexed
                 if (hasLocal && uri in unavailableLocalUris.value) return@forEachIndexed
                 if (!hasLocal && eKey in _unavailableKeys.value) return@forEachIndexed
+                if (inDeferredCooldown(listOfNotNull(eKey, infoHash?.let { hashKey(it, file.index) }))) return@forEachIndexed
                 val isPrimary = idx == 0 || file.index == entry.focusedFile
                 val prio = when {
                     hasLocal && isPrimary -> 0
@@ -332,6 +363,10 @@ class AudioTrackProbeRepository(
             val res = block()
             deferred.complete(res)
             res
+        } catch (e: CancellationException) {
+            // Los esperadores reciben null en lugar de quedar colgados; la cancelación se propaga.
+            deferred.complete(null)
+            throw e
         } catch (t: Throwable) {
             deferred.completeExceptionally(t)
             null
@@ -398,7 +433,8 @@ class AudioTrackProbeRepository(
         if (!storeFile.exists()) return emptyMap()
         return runCatching {
             val decoded = json.decodeFromString<PersistedProbeStore>(storeFile.readText())
-            decoded.entries.mapValues { (_, record) ->
+            // Un MP4 sin pistas solo lo escribía la ruta diferida antigua: se descarta para re-sondear una vez.
+            decoded.entries.filterValues { !(it.containerFormat == "MP4" && it.tracks.isEmpty()) }.mapValues { (_, record) ->
                 ContainerProbeResult(
                     containerFormat = record.containerFormat,
                     tracks = record.tracks.map { t ->
@@ -419,6 +455,7 @@ class AudioTrackProbeRepository(
     companion object {
         private const val CACHE_FILE_NAME = "audio_track_probes_v1.json"
         private const val MAX_PERSISTED_ENTRIES = 600
+        private const val DEFERRED_COOLDOWN_MS = 10 * 60_000L
         private val INSPECTABLE_EXT = setOf("mkv", "mka", "webm", "mp4", "m4v", "mov")
 
         fun isInspectableContainerName(fileName: String): Boolean =
@@ -448,7 +485,8 @@ class AudioTrackProbeRepository(
             }
             if (!infoHash.isNullOrBlank()) {
                 if (fileIndex != null) {
-                    map[hashKey(infoHash, fileIndex)]?.let { return it }
+                    // Con índice de archivo no se cae a la clave primaria: podría ser otro episodio del torrent.
+                    return map[hashKey(infoHash, fileIndex)]
                 }
                 map[hashPrimaryKey(infoHash)]?.let { return it }
             }
@@ -557,7 +595,13 @@ internal class EngineMagnetProbeDriver(
             activeId = existingStatus.id
         } else {
             val added = withContext(Dispatchers.IO) {
-                runCatching { engineClient.add(enrichedMagnet, prepare = true) }.getOrNull()
+                try {
+                    engineClient.add(enrichedMagnet, prepare = true)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    null
+                }
             } ?: return MagnetProbeAttempt(failureReason = "Error al abrir torrent")
             activeId = added.id
             if (!wasAlreadyLoaded) {
@@ -615,7 +659,12 @@ internal class EngineMagnetProbeDriver(
                             .getOrNull()
                     }
                     if (probed != null) {
-                        logger("Probe OK hash=$resolvedHash format=${probed.containerFormat} audio=${probed.audioTracks.size} subs=${probed.subtitleTracks.size}")
+                        // Diferido (moov al final): no es éxito; sin reintentos, el repositorio lo descarta sin guardar.
+                        if (probed.isDeferred) {
+                            logger("Probe deferred hash=$resolvedHash name=${targetFile.name}")
+                        } else {
+                            logger("Probe OK hash=$resolvedHash format=${probed.containerFormat} audio=${probed.audioTracks.size} subs=${probed.subtitleTracks.size}")
+                        }
                         return MagnetProbeAttempt(
                             outcome = MagnetProbeOutcome(
                                 infoHash = status.infoHash ?: resolvedHash,

@@ -1,5 +1,6 @@
 package org.cinito.online.cast
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -170,6 +171,10 @@ class GoogleCastClient : CastSessionClient {
             initialSubtitleIndex = validInitialSubIndex,
             subtitleStyle = subtitleStyle,
         )
+        if (initialAudioIndex != null) {
+            // LOAD only carries text track ids; audio ids are known only from the receiver's MEDIA_STATUS.
+            CastLog.w("GCast", "initialAudioIndex=$initialAudioIndex not applied: audio track ids unknown before LOAD")
+        }
         sendJson(SENDER_ID, appTransport, NS_MEDIA, loadPayload)
         onUpdate(
             CastRemoteUpdate(
@@ -287,7 +292,11 @@ class GoogleCastClient : CastSessionClient {
     }
 
     override suspend fun selectAudioTrack(index: Int) {
-        val trackId = remoteAudioTrackIds.getOrNull(index) ?: return
+        val trackId = remoteAudioTrackIds.getOrNull(index)
+        if (trackId == null) {
+            CastLog.w("GCast", "selectAudioTrack($index) failed: ${remoteAudioTrackIds.size} remote audio tracks known")
+            throw IllegalStateException("La pista de audio $index no está disponible en el TV.")
+        }
         activeAudioTrackId = trackId
         lastAudioCommandAtMs = System.currentTimeMillis()
         if (mediaSessionId == null) {
@@ -390,10 +399,16 @@ class GoogleCastClient : CastSessionClient {
 
                 lastRxAtMs = System.currentTimeMillis()
 
-                val frameOk = runCatching {
+                val frameOk = try {
                     val msg = CastProtocolUtils.decodeCastMessage(frameBytes)
                     handleIncomingMessage(msg)
-                }.onFailure { CastLog.w("GCast", "reader frame failed", it) }.isSuccess
+                    true
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    CastLog.w("GCast", "reader frame failed: ${err.javaClass.simpleName}", err)
+                    false
+                }
                 if (!frameOk) break
             }
             val isCurrentSocket = socket === sock
@@ -429,7 +444,7 @@ class GoogleCastClient : CastSessionClient {
         keepAliveJob?.cancel()
         keepAliveJob = scope.launch {
             while (isActive) {
-                runCatching {
+                CastCommandResult.run {
                     sendJson(SENDER_ID, RECEIVER_ID, NS_HEARTBEAT, buildJsonObject {
                         put("type", JsonPrimitive("PING"))
                     })
@@ -464,7 +479,7 @@ class GoogleCastClient : CastSessionClient {
             NS_HEARTBEAT -> {
                 if (type == "PING") {
                     val replyDest = msg.sourceId.ifBlank { RECEIVER_ID }
-                    runCatching {
+                    CastCommandResult.run {
                         sendJson(SENDER_ID, replyDest, NS_HEARTBEAT, buildJsonObject {
                             put("type", JsonPrimitive("PONG"))
                         })
@@ -484,12 +499,23 @@ class GoogleCastClient : CastSessionClient {
                     if (tId != null) {
                         val previousTid = transportId
                         transportId = tId
+                        var connectFailed = false
                         if (tId != previousTid) {
-                            runCatching {
+                            try {
                                 sendJson(SENDER_ID, tId, NS_CONNECTION, buildConnectPayload())
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (err: Throwable) {
+                                // Without CONNECT the transport is not usable: fail the pending connect and clear the id so a later status re-sends CONNECT.
+                                CastLog.w("GCast", "CONNECT to $tId failed: ${err.javaClass.simpleName}", err)
+                                connectFailed = true
+                                transportId = null
+                                transportReady?.completeExceptionally(
+                                    IllegalStateException("No se pudo conectar con el receptor de Cast.", err),
+                                )
                             }
                         }
-                        transportReady?.complete(tId)
+                        if (!connectFailed) transportReady?.complete(tId)
                     } else {
                         transportId = null
                         mediaSessionId = null
@@ -510,8 +536,13 @@ class GoogleCastClient : CastSessionClient {
                 }
                 "LAUNCH_ERROR" -> {
                     val reason = obj["reason"]?.jsonPrimitive?.contentOrNull ?: "LAUNCH_ERROR"
-                    transportReady?.completeExceptionally(
-                        IllegalStateException("No se pudo iniciar Cast receiver ($reason)"),
+                    val launchError = "No se pudo iniciar Cast receiver ($reason)"
+                    transportReady?.completeExceptionally(IllegalStateException(launchError))
+                    statusCallback?.invoke(
+                        CastRemoteUpdate(
+                            status = CastPlaybackStatus.Error,
+                            errorMessage = launchError,
+                        ),
                     )
                 }
             }
@@ -525,7 +556,7 @@ class GoogleCastClient : CastSessionClient {
                     }
                     val hadPendingUpdate = pendingTracksUpdate
                     if (mediaSessionId != null && hadPendingUpdate) {
-                        runCatching { sendActiveTracksUpdate() }
+                        CastCommandResult.run { sendActiveTracksUpdate() }
                     }
 
                     val playerState = first["playerState"]?.jsonPrimitive?.contentOrNull.orEmpty()

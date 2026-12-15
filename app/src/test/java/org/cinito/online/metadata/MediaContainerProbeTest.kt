@@ -7,7 +7,10 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 
 class MediaContainerProbeTest {
-    private class ArrayByteSource(private val data: ByteArray) : ProbeByteSource {
+    private class ArrayByteSource(
+        private val data: ByteArray,
+        override val allowFarSeek: Boolean = true,
+    ) : ProbeByteSource {
         override val length: Long get() = data.size.toLong()
         override fun readAt(offset: Long, buffer: ByteArray, size: Int): Int {
             if (offset < 0 || offset >= data.size) return -1
@@ -77,6 +80,18 @@ class MediaContainerProbeTest {
         assertEquals(1, result?.audioTracks?.size)
         assertEquals(AudioLanguageTag.Latino, result?.audioTracks?.first()?.regionTag)
         assertEquals("es-419", result?.audioTracks?.first()?.bcp47)
+    }
+
+    @Test
+    fun marksMp4WithMoovAfterLargeMdatAsDeferredWhenFarSeekIsDisallowed() {
+        val ftyp = mp4Box("ftyp", "isom\u0000\u0000\u0002\u0000".toByteArray(Charsets.US_ASCII))
+        val mdat = mp4Box("mdat", ByteArray(1024 * 1024 + 4096)) // past MAX_HEADER_PROBE_BYTES
+        val moov = mp4Box("moov", mp4Box("trak", mp4Box("mdia", mp4MdhdBox("spa"))))
+
+        val result = MediaContainerProbe.probe(ArrayByteSource(ftyp + mdat + moov, allowFarSeek = false))
+        assertNotNull(result)
+        assertTrue(result?.isDeferred == true)
+        assertEquals(emptyList<ProbedTrack>(), result?.tracks)
     }
 
     @Test

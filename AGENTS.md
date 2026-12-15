@@ -62,7 +62,7 @@ node --check webos-receiver/assets/webos_receiver/player.js
 
 3. **LG webOS & DLNA (`DlnaCastClient.kt`, `WebOsCastClient.kt`, `WebOsSsapClient.kt`)**
    - LG UPnP DMR (`LG WebOSTV DMRplus`) blocks on `SetAVTransportURI` / `Play` while opening MKV streams over torrent (`> 8s`): keep `longSoapHttp` (`25s` readTimeout) for `SetAVTransportURI`/`Play`/`Stop`/`Seek` and `8s` for polling.
-   - Always send `Stop` before `SetAVTransportURI` and retry on UPnP `701` (`Transition not available`, common when TV is in `LG_TRANSITIONING`); close `com.webos.app.browser` via SSAP before switching to DLNA.
+   - Always send `Stop` before `SetAVTransportURI` and retry on UPnP `701` (`Transition not available`, common when TV is in `LG_TRANSITIONING`); close `com.webos.app.browser` via SSAP before switching to DLNA when the browser receiver is active (`activeModeResolved == Browser`) or DLNA is forced (`WebOsCastMode.Dlna`).
    - LG `RenderingControl:1` exposes `X_GetSubtitle` and `X_SetSubtitle` (`ON`/`OFF`). Use it for live subtitle toggling in DLNA without restarting playback, and gracefully disable on SOAP `401`/`501` for non-LG renderers.
    - `WebOsSsapClient` invokes `onDisconnected` on unexpected `onFailure`/`onClosed` and aborts `ws://3000` fallback if `wss://3001` explicitly rejects pairing.
 
@@ -79,7 +79,18 @@ node --check webos-receiver/assets/webos_receiver/player.js
 
 6. **UI Rules**
    - Top bars (`GalleryLibraryScreen`, `DiscoverScreen`, `SearchScreen`) must pass `compact = true` to `CastTopBarActionButton` and enforce `maxLines = 1` + `softWrap = false` on titles.
-   - `CastRemoteOverlay` uses an opaque background (`0xFF0B0D12`), consumes pointer events at its root, guards `scrubbingVol` against scroll-cancel, disables timeline scrubbing when `durationMs <= 0L`, and disables fake audio switches unless `audioControlCapability == NativeSwitch`.
+   - `CastRemoteOverlay` must call every `remember`/`LaunchedEffect` before its early `?: return` on `connectedDevice`, so Compose slot order stays stable when the TV disconnects. Failed remote commands surface through `CastSessionState.commandNotice` (auto-clearing, rendered by the overlay), never through `errorMessage`, which polls clear as soon as the TV reports Playing.
+
+7. **Error Handling & Cancellation (Do Not Regress)**
+   - Never wrap a suspending call in `runCatching` (or `catch (Throwable)`) without re-throwing `CancellationException`; use `CastCommandResult.run`/`stopQuietly` in `CastManager`. A swallowed cancellation lets a superseded job rewrite the session after the user disconnected.
+   - `DlnaCastClient.soapAction` is cancellable (`Call.cancel()` on coroutine cancellation) and its poll loop survives a failing cycle; keep the per-cycle `try/catch`. `WebOsSsapClient` must answer a TV close frame in `onClosing`, or `onClosed` (pending-request failure, `onDisconnected`) never fires.
+   - Persisting progress (`onProgressBookmark`) is best-effort via `CastManager.saveBookmark`: it runs during teardown and on protocol-client threads, so it must never throw.
+   - TV-reported values that contradict a just-issued seek/mute are ignored for `1500ms`, and volume for `5000ms` (`CastManager`, `OPTIMISTIC_VOLUME_WINDOW_MS`; must exceed the 4.5 s SSAP poll). With SSAP connected, DLNA `GetVolume`/mute from LG are dropped (`WebOsCastClient`), because LG's RenderingControl returns stale values.
+   - Remote-control volume and timeline use the drafts in `ui/player/remote` (`CastVolumeDraft`, `CastScrubDraft`): while dragging, TV polls do not move the thumb. Do not add timeout resets; the draft resets on release or on a new source.
+
+8. **Verifying Cast Without a TV or Emulator**
+   - `DlnaCastClientFaultTest`, `WebOsSsapClientFaultTest` (MockWebServer WebSocket), `CastMediaServerRelayFaultTest` and `CastManagerCommandsTest` (scripted `CastSessionClient`, injected clock) inject outages, hangs, rejections and cancellation in the JVM. Prefer extending these over manual TV runs; the test seams are `allowLoopbackForTest` and `pollIntervalMs`/`nowMs` constructor parameters.
+   - They do not replace a real TV for codec/DLNA-quirk behaviour, pairing prompts on-screen, or Compose rendering.
 
 ---
 

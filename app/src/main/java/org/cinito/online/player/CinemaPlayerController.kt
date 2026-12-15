@@ -252,8 +252,12 @@ class CinemaPlayerController(
     }
 
     fun seekTo(positionMs: Long) {
-        val exo = player ?: return
+        val exo = player ?: run {
+            android.util.Log.w("PlayerGesture", "seekTo ignored: no player target=$positionMs")
+            return
+        }
         val clamped = if (exo.duration > 0L) positionMs.coerceIn(0L, exo.duration) else positionMs.coerceAtLeast(0L)
+        android.util.Log.i("PlayerGesture", "seekTo target=$positionMs clamped=$clamped exoDur=${exo.duration} exoPos=${exo.currentPosition}")
         exo.seekTo(clamped)
         _state.update { it.copy(positionMs = clamped, isEnded = false) }
     }
@@ -500,14 +504,10 @@ class CinemaPlayerController(
                     for (ti in 0 until group.length) {
                         if (!group.isTrackSupported(ti)) continue
                         val format = group.getTrackFormat(ti)
-                        val langName = TrackLanguageFormatter.formatLanguage(format.language)
-                        val titlePart = format.label?.takeIf {
-                            it.isNotBlank() && !it.equals(langName, ignoreCase = true)
-                        }
                         val codec = TrackLanguageFormatter.formatAudioCodec(format.sampleMimeType, format.codecs)
                         val channels = TrackLanguageFormatter.formatChannels(format.channelCount)
                         val kbps = format.bitrate.takeIf { it > 0 }?.div(1000)
-                        val baseLabel = listOfNotNull(langName, titlePart).joinToString(" — ")
+                        val baseLabel = TrackLabels.playerAudioLabel(format.language, format.label)
                         audioList += AudioTrackOption(
                             id = "aud:$gi:$ti",
                             groupIndex = gi,
@@ -530,15 +530,8 @@ class CinemaPlayerController(
                             fmtId.startsWith("sidecar_") || sidecarUris.any { it in fmtId } -> SubtitleSource.TorrentSidecar
                             else -> SubtitleSource.Embedded
                         }
-                        val langName = TrackLanguageFormatter.formatLanguage(format.language)
                         val label = format.label?.takeIf { it.isNotBlank() }
-                        val display = when {
-                            label != null && !label.equals(langName, ignoreCase = true) && format.language != null ->
-                                "$langName — $label"
-                            label != null -> label
-                            format.language != null -> langName
-                            else -> "Subtítulo ${subList.size + 1}"
-                        }
+                        val display = TrackLabels.playerSubtitleLabel(format.language, label, subList.size)
                         subList += SubtitleTrackOption(
                             id = "sub:$gi:$ti",
                             source = source,

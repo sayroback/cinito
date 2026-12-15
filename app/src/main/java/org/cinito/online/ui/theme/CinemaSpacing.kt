@@ -23,6 +23,7 @@ object CinemaSizes {
     val posterRow = 108.dp; val posterGridMin = 100.dp
     val backdropMaxWidth = 320.dp; const val backdropFraction = 0.8f
     val timelineTimeMinWidth = 52.dp
+    val transportPrimary = 56.dp
 }
 
 object CinemaRadius {

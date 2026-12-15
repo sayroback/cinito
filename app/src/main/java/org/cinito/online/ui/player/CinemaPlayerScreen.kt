@@ -547,12 +547,14 @@ fun CinemaPlayerScreen(
                                                     height = size.height.toFloat(),
                                                     edgeGuardPx = edgeGuardPx,
                                                 )
+                                            android.util.Log.i("PlayerGesture", "surface dragStart x=${startOffset.x} y=${startOffset.y} w=${size.width} h=${size.height} rejected=$dragRejected boost=${latestState.isTempSpeedBoost} pos=${latestState.positionMs} dur=${latestState.durationMs}")
                                             if (dragRejected) return@detectDragGestures
                                             initialDragSeekMs = latestState.positionMs
                                             volumeFraction = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVolume.toFloat()
                                             brightnessFraction = activity?.window?.attributes?.screenBrightness?.takeIf { it in 0f..1f } ?: brightnessFraction
                                         },
                                         onDragEnd = {
+                                            android.util.Log.i("PlayerGesture", "surface dragEnd mode=$dragMode rejected=$dragRejected scrubbing=$isScrubbing target=$scrubPositionMs")
                                             if (!dragRejected && dragMode == "seek" && isScrubbing) {
                                                 controller.seekTo(scrubPositionMs)
                                             }
@@ -578,6 +580,7 @@ fun CinemaPlayerScreen(
                                                 }
                                             }
                                             gestureDragging = true
+                                            android.util.Log.d("PlayerGesture", "surface drag mode=$dragMode dx=${dragAmount.x} dy=${dragAmount.y}")
                                             when (dragMode) {
                                                 "seek" -> if (latestState.durationMs > 0L && size.width > 0) {
                                                     dragOffsetAccum += dragAmount.x
@@ -943,7 +946,6 @@ fun CinemaPlayerScreen(
                 onOpenCastDevices = { activeSheet = PlayerSheet.Cast },
                 onTogglePlayPause = onCastTogglePlayPause,
                 onSeekTo = onCastSeekTo,
-                onSeekBy = { delta -> onCastSeekTo((castState.positionMs + delta).coerceAtLeast(0L)) },
                 onVolumeChange = onCastVolume,
                 onToggleMute = onCastToggleMute,
                 onSelectAudio = onCastSelectAudio,

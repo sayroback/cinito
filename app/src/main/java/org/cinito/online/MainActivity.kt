@@ -107,11 +107,11 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
-import org.cinito.online.cast.CastAudioTrack
 import org.cinito.online.cast.CastDevice
 import org.cinito.online.cast.CastMediaSource
 import org.cinito.online.cast.CastRoutingHelper
 import org.cinito.online.cast.CastSessionState
+import org.cinito.online.cast.TrackCatalog
 import org.cinito.online.cast.WebOsCastMode
 import org.cinito.online.metadata.AudioTrackProbeRepository
 import org.cinito.online.metadata.EnginePreviewByteSource
@@ -245,7 +245,12 @@ class CineViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     val future = previewProbeExecutor.submit {
                         val probed = try {
-                            if (source.isOpen) MediaContainerProbe.probe(source) else null
+                            if (source.isOpen) {
+                                // Diferido = desconocido: no debe penalizar el ítem como "no faststart".
+                                MediaContainerProbe.probe(source)?.takeUnless { it.isDeferred }
+                            } else {
+                                null
+                            }
                         } finally {
                             closeSource()
                         }
@@ -993,6 +998,20 @@ class MainActivity : ComponentActivity() {
                     val entryNow = playbackNow?.let { findMatchingEntry(session.ui.value.library, it) }
                     vm.castPlaylistIndex(nextIdx, entryNow, app.appSettings.preferences.value.subtitleStyle)
                 }
+            }
+            LaunchedEffect(app.castManager) {
+                // Phone tracks can arrive after castMedia ran; CastManager fills only the lists the TV left empty.
+                vm.playerController.state
+                    .map { st -> Triple(st.mediaUri, st.audioTracks, st.subtitleTracks) }
+                    .distinctUntilChanged()
+                    .collect { (mediaUri, audio, subs) ->
+                        app.castManager.updateTrackCatalog(
+                            sourceUri = mediaUri,
+                            audioTracks = TrackCatalog.phoneAudioTracks(audio),
+                            preferredAudioIndex = TrackCatalog.phoneSelectedAudioIndex(audio),
+                            embeddedSubtitleLabels = TrackCatalog.phoneEmbeddedSubtitleLabels(subs),
+                        )
+                    }
             }
 
             CiniToTheme {
@@ -1903,7 +1922,6 @@ class MainActivity : ComponentActivity() {
                         onOpenCastDevices = { showGlobalCastDevices = true },
                         onTogglePlayPause = app.castManager::togglePlayPause,
                         onSeekTo = app.castManager::seekTo,
-                        onSeekBy = { delta -> app.castManager.seekTo((castState.positionMs + delta).coerceAtLeast(0L)) },
                         onVolumeChange = app.castManager::setVolume,
                         onToggleMute = app.castManager::setMuted,
                         onSelectAudio = app.castManager::selectAudioIndex,
@@ -2429,27 +2447,38 @@ private fun buildCastMediaForPlayback(
     val localSubs = if (samePlayerMedia) playerState.localSubtitles else emptyList()
     val combinedSubtitles = (sidecarSubtitles + localSubs).distinctBy { it.uri }
 
+    val parsedSource = runCatching { Uri.parse(sourceUri) }.getOrNull()
+    val isPlaybackProviderStream = parsedSource?.scheme == "content" &&
+        parsedSource.authority == "${BuildConfig.APPLICATION_ID}.playback"
+    val torrentFileIdx = Regex("""/torrent/[^/]+/file/(\d+)(?:\?.*)?$""")
+        .find(sourceUri)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        ?: CastRoutingHelper.extractFileIndexFromStreamUri(sourceUri)
+    val castInfoHash = entry?.let { AudioTrackProbeRepository.extractEntryInfoHash(it) }
+
     val probedAudio = CastRoutingHelper.resolveAudioTracks(
         probeRepo = probeRepo,
         entry = entry,
         sourceUri = sourceUri,
+        infoHashHint = castInfoHash,
+        fileIndexHint = torrentFileIdx,
     )
-    val (audioTracks, explicitAudioIndex) = if (probedAudio.isNotEmpty()) {
-        probedAudio to null
-    } else if (samePlayerMedia && playerState.audioTracks.isNotEmpty()) {
-        val fallbackTracks = playerState.audioTracks.mapIndexed { idx, opt ->
-            CastAudioTrack(
-                index = idx,
-                name = opt.displayLabel,
-                language = opt.languageCode,
-                codec = opt.codec,
-            )
-        }
-        val selectedIdx = playerState.audioTracks.indexOfFirst { it.isSelected }.takeIf { it >= 0 }
-        fallbackTracks to selectedIdx
-    } else {
-        emptyList<CastAudioTrack>() to null
-    }
+    val probedEmbeddedLabels = CastRoutingHelper.resolveEmbeddedSubtitleLabels(
+        probeRepo = probeRepo,
+        entry = entry,
+        sourceUri = sourceUri,
+        infoHashHint = castInfoHash,
+        fileIndexHint = torrentFileIdx,
+    )
+    val resolvedTracks = TrackCatalog.resolve(
+        probeAudio = probedAudio,
+        phoneAudio = TrackCatalog.phoneAudioTracks(playerState.audioTracks),
+        phoneSelectedAudioIndex = TrackCatalog.phoneSelectedAudioIndex(playerState.audioTracks),
+        probeEmbeddedSubtitleLabels = probedEmbeddedLabels,
+        phoneEmbeddedSubtitleLabels = TrackCatalog.phoneEmbeddedSubtitleLabels(playerState.subtitleTracks),
+        samePlayerMedia = samePlayerMedia,
+    )
+    val audioTracks = resolvedTracks.audioTracks
+    val explicitAudioIndex = resolvedTracks.preferredAudioIndex
 
     val (initialSubtitleIndex, preserveInitialSubtitle) = when {
         sameCastMedia -> castSnapshot.activeSubtitleIndex to true
@@ -2481,32 +2510,16 @@ private fun buildCastMediaForPlayback(
         else -> null to false
     }
 
-    val embeddedSubtitleLabels = CastRoutingHelper.resolveEmbeddedSubtitleLabels(
-        probeRepo = probeRepo,
-        entry = entry,
-        sourceUri = sourceUri,
-    ).ifEmpty {
-        if (samePlayerMedia) {
-            playerState.subtitleTracks
-                .filter { it.source == SubtitleSource.Embedded }
-                .map { it.displayLabel }
-        } else {
-            emptyList()
-        }
-    }
+    val embeddedSubtitleLabels = resolvedTracks.embeddedSubtitleLabels
 
     val embeddedSubtitles = CastRoutingHelper.resolveEmbeddedSubtitles(
         probeRepo = probeRepo,
         entry = entry,
         sourceUri = sourceUri,
+        infoHashHint = castInfoHash,
+        fileIndexHint = torrentFileIdx,
     )
 
-    val parsedSource = runCatching { Uri.parse(sourceUri) }.getOrNull()
-    val isPlaybackProviderStream = parsedSource?.scheme == "content" &&
-        parsedSource.authority == "${BuildConfig.APPLICATION_ID}.playback"
-    val torrentFileIdx = Regex("""/torrent/[^/]+/file/(\d+)(?:\?.*)?$""")
-        .find(sourceUri)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        ?: CastRoutingHelper.extractFileIndexFromStreamUri(sourceUri)
     val matchedFile = entry?.files?.firstOrNull { file ->
         file.uri == sourceUri ||
             PlaybackProvider.uriFor(entry, file).toString() == bookmarkUri ||

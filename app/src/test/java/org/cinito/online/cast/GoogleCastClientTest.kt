@@ -18,6 +18,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.OutputStream
 
 class GoogleCastClientTest {
     private val json = Json { ignoreUnknownKeys = true }
@@ -127,6 +129,61 @@ class GoogleCastClientTest {
         assertTrue(readyErr.isCompleted)
         assertTrue(readyErr.isCancelled || readyErr.getCompletionExceptionOrNull() != null)
         assertTrue(readyErr.getCompletionExceptionOrNull()?.message?.contains("NOT_ALLOWED") == true)
+    }
+
+    @Test
+    fun failedConnectDoesNotMarkTransportReady() = runBlocking {
+        val client = GoogleCastClient()
+        val ready = CompletableDeferred<String>()
+        val broken = object : OutputStream() {
+            override fun write(b: Int) {
+                throw IOException("socket gone")
+            }
+        }
+        client.installTestTransportForUnitTest(broken, ready)
+
+        client.handleIncomingMessage(
+            CastWireMessage(
+                sourceId = "receiver-0",
+                destinationId = "sender-0",
+                namespace = "urn:x-cast:com.google.cast.receiver",
+                payloadUtf8 = """
+                    {
+                      "type": "RECEIVER_STATUS",
+                      "status": {
+                        "applications": [
+                          {"appId": "CC1AD845", "transportId": "media-tid-99"}
+                        ]
+                      }
+                    }
+                """.trimIndent(),
+            ),
+        )
+
+        assertTrue(ready.isCompleted)
+        assertNotNull(ready.getCompletionExceptionOrNull())
+        assertNull(client.currentTransportIdForUnitTest())
+    }
+
+    @Test
+    fun launchErrorNotifiesStatusCallback() = runBlocking {
+        val client = GoogleCastClient()
+        val updates = mutableListOf<CastRemoteUpdate>()
+        client.installTestTransportForUnitTest(ByteArrayOutputStream(), CompletableDeferred(), onUpdate = { updates += it })
+
+        client.handleIncomingMessage(
+            CastWireMessage(
+                sourceId = "receiver-0",
+                destinationId = "sender-0",
+                namespace = "urn:x-cast:com.google.cast.receiver",
+                payloadUtf8 = """{"type":"LAUNCH_ERROR","reason":"NOT_ALLOWED"}""",
+            ),
+        )
+
+        val error = updates.singleOrNull()
+        assertNotNull(error)
+        assertEquals(CastPlaybackStatus.Error, error!!.status)
+        assertTrue(error.errorMessage?.contains("NOT_ALLOWED") == true)
     }
 
     @Test
