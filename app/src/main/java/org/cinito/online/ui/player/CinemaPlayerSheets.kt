@@ -54,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.cinito.online.player.AudioTrackOption
+import org.cinito.online.player.EpisodeFileResolver
 import org.cinito.online.player.CinemaPlayerState
 import org.cinito.online.player.CinemaPlayerUiLogic
 import org.cinito.online.player.PlayerAspectMode
@@ -471,9 +472,9 @@ fun EpisodeListSheet(
             val presentation = remember(item.name, idx, showRawFilenames) {
                 CinemaPlayerUiLogic.formatEpisodeRow(item.name, idx, showRawFilename = showRawFilenames)
             }
-            val canonicalBookmarkUri = bookmarkUris[item.uri] ?: item.uri
-            val matchedFile = activeEntry?.files?.find { PlaybackProvider.uriFor(activeEntry, it).toString() == canonicalBookmarkUri }
-                ?: activeEntry?.files?.find { it.name == item.name }
+            val matchedFile = remember(activeEntry, item, bookmarkUris) {
+                EpisodeFileResolver.findFile(activeEntry, item, bookmarkUris)
+            }
             val progressFrac = if (matchedFile != null && matchedFile.playbackDurationMs > 0L) {
                 (matchedFile.playbackPositionMs.toFloat() / matchedFile.playbackDurationMs.toFloat()).coerceIn(0f, 1f)
             } else {

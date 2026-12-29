@@ -431,7 +431,11 @@ class CinemaPlayerController(
                     val now = System.currentTimeMillis()
                     if (exo.isPlaying && dur > 0L && now - lastBookmarkPersistAtMs >= 3_000L && currentUriNonEmpty()) {
                         lastBookmarkPersistAtMs = now
-                        onProgressBookmark(_state.value.mediaUri, pos, dur)
+                        PlaybackBookmarkRecorder.recordBestEffort(
+                            onError = { err -> android.util.Log.w("CinemaPlayer", "bookmark save failed pos=$pos dur=$dur", err) },
+                        ) {
+                            onProgressBookmark(_state.value.mediaUri, pos, dur)
+                        }
                     }
                 }
                 delay(250L)
@@ -446,7 +450,12 @@ class CinemaPlayerController(
         val uri = _state.value.mediaUri
         val dur = exo.duration.coerceAtLeast(0L)
         if (uri.isBlank() || dur <= 0L) return
-        onProgressBookmark(uri, exo.currentPosition.coerceAtLeast(0L), dur)
+        val pos = exo.currentPosition.coerceAtLeast(0L)
+        PlaybackBookmarkRecorder.recordBestEffort(
+            onError = { err -> android.util.Log.w("CinemaPlayer", "persistProgressNow failed pos=$pos dur=$dur", err) },
+        ) {
+            onProgressBookmark(uri, pos, dur)
+        }
     }
 
     private fun buildMediaItem(
@@ -588,6 +597,7 @@ class CinemaPlayerController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            android.util.Log.e("CinemaPlayer", "onPlayerError code=${error.errorCodeName}", error)
             _state.update {
                 it.copy(
                     isBuffering = false,

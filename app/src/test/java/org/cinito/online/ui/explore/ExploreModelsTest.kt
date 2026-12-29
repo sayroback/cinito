@@ -14,6 +14,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import webtor.app.DownloadEntry
+import webtor.app.LibraryMediaRef
+import webtor.app.SavedTitle
 import webtor.app.SavedFile
 
 class ExploreModelsTest {
@@ -79,19 +81,38 @@ class ExploreModelsTest {
         assertEquals(listOf("tt3"), seriesOnly.map { it.id })
     }
 
+    private val dunHash = "0123456789abcdef0123456789abcdef01234567"
+
+    private fun dunEntry(complete: Boolean = true, directPlay: Boolean = false, mediaId: String? = "tt15239678") = DownloadEntry(
+        key = dunHash,
+        title = "Dune.Part.Two.2024.1080p.WEB-DL.Latino",
+        source = "magnet:?xt=urn:btih:$dunHash",
+        metadata = "",
+        engineId = null,
+        destination = "Direct Play",
+        files = listOf(
+            SavedFile(
+                0, "Dune.Part.Two.2024.mkv", "Dune.Part.Two.2024.mkv", 2_000_000L,
+                progress = if (complete) 1.0 else 0.4,
+                verifiedBytes = if (complete) 2_000_000L else 800_000L,
+            ),
+        ),
+        selected = setOf(0),
+        directPlay = directPlay,
+        media = mediaId?.let { LibraryMediaRef(it, "movie", "Duna: Parte Dos", 2024, null, null, null) },
+    )
+
+    private fun hashResult(hash: String = dunHash) = SearchUtils.makeResult(
+        providerId = "yts",
+        providerName = "YTS",
+        title = "Different Display Title",
+        magnetUri = SearchUtils.buildMagnet(hash, "Different"),
+        seeders = 20,
+    )
+
     @Test
-    fun findMatchingLibraryEntryMatchesByHashOrNormalizedTitleAndYear() {
-        val hash = "0123456789abcdef0123456789abcdef01234567"
-        val entry = DownloadEntry(
-            key = hash,
-            title = "Dune.Part.Two.2024.1080p.WEB-DL.Latino",
-            source = "magnet:?xt=urn:btih:$hash",
-            metadata = "",
-            engineId = null,
-            destination = "Direct Play",
-            files = listOf(SavedFile(0, "Dune.Part.Two.2024.mkv", "Dune.Part.Two.2024.mkv", 2_000_000L)),
-            selected = setOf(0),
-        )
+    fun findMatchingLibraryEntryMatchesByHashOrMediaIdNeverByTitleAndYear() {
+        val entry = dunEntry()
         val movie = MediaMetadata(
             id = "tt15239678",
             type = "movie",
@@ -101,32 +122,27 @@ class ExploreModelsTest {
         )
 
         assertNotNull(findMatchingLibraryEntry(movie, listOf(entry)))
-        assertNull(findMatchingLibraryEntry(movie.copy(year = 2021), listOf(entry)))
-
-        val hashResult = SearchUtils.makeResult(
-            providerId = "yts",
-            providerName = "YTS",
-            title = "Different Display Title",
-            magnetUri = SearchUtils.buildMagnet(hash, "Different"),
-            seeders = 20,
-        )
-        assertTrue(isResultInLibrary(hashResult, listOf(entry)))
+        // Same title and year, different catalog id: a remake or homonym must not match.
+        assertNull(findMatchingLibraryEntry(movie.copy(id = "tt0000001"), listOf(entry)))
+        // No catalog identity on the entry: title and year are not evidence.
+        assertNull(findMatchingLibraryEntry(movie, listOf(dunEntry(mediaId = null))))
         assertNotNull(
             findMatchingLibraryEntry(
                 MediaMetadata("tt99", "movie", "Unrelated Title"),
                 listOf(entry),
-                listOf(hashResult),
+                listOf(hashResult()),
             ),
         )
-        assertFalse(
-            isResultInLibrary(
-                hashResult.copy(
-                    infoHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    magnetUri = SearchUtils.buildMagnet("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "Other"),
-                ),
-                listOf(entry),
-            ),
-        )
+    }
+
+    @Test
+    fun resultBadgeMeansVerifiedCompleteDownloadOfThatTorrent() {
+        assertTrue(isResultInLibrary(hashResult(), listOf(dunEntry())))
+        assertFalse(isResultInLibrary(hashResult("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), listOf(dunEntry())))
+        // Transfer in progress, Direct Play sample, or row being removed: no ⬇ badge.
+        assertFalse(isResultInLibrary(hashResult(), listOf(dunEntry(complete = false))))
+        assertFalse(isResultInLibrary(hashResult(), listOf(dunEntry(directPlay = true))))
+        assertFalse(isResultInLibrary(hashResult(), listOf(dunEntry().copy(isDeleting = true))))
     }
 
     @Test
@@ -167,16 +183,19 @@ class ExploreModelsTest {
     }
 
     @Test
-    fun catalogLibraryIndexMatchesNormalizedTitleAndRespectsYear() {
+    fun catalogLibraryIndexComparesSavedTitlesByMediaIdNotByTitle() {
         val index = buildCatalogLibraryIndex(
             listOf(
-                "Dune.Part.Two.2024.1080p.WEB-DL.Latino",
-                "Breaking.Bad.S01E01.720p",
+                SavedTitle("tt15239678", "tt15239678", "movie", "Duna: Parte Dos", 2024, null, 1L),
+                SavedTitle("bt:abcdef", null, null, "Breaking.Bad.S01E01.720p", null, null, 2L),
             ),
         )
-        assertTrue(index.contains(MediaMetadata("tt1", "movie", "Duna: Parte Dos", originalTitle = "Dune: Part Two", year = 2024)))
-        assertFalse(index.contains(MediaMetadata("tt1", "movie", "Duna", originalTitle = "Dune: Part Two", year = 2021)))
-        assertTrue(index.contains(MediaMetadata("tt2", "series", "Breaking Bad", year = 2008)))
+        assertTrue(index.contains(MediaMetadata("tt15239678", "movie", "Cualquier otro nombre")))
+        // Same title and year, different id: not marked.
+        assertFalse(index.contains(MediaMetadata("tt0000001", "movie", "Duna: Parte Dos", year = 2024)))
+        // A torrent-only key never matches a catalog id, and a download alone adds nothing.
+        assertFalse(index.contains(MediaMetadata("bt:abcdef", "series", "Breaking Bad", year = 2008)))
+        assertFalse(buildCatalogLibraryIndex(emptyList()).contains(MediaMetadata("tt1", "movie", "X")))
     }
 
     @Test

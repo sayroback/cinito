@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material3.Button
@@ -98,6 +99,8 @@ import org.cinito.online.ui.theme.CinemaSizes
 import org.cinito.online.ui.theme.CinemaSpacing
 import org.cinito.online.ui.theme.tabular
 import webtor.app.DownloadEntry
+import webtor.app.PrimaryAction
+import webtor.app.PrimaryKind
 import webtor.app.SavedFile
 import webtor.app.WebtorApp
 import webtor.app.formatBytes
@@ -120,6 +123,10 @@ fun MediaDetailsScreen(
     isInMyList: Boolean = false,
     onToggleMyList: (() -> Unit)? = null,
     onFindSource: (() -> Unit)? = null,
+    /** v2: destination of the main button, from `PrimaryActionResolver` (null keeps the v1 labels). */
+    primaryAction: PrimaryAction? = null,
+    /** Plays the pinned / last version over the internet when the entry has no file on the phone. */
+    onPlayOnline: (() -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
 
@@ -369,12 +376,24 @@ fun MediaDetailsScreen(
                             stringResource(R.string.detail_play)
                     }
 
+                    // Never `enabled = false` (R-A11Y): if the file cannot be played the tap opens the file list
+                    // so the user can repair it, and the button stays focusable with full contrast.
+                    val primaryClick = {
+                        if (canPlayPrimary) onPlayFile(card.entry, primaryFile, false) else onOpenFiles(card.entry)
+                    }
                     Button(
-                        onClick = { onPlayFile(card.entry, primaryFile, false) },
-                        enabled = canPlayPrimary,
+                        onClick = primaryClick,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = CinemaSizes.buttonPrimary),
+                            .heightIn(min = CinemaSizes.buttonPrimary)
+                            .semantics {
+                                if (primaryAction != null) {
+                                    onClick(label = primaryAction.onClickLabel) {
+                                        primaryClick()
+                                        true
+                                    }
+                                }
+                            },
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null)
                         Spacer(Modifier.width(CinemaSpacing.xs))
@@ -399,6 +418,27 @@ fun MediaDetailsScreen(
                             modifier = Modifier.align(Alignment.CenterHorizontally),
                         )
                     }
+                } else if (
+                    primaryAction != null &&
+                    (primaryAction.kind == PrimaryKind.PlayPinned || primaryAction.kind == PrimaryKind.PlayLast) &&
+                    onPlayOnline != null
+                ) {
+                    Button(
+                        onClick = onPlayOnline,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = CinemaSizes.buttonPrimary)
+                            .semantics {
+                                onClick(label = primaryAction.onClickLabel) {
+                                    onPlayOnline()
+                                    true
+                                }
+                            },
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null)
+                        Spacer(Modifier.width(CinemaSpacing.xs))
+                        Text(primaryAction.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 } else if (onFindSource != null) {
                     val findSourceSemanticsLabel = stringResource(R.string.a11y_find_sources_for, card.displayTitle)
                     Button(
@@ -413,7 +453,7 @@ fun MediaDetailsScreen(
                                 }
                             },
                     ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null)
+                        Icon(Icons.Default.Search, contentDescription = null)
                         Spacer(Modifier.width(CinemaSpacing.xs))
                         Text(
                             text = stringResource(R.string.detail_find_source),

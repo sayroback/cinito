@@ -38,7 +38,7 @@ interface SsapKeyStore {
 }
 
 class SharedPrefsSsapKeyStore(context: Context) : SsapKeyStore {
-    private val secretStorage = org.cinito.online.search.KeystoreSecretStorage(context.applicationContext)
+    private val secretStorage = org.cinito.online.security.KeystoreSecretStorage(context.applicationContext)
     private val legacyPrefs = context.applicationContext.getSharedPreferences("cinito_webos_ssap", Context.MODE_PRIVATE)
 
     override fun getKey(deviceKey: String): String? {
@@ -97,7 +97,7 @@ class WebOsSsapClient(
         val sslCtx = SSLContext.getInstance("TLS").apply {
             init(null, arrayOf(trustLocalTv), SecureRandom())
         }
-        OkHttpClient.Builder()
+        CastHttpClients.sharedBase.newBuilder()
             .connectTimeout(4, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS)
             .pingInterval(25, TimeUnit.SECONDS)
@@ -297,10 +297,11 @@ class WebOsSsapClient(
     suspend fun getVolumeAndMute(): Pair<Float?, Boolean?> {
         val env = request("ssap://audio/getVolume") ?: request("ssap://audio/getStatus") ?: return null to null
         val p = env.payload ?: return null to null
-        val volInt = p["volume"]?.jsonPrimitive?.intOrNull
-            ?: p["volumeStatus"]?.jsonObject?.get("volume")?.jsonPrimitive?.intOrNull
-        val muted = p["muted"]?.jsonPrimitive?.booleanOrNull
-            ?: p["volumeStatus"]?.jsonObject?.get("muteStatus")?.jsonPrimitive?.booleanOrNull
+        val volStatus = p["volumeStatus"] as? JsonObject
+        val volInt = (p["volume"] as? JsonPrimitive)?.intOrNull
+            ?: (volStatus?.get("volume") as? JsonPrimitive)?.intOrNull
+        val muted = (p["muted"] as? JsonPrimitive)?.booleanOrNull
+            ?: (volStatus?.get("muteStatus") as? JsonPrimitive)?.booleanOrNull
         return volInt?.let { (it / 100f).coerceIn(0f, 1f) } to muted
     }
 

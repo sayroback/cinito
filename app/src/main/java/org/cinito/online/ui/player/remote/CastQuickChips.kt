@@ -90,7 +90,7 @@ internal fun CastQuickChips(
             onClick = onOpenSubtitles,
         )
 
-        if (castState.hasSsapControl) {
+        if (castState.capabilities.supportsRemoteDpad) {
             CastQuickChip(
                 icon = Icons.Default.Gamepad,
                 label = stringResource(R.string.cast_chip_control),

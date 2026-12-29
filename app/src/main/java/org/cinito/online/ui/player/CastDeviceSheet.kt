@@ -6,8 +6,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,21 +25,15 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lan
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -50,7 +42,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -62,8 +53,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -71,18 +64,24 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import org.cinito.online.cast.CastAudioControlCapability
-import org.cinito.online.cast.CastCapabilityPolicy
-import org.cinito.online.cast.CastDevice
+import org.cinito.online.R
 import org.cinito.online.cast.CastPlaybackStatus
 import org.cinito.online.cast.CastProtocol
 import org.cinito.online.cast.CastSessionState
-import org.cinito.online.cast.CastSubtitleControlCapability
-import org.cinito.online.cast.CastSubtitleKind
 import org.cinito.online.cast.CastVendor
-import org.cinito.online.cast.WebOsCastMode
+import org.cinito.online.settings.SubtitleStyleConfig
+import org.cinito.online.ui.player.remote.CastAudioTrackSection
+import org.cinito.online.ui.player.remote.CastCommandNoticeText
+import org.cinito.online.ui.player.remote.CastPairingBanner
+import org.cinito.online.ui.player.remote.CastPlayPauseIconButton
+import org.cinito.online.ui.player.remote.CastSessionActionButtons
+import org.cinito.online.ui.player.remote.CastSubtitleControlSection
+import org.cinito.online.ui.player.remote.CastTrackLayout
+import org.cinito.online.ui.player.remote.CastUiActions
 import org.cinito.online.ui.player.remote.CastVolumeControl
+import org.cinito.online.ui.player.remote.CastWebOsModeSelector
 import org.cinito.online.ui.theme.CinemaColors
+import org.cinito.online.ui.theme.CinemaRadius
 import org.cinito.online.ui.theme.CinemaSizes
 import org.cinito.online.ui.theme.CinemaSpacing
 import org.cinito.online.ui.theme.tabular
@@ -98,6 +97,7 @@ fun CastTopBarActionButton(
 ) {
     if (castState.isConnected) {
         val devName = castState.connectedDevice?.name ?: "TV"
+        val connectedDesc = stringResource(R.string.cast_connected_to, devName)
         val tint = if (castState.hasActiveMedia) CinemaColors.Secondary else CinemaColors.PrimarySoft
         if (compact && !overHeroScrim) {
             Box(
@@ -115,7 +115,7 @@ fun CastTopBarActionButton(
                 ) {
                     Icon(
                         imageVector = Icons.Default.CastConnected,
-                        contentDescription = "Conectado a $devName",
+                        contentDescription = connectedDesc,
                         tint = tint,
                         modifier = Modifier.padding(10.dp).size(18.dp),
                     )
@@ -141,7 +141,7 @@ fun CastTopBarActionButton(
                     ) {
                         Icon(
                             imageVector = Icons.Default.CastConnected,
-                            contentDescription = "Conectado a $devName",
+                            contentDescription = connectedDesc,
                             tint = tint,
                             modifier = Modifier.size(16.dp),
                         )
@@ -174,7 +174,7 @@ fun CastTopBarActionButton(
             ) {
                 Icon(
                     imageVector = Icons.Default.Cast,
-                    contentDescription = "Conectar a TV",
+                    contentDescription = stringResource(R.string.cast_connect_to_tv),
                     tint = Color.White,
                     modifier = Modifier.padding(10.dp),
                 )
@@ -184,43 +184,51 @@ fun CastTopBarActionButton(
         IconButton(onClick = onClick, modifier = modifier) {
             Icon(
                 imageVector = Icons.Default.Cast,
-                contentDescription = "Conectar a TV",
+                contentDescription = stringResource(R.string.cast_connect_to_tv),
                 tint = CinemaColors.TextPrimary,
             )
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CastDeviceSheetContent(
     castState: CastSessionState,
-    onRefreshDiscovery: () -> Unit,
-    onSelectDevice: (CastDevice) -> Unit,
-    onConnectByIp: (String, onError: (String) -> Unit, onSuccess: () -> Unit) -> Unit = { _, _, _ -> },
-    onSelectWebOsMode: (WebOsCastMode) -> Unit = {},
-    onTogglePlayPause: () -> Unit,
-    onVolumeChange: (Float) -> Unit,
-    onToggleMute: (Boolean) -> Unit = {},
-    onSelectSubtitle: (Int?) -> Unit,
-    onToggleTvSubtitles: (Boolean) -> Unit = {},
-    onSelectAudio: (Int) -> Unit = {},
-    onStopPlaybackKeepTv: (() -> Unit)? = null,
-    onOpenRemote: (() -> Unit)? = null,
-    onStopCasting: () -> Unit,
-    onOpenExternalFallback: (() -> Unit)? = null,
+    actions: CastUiActions,
+    subtitleStyle: SubtitleStyleConfig = SubtitleStyleConfig(),
+    showOpenRemoteButton: Boolean = true,
+    onDismiss: (() -> Unit)? = null,
 ) {
     var showManualIp by remember { mutableStateOf(false) }
     var manualIpInput by remember { mutableStateOf("") }
     var manualIpBusy by remember { mutableStateOf(false) }
     var manualIpError by remember { mutableStateOf<String?>(null) }
 
+    fun submitManualIp() {
+        val clean = manualIpInput.trim()
+        if (clean.isEmpty() || manualIpBusy) return
+        manualIpBusy = true
+        manualIpError = null
+        actions.onConnectByIp(
+            clean,
+            { err ->
+                manualIpBusy = false
+                manualIpError = err
+            },
+            {
+                manualIpBusy = false
+                showManualIp = false
+                onDismiss?.invoke()
+            },
+        )
+    }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 18.dp),
+            .padding(horizontal = CinemaSpacing.screen),
         contentPadding = PaddingValues(bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
     ) {
         item {
             Row(
@@ -230,7 +238,7 @@ fun CastDeviceSheetContent(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                 ) {
                     Icon(
                         imageVector = if (castState.isConnected) Icons.Default.CastConnected else Icons.Default.Cast,
@@ -238,28 +246,34 @@ fun CastDeviceSheetContent(
                         tint = CinemaColors.Primary,
                     )
                     Text(
-                        text = when {
-                            castState.hasActiveMedia -> "Transmitiendo en TV"
-                            castState.isConnected -> "TV conectada · En espera"
-                            else -> "Conectar con TV / LG webOS"
-                        },
+                        text = stringResource(
+                            when {
+                                castState.hasActiveMedia -> R.string.cast_sheet_header_casting
+                                castState.isConnected -> R.string.cast_sheet_header_standby
+                                else -> R.string.cast_sheet_header_connect
+                            },
+                        ),
                         style = MaterialTheme.typography.titleLarge,
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(
                         onClick = { showManualIp = !showManualIp },
-                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = CinemaSizes.touchMin),
                     ) {
                         Icon(Icons.Default.Lan, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("IP")
+                        Spacer(Modifier.width(CinemaSpacing.xxs))
+                        Text(stringResource(R.string.cast_sheet_ip_button))
                     }
                     IconButton(
-                        onClick = onRefreshDiscovery,
-                        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                        onClick = actions.onRefreshDiscovery,
+                        modifier = Modifier.defaultMinSize(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin),
                     ) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Volver a buscar", tint = CinemaColors.TextSecondary)
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = stringResource(R.string.cast_sheet_refresh),
+                            tint = CinemaColors.TextSecondary,
+                        )
                     }
                 }
             }
@@ -275,22 +289,22 @@ fun CastDeviceSheetContent(
         item {
             AnimatedVisibility(visible = showManualIp) {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(CinemaRadius.md),
                     color = CinemaColors.SurfaceElevated,
                     border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
                 ) {
                     Column(
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(CinemaSpacing.sm),
+                        verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                     ) {
                         Text(
-                            text = "Conectar directo por IP local (útil si el router bloquea SSDP)",
+                            text = stringResource(R.string.cast_sheet_manual_ip_hint),
                             style = MaterialTheme.typography.bodySmall,
                             color = CinemaColors.TextSecondary,
                         )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             OutlinedTextField(
@@ -305,45 +319,13 @@ fun CastDeviceSheetContent(
                                     keyboardType = KeyboardType.Uri,
                                     imeAction = ImeAction.Go,
                                 ),
-                                keyboardActions = KeyboardActions(
-                                    onGo = {
-                                        val clean = manualIpInput.trim()
-                                        if (clean.isNotEmpty() && !manualIpBusy) {
-                                            manualIpBusy = true
-                                            onConnectByIp(
-                                                clean,
-                                                { err ->
-                                                    manualIpBusy = false
-                                                    manualIpError = err
-                                                },
-                                                {
-                                                    manualIpBusy = false
-                                                    showManualIp = false
-                                                },
-                                            )
-                                        }
-                                    },
-                                ),
+                                keyboardActions = KeyboardActions(onGo = { submitManualIp() }),
                                 modifier = Modifier.weight(1f),
                             )
                             Button(
                                 enabled = manualIpInput.isNotBlank() && !manualIpBusy,
-                                onClick = {
-                                    manualIpBusy = true
-                                    manualIpError = null
-                                    onConnectByIp(
-                                        manualIpInput.trim(),
-                                        { err ->
-                                            manualIpBusy = false
-                                            manualIpError = err
-                                        },
-                                        {
-                                            manualIpBusy = false
-                                            showManualIp = false
-                                        },
-                                    )
-                                },
-                                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                                onClick = ::submitManualIp,
+                                modifier = Modifier.defaultMinSize(minHeight = CinemaSizes.touchMin),
                             ) {
                                 if (manualIpBusy) {
                                     CircularProgressIndicator(
@@ -352,7 +334,7 @@ fun CastDeviceSheetContent(
                                         color = CinemaColors.TextPrimary,
                                     )
                                 } else {
-                                    Text("Conectar")
+                                    Text(stringResource(R.string.cast_sheet_manual_ip_connect))
                                 }
                             }
                         }
@@ -364,27 +346,25 @@ fun CastDeviceSheetContent(
             }
         }
 
-        castState.pairingPromptDeviceName?.let { tvName ->
+        if (castState.pairingPromptDeviceName != null) {
             item {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = CinemaColors.PrimaryMuted,
-                    border = BorderStroke(1.dp, CinemaColors.Primary),
-                ) {
-                    Text(
-                        text = "Mira tu TV LG ($tvName): acepta la solicitud de conexión de «CiniTo» con el control remoto (solo la primera vez).",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = CinemaColors.TextPrimary,
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                    )
-                }
+                CastPairingBanner(deviceName = castState.pairingPromptDeviceName)
+            }
+        }
+
+        if (castState.commandNotice != null) {
+            item {
+                CastCommandNoticeText(
+                    notice = castState.commandNotice,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
 
         castState.errorMessage?.let { err ->
             item {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(CinemaRadius.md),
                     color = CinemaColors.Danger.copy(alpha = 0.16f),
                     border = BorderStroke(1.dp, CinemaColors.Danger.copy(alpha = 0.4f)),
                 ) {
@@ -392,7 +372,7 @@ fun CastDeviceSheetContent(
                         text = err,
                         style = MaterialTheme.typography.bodySmall,
                         color = CinemaColors.Danger,
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        modifier = Modifier.fillMaxWidth().padding(CinemaSpacing.sm),
                     )
                 }
             }
@@ -420,7 +400,7 @@ fun CastDeviceSheetContent(
                                 val subtitle = if (castState.hasActiveMedia) {
                                     "$modeTag · ${playbackTime(castState.positionMs)} / ${playbackTime(castState.durationMs)}"
                                 } else {
-                                    "$modeTag · Tu celular actúa como control remoto"
+                                    stringResource(R.string.cast_sheet_standby_subtitle, modeTag)
                                 }
                                 Text(
                                     text = subtitle,
@@ -429,218 +409,77 @@ fun CastDeviceSheetContent(
                                 )
                             }
                             if (castState.hasActiveMedia) {
-                                IconButton(
-                                    onClick = onTogglePlayPause,
-                                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = if (castState.status == CastPlaybackStatus.Playing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                        contentDescription = "Pausar o reproducir",
-                                        tint = Color.White,
-                                    )
-                                }
+                                CastPlayPauseIconButton(
+                                    isPlaying = castState.status == CastPlaybackStatus.Playing,
+                                    onClick = actions.onTogglePlayPause,
+                                    tint = Color.White,
+                                )
                             }
                         }
 
                         if (!castState.hasActiveMedia) {
                             Text(
-                                text = "Toca «Enviar a TV» o «Reproducir» en cualquier película, serie o fuente de búsqueda para mandarlo directo a esta pantalla.",
+                                text = stringResource(R.string.cast_sheet_standby_hint),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = CinemaColors.TextSecondary,
                             )
                         }
 
-                        if (castState.canSwitchWebOsMode) {
-                            val modeHint = if (castState.hasCiniToTvApp) {
-                                "Modo webOS (App CiniTo TV detectada en Modo Desarrollador)"
-                            } else {
-                                "Modo de envío en LG webOS (TV stock sin root)"
-                            }
-                            Text(modeHint, style = MaterialTheme.typography.labelMedium, color = CinemaColors.TextSecondary)
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                WebOsCastMode.entries.forEach { mode ->
-                                    if (mode == WebOsCastMode.ReceiverApp && !castState.hasCiniToTvApp && castState.activeWebOsMode != WebOsCastMode.ReceiverApp) {
-                                        return@forEach
-                                    }
-                                    val modeEnabled = if (mode == WebOsCastMode.Dlna) activeTv.hasDlna else true
-                                    FilterChip(
-                                        selected = castState.activeWebOsMode == mode,
-                                        enabled = modeEnabled,
-                                        onClick = { onSelectWebOsMode(mode) },
-                                        label = { Text(mode.label, maxLines = 1) },
-                                    )
-                                }
-                            }
-                            if (!activeTv.hasDlna) {
-                                Text(
-                                    text = if (castState.isDiscovering) {
-                                        "Buscando servicios DLNA Hardware de esta TV…"
-                                    } else {
-                                        "DLNA Hardware aún no detectado por SSDP en esta TV (toca «Volver a buscar» arriba si lo necesitas)."
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = CinemaColors.TextSecondary,
-                                )
-                            }
-                        }
+                        CastWebOsModeSelector(
+                            castState = castState,
+                            hasDlna = activeTv.hasDlna,
+                            onSelectMode = actions.onSelectWebOsMode,
+                        )
 
                         CastVolumeControl(
                             volume = castState.volume,
                             isMuted = castState.isMuted,
-                            onVolumeChange = onVolumeChange,
-                            onToggleMute = onToggleMute,
+                            onVolumeChange = actions.onVolumeChange,
+                            onToggleMute = actions.onToggleMute,
                         )
 
-                        if (castState.hasActiveMedia && castState.audioTracks.isNotEmpty()) {
-                            val canSwitchAudio = castState.audioControlCapability == CastAudioControlCapability.NativeSwitch
-                            Text("Pista de audio en TV", style = MaterialTheme.typography.labelMedium, color = CinemaColors.TextSecondary)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                castState.audioTracks.forEach { aud ->
-                                    val label = buildString {
-                                        append(aud.name)
-                                        aud.codec?.takeIf { it.isNotBlank() }?.let { append(" ($it)") }
-                                    }
-                                    FilterChip(
-                                        selected = castState.activeAudioIndex == aud.index,
-                                        enabled = canSwitchAudio,
-                                        onClick = { onSelectAudio(aud.index) },
-                                        leadingIcon = { Icon(Icons.Default.Audiotrack, contentDescription = null, modifier = Modifier.size(15.dp)) },
-                                        label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                    )
-                                }
-                            }
-                            when (castState.audioControlCapability) {
-                                CastAudioControlCapability.AssistedRemoteMenu -> {
-                                    Text(
-                                        text = "En modo DLNA cambia el audio desde el menú de tu TV (usa el control direccional).",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = CinemaColors.TextSecondary,
-                                    )
-                                }
-                                CastAudioControlCapability.SingleTrack, CastAudioControlCapability.None -> {
-                                    Text(
-                                        text = "Este reproductor/navegador no permite cambiar pistas de audio remotamente.",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = CinemaColors.TextSecondary,
-                                    )
-                                }
-                                CastAudioControlCapability.NativeSwitch -> Unit
-                            }
-                        }
-
                         if (castState.hasActiveMedia) {
-                            val isDlnaSubCapable = CastCapabilityPolicy.supportsNativeSubtitleToggle(castState.subtitleControlCapability)
-                            if (isDlnaSubCapable) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "Subtítulos en el televisor (DLNA)",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = CinemaColors.TextPrimary,
-                                        )
-                                        Text(
-                                            text = when (castState.subtitlesEnabledOnTv) {
-                                                true -> "Encendidos en el TV"
-                                                false -> "Apagados en el TV"
-                                                null -> "Activa o desactiva los subtítulos del TV"
-                                            },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = CinemaColors.TextSecondary,
-                                        )
-                                    }
-                                    Switch(
-                                        checked = castState.subtitlesEnabledOnTv ?: false,
-                                        onCheckedChange = onToggleTvSubtitles,
-                                    )
-                                }
-                                if (castState.embeddedSubtitleLabels.isNotEmpty()) {
-                                    Text(
-                                        text = "${castState.embeddedSubtitleLabels.size} pistas embebidas en el archivo · Cambia la pista desde el menú del TV.",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = CinemaColors.TextSecondary,
-                                    )
-                                }
-                            }
-
-                            if (castState.subtitles.isNotEmpty()) {
-                                Text(
-                                    text = if (isDlnaSubCapable) "Pistas externas / extraídas" else "Subtítulos en TV",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = CinemaColors.TextSecondary,
-                                )
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    FilterChip(
-                                        selected = castState.activeSubtitleIndex == null,
-                                        onClick = { onSelectSubtitle(null) },
-                                        label = { Text("Sin subs") },
-                                    )
-                                    castState.subtitles.forEach { sub ->
-                                        val chipLabel = when (sub.kind) {
-                                            CastSubtitleKind.ExtractedEmbedded ->
-                                                sub.language?.takeIf { it.isNotBlank() }?.uppercase()?.let { "$it · MKV" } ?: "MKV · ${sub.name}"
-                                            CastSubtitleKind.LocalFile ->
-                                                sub.language?.takeIf { it.isNotBlank() }?.uppercase()?.let { "$it · Local" } ?: "Local · ${sub.name}"
-                                            else -> sub.language?.takeIf { it.isNotBlank() }?.uppercase() ?: sub.name
-                                        }
-                                        FilterChip(
-                                            selected = castState.activeSubtitleIndex == sub.index,
-                                            onClick = { onSelectSubtitle(sub.index) },
-                                            label = { Text(chipLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                        )
-                                    }
-                                }
-                            } else if (!isDlnaSubCapable &&
-                                castState.subtitleControlCapability == CastSubtitleControlCapability.Unsupported &&
-                                castState.embeddedSubtitleLabels.isNotEmpty()
-                            ) {
-                                Text(
-                                    text = "${castState.embeddedSubtitleLabels.size} subtítulos embebidos en el MKV (en streaming; no extraíbles hasta completar la descarga).",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = CinemaColors.TextSecondary,
-                                )
-                            }
+                            CastAudioTrackSection(
+                                castState = castState,
+                                onSelectAudio = actions.onSelectAudio,
+                                layout = CastTrackLayout.CompactChips,
+                            )
+                            CastSubtitleControlSection(
+                                castState = castState,
+                                subtitleStyle = subtitleStyle,
+                                onSelectSubtitle = actions.onSelectSubtitle,
+                                onToggleTvSubtitles = actions.onToggleTvSubtitles,
+                                layout = CastTrackLayout.CompactChips,
+                            )
                         }
 
-                        if (onOpenRemote != null) {
+                        if (showOpenRemoteButton) {
                             Button(
-                                onClick = onOpenRemote,
-                                modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 46.dp),
+                                onClick = {
+                                    onDismiss?.invoke()
+                                    actions.onOpenRemote()
+                                },
+                                modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = CinemaSizes.touchMin),
                             ) {
                                 Icon(Icons.Default.Tv, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(8.dp))
-                                Text("Abrir control remoto completo")
+                                Spacer(Modifier.width(CinemaSpacing.xs))
+                                Text(stringResource(R.string.cast_sheet_open_full_remote))
                             }
                         }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (castState.hasActiveMedia && onStopPlaybackKeepTv != null) {
-                                OutlinedButton(
-                                    onClick = onStopPlaybackKeepTv,
-                                    modifier = Modifier.weight(1f).defaultMinSize(minHeight = 46.dp),
-                                ) {
-                                    Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(17.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Detener video", maxLines = 1)
+                        CastSessionActionButtons(
+                            hasActiveMedia = castState.hasActiveMedia,
+                            onStopPlaybackKeepTv = actions.onStopPlaybackKeepTv?.let { stopFn ->
+                                {
+                                    onDismiss?.invoke()
+                                    stopFn()
                                 }
-                            }
-                            Button(
-                                onClick = onStopCasting,
-                                colors = ButtonDefaults.buttonColors(containerColor = CinemaColors.Danger),
-                                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 46.dp),
-                            ) {
-                                Text("Desconectar TV", maxLines = 1)
-                            }
-                        }
+                            },
+                            onDisconnectTv = {
+                                onDismiss?.invoke()
+                                actions.onDisconnectTv()
+                            },
+                        )
                     }
                 }
             }
@@ -654,15 +493,17 @@ fun CastDeviceSheetContent(
                     border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
                 ) {
                     Column(
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth().padding(CinemaSpacing.md),
+                        verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
                     ) {
                         Text(
-                            text = if (castState.isDiscovering) "Buscando televisores en tu Wi-Fi…" else "No se detectaron televisores todavía",
+                            text = stringResource(
+                                if (castState.isDiscovering) R.string.cast_sheet_discovering else R.string.cast_sheet_no_devices,
+                            ),
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Text(
-                            text = "Compatibles: LG webOS (SSAP + App TV + DLNA + Navegador), Chromecast, Google TV, Samsung Smart TV y DLNA. Si tu router separa redes, usa el botón «IP» arriba.",
+                            text = stringResource(R.string.cast_sheet_no_devices_hint),
                             style = MaterialTheme.typography.bodySmall,
                             color = CinemaColors.TextSecondary,
                         )
@@ -676,20 +517,23 @@ fun CastDeviceSheetContent(
                     modifier = Modifier
                         .fillMaxWidth()
                         .defaultMinSize(minHeight = 56.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(CinemaRadius.md))
                         .selectable(
                             selected = isCurrent,
-                            onClick = { onSelectDevice(dev) },
+                            onClick = {
+                                onDismiss?.invoke()
+                                actions.onSelectDevice(dev)
+                            },
                             role = Role.RadioButton,
                         ),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(CinemaRadius.md),
                     color = if (isCurrent) CinemaColors.PrimaryMuted else CinemaColors.SurfaceElevated,
                     border = BorderStroke(1.dp, if (isCurrent) CinemaColors.Primary else CinemaColors.HairlineBorder),
                 ) {
                     Row(
                         modifier = Modifier.padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
                     ) {
                         Icon(
                             imageVector = Icons.Default.Tv,
@@ -705,11 +549,11 @@ fun CastDeviceSheetContent(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             val protoDetail = when {
-                                dev.protocol == CastProtocol.WebOs && dev.hasDlna -> "LG webOS (SSAP + DLNA)"
-                                dev.protocol == CastProtocol.WebOs -> "LG webOS (SSAP)"
-                                dev.protocol == CastProtocol.GoogleCast -> "Chromecast / Google TV"
-                                dev.vendor != CastVendor.Generic -> "${dev.vendor.label} · DLNA"
-                                else -> "DLNA / Smart TV"
+                                dev.protocol == CastProtocol.WebOs && dev.hasDlna -> stringResource(R.string.cast_proto_webos_dlna)
+                                dev.protocol == CastProtocol.WebOs -> stringResource(R.string.cast_proto_webos)
+                                dev.protocol == CastProtocol.GoogleCast -> stringResource(R.string.cast_proto_google_cast)
+                                dev.vendor != CastVendor.Generic -> stringResource(R.string.cast_proto_vendor_dlna, dev.vendor.label)
+                                else -> stringResource(R.string.cast_proto_generic_dlna)
                             }
                             val detail = buildList {
                                 add(protoDetail)
@@ -726,7 +570,7 @@ fun CastDeviceSheetContent(
                         }
                         if (isCurrent) {
                             Text(
-                                text = "Activa",
+                                text = stringResource(R.string.cast_device_active),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = CinemaColors.Secondary,
                                 fontWeight = FontWeight.SemiBold,
@@ -737,17 +581,20 @@ fun CastDeviceSheetContent(
             }
         }
 
-        if (onOpenExternalFallback != null) {
+        actions.onOpenExternalFallback?.let { openExternal ->
             item {
                 HorizontalDivider(color = CinemaColors.HairlineBorder)
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(CinemaSpacing.xxs))
                 OutlinedButton(
-                    onClick = onOpenExternalFallback,
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
+                    onClick = {
+                        onDismiss?.invoke()
+                        openExternal()
+                    },
+                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = CinemaSizes.touchMin),
                 ) {
                     Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Enviar a app Cast externa (VLC / Web Video Caster)")
+                    Spacer(Modifier.width(CinemaSpacing.xs))
+                    Text(stringResource(R.string.cast_external_fallback))
                 }
             }
         }
@@ -795,7 +642,7 @@ fun CastMiniControlBar(
                         text = if (isPlayingOrLoading) {
                             castState.mediaTitle.ifBlank { dev.name }
                         } else {
-                            "Conectado a ${dev.name}"
+                            stringResource(R.string.cast_connected_to, dev.name)
                         },
                         style = MaterialTheme.typography.titleMedium,
                         color = CinemaColors.TextPrimary,
@@ -803,40 +650,45 @@ fun CastMiniControlBar(
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val statusSubtitle = if (isPlayingOrLoading) {
+                    val alertText = castState.commandNotice
+                        ?: castState.errorMessage
+                        ?: castState.pairingPromptDeviceName?.let { stringResource(R.string.cast_remote_pairing, it) }
+                    val isErrorAlert = castState.commandNotice != null || castState.errorMessage != null
+                    val statusSubtitle = alertText ?: if (isPlayingOrLoading) {
                         val label = castState.activeModeLabel ?: dev.name
                         val timeText = if (castState.durationMs > 0L) {
-                            "${playbackTime(castState.positionMs)} / ${playbackTime(castState.durationMs)}"
+                            stringResource(R.string.cast_position, playbackTime(castState.positionMs), playbackTime(castState.durationMs))
                         } else {
                             playbackTime(castState.positionMs)
                         }
                         "$label · $timeText"
                     } else if (castState.isConnectingDevice) {
-                        "Estableciendo conexión con ${dev.name}…"
+                        stringResource(R.string.cast_mini_connecting, dev.name)
                     } else {
-                        "Modo TV activo · Toca cualquier video para enviar"
+                        stringResource(R.string.cast_mini_standby)
                     }
                     Text(
                         text = statusSubtitle,
                         style = MaterialTheme.typography.bodySmall.tabular(),
-                        color = if (isPlayingOrLoading) CinemaColors.Secondary else CinemaColors.TextSecondary,
+                        color = when {
+                            isErrorAlert -> CinemaColors.Danger
+                            castState.pairingPromptDeviceName != null -> CinemaColors.PrimarySoft
+                            isPlayingOrLoading -> CinemaColors.Secondary
+                            else -> CinemaColors.TextSecondary
+                        },
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = if (alertText != null) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier,
                     )
                 }
                 if (isPlayingOrLoading) {
                     Spacer(Modifier.width(CinemaSpacing.xs))
-                    IconButton(
+                    CastPlayPauseIconButton(
+                        isPlaying = castState.status == CastPlaybackStatus.Playing,
                         onClick = onTogglePlayPause,
-                        modifier = Modifier.defaultMinSize(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin),
-                    ) {
-                        Icon(
-                            imageVector = if (castState.status == CastPlaybackStatus.Playing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = "Pausar / Reanudar",
-                            tint = CinemaColors.TextPrimary,
-                        )
-                    }
+                        tint = CinemaColors.TextPrimary,
+                    )
                     if (castState.hasNextEpisode && onNextEpisode != null) {
                         IconButton(
                             onClick = onNextEpisode,
@@ -844,7 +696,7 @@ fun CastMiniControlBar(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.SkipNext,
-                                contentDescription = "Siguiente episodio",
+                                contentDescription = stringResource(R.string.cast_next_episode),
                                 tint = CinemaColors.TextPrimary,
                             )
                         }
@@ -857,19 +709,20 @@ fun CastMiniControlBar(
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
-                        contentDescription = if (isPlayingOrLoading) "Detener video" else "Desconectar TV",
+                        contentDescription = stringResource(if (isPlayingOrLoading) R.string.cast_stop else R.string.cast_disconnect),
                         tint = CinemaColors.TextSecondary,
                     )
                 }
             }
             if (isPlayingOrLoading && castState.durationMs > 0L) {
                 val progress = (castState.positionMs.toFloat() / castState.durationMs.toFloat()).coerceIn(0f, 1f)
+                val progressDesc = stringResource(R.string.cast_mini_progress_percent, (progress * 100).toInt())
                 LinearProgressIndicator(
                     progress = { progress },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(CinemaSpacing.hair)
-                        .semantics { stateDescription = "${(progress * 100).toInt()} por ciento" },
+                        .semantics { stateDescription = progressDesc },
                     color = CinemaColors.Secondary,
                     trackColor = CinemaColors.SurfaceElevated,
                 )

@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -29,6 +30,9 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
@@ -51,6 +55,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -78,7 +83,12 @@ import org.cinito.online.ui.theme.CinemaSpacing
 import org.cinito.online.ui.theme.tabular
 import webtor.app.ContinueWatchingTarget
 import webtor.app.DownloadEntry
+import webtor.app.DiskIndicator
 import webtor.app.DownloadShelfState
+import webtor.app.ItemState
+import webtor.app.MenuAction
+import webtor.app.MenuEntry
+import webtor.app.WatchIndicator
 import webtor.app.SavedFile
 import webtor.app.SavedTitle
 import webtor.app.downloadShelfState
@@ -94,6 +104,9 @@ sealed interface LibraryPosterIndicator {
     data object None : LibraryPosterIndicator
     data object Watched : LibraryPosterIndicator
     data object Downloaded : LibraryPosterIndicator
+    /** Paused / failed transfers are visible, never silent (R-A11Y-2: glyph + text, not colour alone). */
+    data object Paused : LibraryPosterIndicator
+    data object Error : LibraryPosterIndicator
     data class Progress(
         val fraction: Float,
         val stateDescription: String,
@@ -114,6 +127,13 @@ data class LibraryCardActions(
     val onOpenDetails: (() -> Unit)? = null,
     val onRemoveFromHistory: (() -> Unit)? = null,
     val onDeleteDownload: (() -> Unit)? = null,
+    /**
+     * v2: when present the sheet and the TalkBack custom actions are generated from [ItemState.menu]
+     * and routed through [onAction]; the individual lambdas above only fill rows the model
+     * does not know about (e.g. «Quitar de Seguir viendo»).
+     */
+    val itemState: ItemState? = null,
+    val onAction: ((MenuAction) -> Unit)? = null,
 )
 
 /**
@@ -126,6 +146,9 @@ data class LibraryCardMenuTarget(
 )
 
 private val PosterBadgeDiscColor = Color(0xCC090A0F)
+
+/** «No disponible»: only the poster fades; title, subtitle and badges stay at full contrast. */
+private const val POSTER_DIM_ALPHA = 0.58f
 
 /**
  * Canonical 2:3 poster card for Mi lista, Historial, and Descargas (§3.2, §3.6).
@@ -148,17 +171,21 @@ fun LibraryPosterCard(
     a11yStateDescription: String? = null,
     actions: LibraryCardActions? = null,
     isSeriesFallback: Boolean = false,
+    itemState: ItemState? = actions?.itemState,
+    onClickLabel: String? = null,
 ) {
-    val moreOptionsLabel = stringResource(R.string.a11y_more_options)
+    val moreOptionsLabel = stringResource(R.string.a11y_more_options_for, title)
     val customA11yActions = rememberLibraryCustomActions(actions)
+    val effectiveStateDescription = itemState?.stateDescription ?: a11yStateDescription
+    val posterAlpha = if (itemState?.dimPoster == true) POSTER_DIM_ALPHA else 1f
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(CinemaRadius.poster))
             .semantics(mergeDescendants = true) {
-                if (!a11yStateDescription.isNullOrBlank()) {
-                    stateDescription = a11yStateDescription
+                if (!effectiveStateDescription.isNullOrBlank()) {
+                    stateDescription = effectiveStateDescription
                 }
                 if (customA11yActions.isNotEmpty()) {
                     customActions = customA11yActions
@@ -166,6 +193,7 @@ fun LibraryPosterCard(
             }
             .combinedClickable(
                 role = Role.Button,
+                onClickLabel = onClickLabel,
                 onClick = onClick,
                 onLongClick = onMoreClick,
                 onLongClickLabel = moreOptionsLabel,
@@ -181,21 +209,26 @@ fun LibraryPosterCard(
                     .aspectRatio(2f / 3f)
                     .background(CinemaColors.SurfaceElevated),
             ) {
-                if (!posterUrl.isNullOrBlank()) {
-                    AsyncImage(
-                        model = posterUrl,
-                        contentDescription = null,
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop,
-                    )
-                } else {
-                    PosterFallbackTile(
-                        title = title,
-                        kind = if (isSeriesFallback) MediaKind.SERIES else MediaKind.MOVIE,
-                    )
+                // Only the poster is dimmed for «No disponible»: text and badges keep full contrast.
+                Box(modifier = Modifier.fillMaxSize().alpha(posterAlpha)) {
+                    if (!posterUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = posterUrl,
+                            contentDescription = null,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop,
+                        )
+                    } else {
+                        PosterFallbackTile(
+                            title = title,
+                            kind = if (isSeriesFallback) MediaKind.SERIES else MediaKind.MOVIE,
+                        )
+                    }
                 }
 
-                when (indicator) {
+                if (itemState != null) {
+                    ItemStateIndicators(itemState)
+                } else when (indicator) {
                     LibraryPosterIndicator.None -> Unit
                     LibraryPosterIndicator.Watched -> {
                         PosterTopStartBadge(
@@ -208,6 +241,22 @@ fun LibraryPosterCard(
                     LibraryPosterIndicator.Downloaded -> {
                         PosterTopStartBadge(
                             icon = Icons.Default.DownloadDone,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(CinemaSpacing.xxs),
+                        )
+                    }
+                    LibraryPosterIndicator.Paused -> {
+                        PosterTopStartBadge(
+                            icon = Icons.Default.Pause,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(CinemaSpacing.xxs),
+                        )
+                    }
+                    LibraryPosterIndicator.Error -> {
+                        PosterTopStartBadge(
+                            icon = Icons.Default.ErrorOutline,
                             modifier = Modifier
                                 .align(Alignment.TopStart)
                                 .padding(CinemaSpacing.xxs),
@@ -330,13 +379,22 @@ fun EntryPosterCard(
     val posterUrl = posterUrlOverride ?: entry.media?.posterUrl
 
     val (indicator, stateDesc) = resolveEntryIndicatorAndState(entry)
-    val subtitle = buildEntrySubtitle(
+    val itemState = actions?.itemState
+    val baseSubtitle = buildEntrySubtitle(
         entry = entry,
         year = year,
         isSeries = isSeries,
         watchedEpisodes = watchedEpisodes,
         totalEpisodes = totalEpisodes,
     )
+    // Origin / transfer state lives in the subtitle (icon-less text here, glyph on the poster).
+    val subtitle = if (itemState != null && !entry.directPlay && itemState.disk != DiskIndicator.Downloading &&
+        itemState.disk != DiskIndicator.None
+    ) {
+        stateSubtitle(itemState)
+    } else {
+        baseSubtitle
+    }
 
     LibraryPosterCard(
         title = displayTitle,
@@ -349,6 +407,8 @@ fun EntryPosterCard(
         a11yStateDescription = stateDesc,
         actions = actions,
         isSeriesFallback = isSeries,
+        itemState = itemState,
+        onClickLabel = itemState?.let { itemClickLabel(it) },
     )
 }
 
@@ -655,6 +715,19 @@ fun LibraryCardOptionsSheet(
                 }
             }
 
+            val itemState = actions.itemState
+            val onAction = actions.onAction
+            if (itemState != null && onAction != null) {
+                Spacer(modifier = Modifier.height(CinemaSpacing.xs))
+                ItemStateMenuRows(
+                    actions = actions,
+                    itemState = itemState,
+                    onAction = onAction,
+                    onDismiss = onDismiss,
+                )
+                return@Column
+            }
+
             if (hasPrimaryActions) {
                 Spacer(modifier = Modifier.height(CinemaSpacing.xs))
             }
@@ -763,6 +836,7 @@ private fun LibrarySheetActionRow(
     label: String,
     onClick: () -> Unit,
     tint: Color = CinemaColors.TextPrimary,
+    supporting: String? = null,
 ) {
     Row(
         modifier = Modifier
@@ -779,13 +853,149 @@ private fun LibrarySheetActionRow(
             tint = tint,
             modifier = Modifier.size(CinemaSizes.badge),
         )
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = tint,
-            modifier = Modifier.weight(1f),
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = tint,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!supporting.isNullOrBlank()) {
+                Text(
+                    text = supporting,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CinemaColors.TextSecondary,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Menu generated from [ItemState.menu] (§6): safe actions first, a divider, then destructive ones with
+ * their consequence line. A blocked action stays focusable and says why; it is never disabled.
+ */
+@Composable
+private fun ItemStateMenuRows(
+    actions: LibraryCardActions,
+    itemState: ItemState,
+    onAction: (MenuAction) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    // Streaming samples have no bytes, so ItemState offers no «Reproducir»; keep the one v1 gave them.
+    if (itemState.menu.none { it.action == MenuAction.Play }) {
+        actions.onPlay?.let { onPlay ->
+            LibrarySheetActionRow(
+                icon = Icons.Default.PlayArrow,
+                label = stringResource(R.string.detail_play),
+                onClick = {
+                    onDismiss()
+                    onPlay()
+                },
+            )
+        }
+    }
+    actions.onRemoveFromContinue?.let { onRemoveContinue ->
+        LibrarySheetActionRow(
+            icon = Icons.Default.Close,
+            label = stringResource(R.string.library_menu_remove_continue_watching),
+            onClick = {
+                onDismiss()
+                onRemoveContinue()
+            },
+        )
+    }
+    actions.onDownload?.let { onDownload ->
+        LibrarySheetActionRow(
+            icon = Icons.Default.Download,
+            label = stringResource(R.string.release_download),
+            onClick = {
+                onDismiss()
+                onDownload()
+            },
+        )
+    }
+    var dividerDone = false
+    itemState.menu.forEach { entry ->
+        if (entry.destructive && !dividerDone) {
+            dividerDone = true
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = CinemaSpacing.xs),
+                color = CinemaColors.HairlineBorder,
+            )
+        }
+        LibrarySheetActionRow(
+            icon = menuActionIcon(entry.action, itemState),
+            label = entry.label,
+            supporting = entry.blockedReason ?: entry.consequence,
+            tint = if (entry.destructive) CinemaColors.Danger else CinemaColors.TextPrimary,
+            onClick = {
+                if (entry.blockedReason == null) {
+                    onDismiss()
+                    onAction(entry.action)
+                }
+            },
+        )
+    }
+}
+
+/**
+ * Poster glyphs from [ItemState]: disk (⬇✓ / ⏸ / ! / ⚠) top-start, watch (bar or ✓) at the bottom.
+ * A transfer in progress, paused or failed shows its own bar so it is never silent.
+ */
+@Composable
+private fun BoxScope.ItemStateIndicators(state: ItemState) {
+    val diskIcon = when (state.disk) {
+        DiskIndicator.Done -> Icons.Default.DownloadDone
+        DiskIndicator.Paused -> Icons.Default.Pause
+        DiskIndicator.Error -> Icons.Default.ErrorOutline
+        DiskIndicator.Unavailable -> Icons.Default.Warning
+        DiskIndicator.Downloading -> Icons.Default.Download
+        DiskIndicator.None -> null
+    }
+    if (diskIcon != null) {
+        PosterTopStartBadge(
+            icon = diskIcon,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(CinemaSpacing.xxs),
+        )
+    }
+    val facts = state.facts
+    val transfer = state.disk == DiskIndicator.Downloading ||
+        state.disk == DiskIndicator.Paused ||
+        state.disk == DiskIndicator.Error
+    when {
+        state.watch == WatchIndicator.Check -> PosterTopStartBadge(
+            icon = Icons.Default.CheckCircle,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(CinemaSpacing.xxs),
+        )
+        state.watch == WatchIndicator.Bar && facts.durationMs > 0L -> LinearProgressIndicator(
+            progress = { (facts.positionMs.toFloat() / facts.durationMs.toFloat()).coerceIn(0f, 1f) },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(CinemaSpacing.xxs),
+            color = CinemaColors.Primary,
+            trackColor = CinemaColors.SurfaceBright,
+        )
+        transfer -> LinearProgressIndicator(
+            progress = { (facts.downloadPercent / 100f).coerceIn(0f, 1f) },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(CinemaSpacing.xxs),
+            color = when (state.disk) {
+                DiskIndicator.Error -> CinemaColors.Danger
+                DiskIndicator.Paused -> CinemaColors.Gold
+                else -> CinemaColors.Primary
+            },
+            trackColor = CinemaColors.SurfaceBright,
         )
     }
 }
@@ -848,6 +1058,25 @@ private fun rememberLibraryCustomActions(
     actions: LibraryCardActions?,
 ): List<CustomAccessibilityAction> {
     if (actions == null) return emptyList()
+    val itemState = actions.itemState
+    val onAction = actions.onAction
+    if (itemState != null && onAction != null) {
+        val playLabel = stringResource(R.string.detail_play)
+        return buildList {
+            if (itemState.menu.none { it.action == MenuAction.Play }) {
+                actions.onPlay?.let { cb -> add(CustomAccessibilityAction(playLabel) { cb(); true }) }
+            }
+            actions.onRemoveFromContinue?.let { cb ->
+                add(CustomAccessibilityAction(stringResource(R.string.library_menu_remove_continue_watching)) { cb(); true })
+            }
+            itemState.menu.forEach { entry ->
+                // A blocked action keeps its row but does nothing; the sheet explains why.
+                if (entry.blockedReason == null) {
+                    add(CustomAccessibilityAction(entry.label) { onAction(entry.action); true })
+                }
+            }
+        }
+    }
     val playLabel = stringResource(R.string.detail_play)
     val removeContinueLabel = stringResource(R.string.library_menu_remove_continue_watching)
     val myListLabel = stringResource(
@@ -981,8 +1210,12 @@ private fun resolveEntryIndicatorAndState(
                 val state = stringResource(R.string.a11y_state_downloading, pct)
                 LibraryPosterIndicator.Progress(entry.progress, state) to state
             }
-            DownloadShelfState.PAUSED, DownloadShelfState.ERROR -> {
-                LibraryPosterIndicator.None to null
+            DownloadShelfState.PAUSED -> {
+                val pct = (entry.progress * 100f).roundToInt().coerceIn(0, 100)
+                LibraryPosterIndicator.Paused to stringResource(R.string.a11y_state_paused, pct)
+            }
+            DownloadShelfState.ERROR -> {
+                LibraryPosterIndicator.Error to stringResource(R.string.a11y_state_error)
             }
         }
     }
@@ -995,5 +1228,7 @@ private fun defaultIndicatorStateDescription(indicator: LibraryPosterIndicator):
     LibraryPosterIndicator.None -> null
     LibraryPosterIndicator.Watched -> stringResource(R.string.a11y_state_watched)
     LibraryPosterIndicator.Downloaded -> stringResource(R.string.a11y_state_downloaded)
+    LibraryPosterIndicator.Paused -> stringResource(R.string.a11y_state_paused_plain)
+    LibraryPosterIndicator.Error -> stringResource(R.string.a11y_state_error)
     is LibraryPosterIndicator.Progress -> indicator.stateDescription
 }

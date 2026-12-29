@@ -10,8 +10,7 @@ import org.cinito.online.R
 
 @Composable
 fun DeleteDialog(
-    @Suppress("UNUSED_PARAMETER") title: String,
-    @Suppress("UNUSED_PARAMETER") onKeepFiles: () -> Unit = {},
+    title: String,
     onEraseFiles: () -> Unit,
     onDismiss: () -> Unit,
     freedBytes: Long = 0L,
@@ -28,7 +27,7 @@ fun DeleteDialog(
         containerColor = MaterialTheme.colorScheme.surface,
         title = {
             Text(
-                text = stringResource(R.string.dialog_delete_title),
+                text = stringResource(R.string.dialog_delete_title, title),
                 style = MaterialTheme.typography.titleLarge,
             )
         },

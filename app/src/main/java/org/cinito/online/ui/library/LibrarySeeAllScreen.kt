@@ -78,6 +78,7 @@ import org.cinito.online.ui.theme.CinemaSpacing
 import org.cinito.online.ui.theme.tabular
 import webtor.app.DownloadEntry
 import webtor.app.DownloadShelfState
+import webtor.app.ItemState
 import webtor.app.SavedFile
 import webtor.app.SavedTitle
 import webtor.app.downloadShelfState
@@ -116,11 +117,13 @@ enum class LibraryContentFilter {
     ANIME,
 }
 
-/** Transfer-state filter chips for Descargas (§3.1). */
+/**
+ * Transfer-state filter chips for Descargas (§3.1). v2: no «Listas» chip — finished downloads live in
+ * «En este teléfono»; this list holds only active, paused or failed transfers.
+ */
 enum class DownloadFilter {
     ALL,
     ACTIVE,
-    READY,
     ERRORS,
 }
 
@@ -148,6 +151,7 @@ fun LibrarySeeAllScreen(
     onToggleWatched: (DownloadEntry) -> Unit = {},
     onRemoveFromHistory: (DownloadEntry) -> Unit = {},
     onDeleteDownload: (DownloadEntry) -> Unit = {},
+    onCastEntry: (DownloadEntry, SavedFile?) -> Unit = { _, _ -> },
     onExplore: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -231,7 +235,8 @@ fun LibrarySeeAllScreen(
         else {
             downloadEntries
                 .filter { entry ->
-                    matchesDownloadFilter(entry, downloadFilter) &&
+                    entry.downloadShelfState() != DownloadShelfState.COMPLETED &&
+                        matchesDownloadFilter(entry, downloadFilter) &&
                         (normalizedQuery.isEmpty() || entryDisplayTitle(entry).contains(normalizedQuery, ignoreCase = true))
                 }
                 .let { list ->
@@ -409,7 +414,6 @@ fun LibrarySeeAllScreen(
                     val labelRes = when (filterOption) {
                         DownloadFilter.ALL -> R.string.library_filter_all
                         DownloadFilter.ACTIVE -> R.string.library_filter_active
-                        DownloadFilter.READY -> R.string.library_filter_ready
                         DownloadFilter.ERRORS -> R.string.library_filter_errors
                     }
                     CinemaCompactPill(
@@ -588,12 +592,25 @@ fun LibrarySeeAllScreen(
                             val tKey = remember(entry.key, entry.media?.id) { titleKey(entry) }
                             val isInMyList = tKey in savedTitleKeys
                             val playable = entry.resumeFile() ?: entry.files.firstOrNull { it.name.isVideoName() || it.path.isVideoName() }
-                            val actions = LibraryCardActions(
-                                isInMyList = isInMyList,
-                                onPlay = playable?.let { file -> { onQuickPlayEntry(entry, file) } },
-                                onToggleMyList = { onToggleMyListForEntry(entry) },
+                            val itemState = ItemState.of(
+                                entry.toItemFacts(
+                                    inMyList = isInMyList,
+                                    pinned = false,
+                                    castActive = false,
+                                    inUse = false,
+                                ),
+                            )
+                            val actions = entryCardActions(
+                                entry = entry,
+                                state = itemState,
+                                playFile = playable,
+                                callbacks = LocalItemCallbacks(onCastEntry = onCastEntry),
+                                onPlay = onQuickPlayEntry,
                                 onOpenDetails = { onOpenEntry(entry) },
-                                onDeleteDownload = { onDeleteDownload(entry) },
+                                onToggleMyList = onToggleMyListForEntry,
+                                onToggleWatched = onToggleWatched,
+                                onRemoveFromHistory = onRemoveFromHistory,
+                                onDeleteDownload = onDeleteDownload,
                             )
                             DownloadSeeAllRowCard(
                                 entry = entry,
@@ -683,10 +700,12 @@ private fun DownloadSeeAllRowCard(
     val shelfState = entry.downloadShelfState()
     val showPauseResume = shelfState != DownloadShelfState.COMPLETED && !entry.controlsBusy()
     val pct = (entry.progress * 100f).roundToInt().coerceIn(0, 100)
-    val a11yStateDesc = when (shelfState) {
+    // The spoken state comes from ItemState (no «↓»/«%» telemetry symbols); the visual line keeps the numbers.
+    val a11yStateDesc = actions?.itemState?.stateDescription ?: when (shelfState) {
         DownloadShelfState.COMPLETED -> stringResource(R.string.a11y_state_downloaded)
         DownloadShelfState.ACTIVE -> stringResource(R.string.a11y_state_downloading, pct)
-        DownloadShelfState.PAUSED, DownloadShelfState.ERROR -> telemetryLine.takeIf { it.isNotBlank() }
+        DownloadShelfState.PAUSED -> stringResource(R.string.a11y_state_paused, pct)
+        DownloadShelfState.ERROR -> stringResource(R.string.a11y_state_error)
     }
     val customA11yActions = rememberDownloadRowCustomActions(actions)
 
@@ -706,7 +725,7 @@ private fun DownloadSeeAllRowCard(
                 role = Role.Button,
                 onClick = onClick,
                 onLongClick = onMoreClick,
-                onLongClickLabel = stringResource(R.string.a11y_more_options),
+                onLongClickLabel = stringResource(R.string.a11y_more_options_for, displayTitle),
             ),
         shape = RoundedCornerShape(CinemaRadius.md),
         color = CinemaColors.Surface,
@@ -789,7 +808,8 @@ private fun DownloadSeeAllRowCard(
                     Icon(
                         imageVector = if (entry.paused) Icons.Default.PlayArrow else Icons.Default.Pause,
                         contentDescription = stringResource(
-                            if (entry.paused) R.string.a11y_download_resume else R.string.a11y_download_pause,
+                            if (entry.paused) R.string.a11y_download_resume_for else R.string.a11y_download_pause_for,
+                            displayTitle,
                         ),
                         tint = CinemaColors.TextPrimary,
                     )
@@ -805,7 +825,7 @@ private fun DownloadSeeAllRowCard(
             ) {
                 Icon(
                     imageVector = Icons.Default.MoreVert,
-                    contentDescription = stringResource(R.string.a11y_more_options),
+                    contentDescription = stringResource(R.string.a11y_more_options_for, displayTitle),
                     tint = CinemaColors.TextSecondary,
                 )
             }
@@ -841,7 +861,7 @@ private fun SeeAllEmptyState(
                     modifier = Modifier.heightIn(min = CinemaSizes.buttonPrimary),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = CinemaColors.Primary,
-                        contentColor = CinemaColors.TextPrimary,
+                        contentColor = CinemaColors.OnPrimary,
                     ),
                 ) {
                     Text(
@@ -916,7 +936,6 @@ private fun matchesDownloadFilter(
     DownloadFilter.ALL -> true
     DownloadFilter.ACTIVE -> entry.downloadShelfState() == DownloadShelfState.ACTIVE ||
         entry.downloadShelfState() == DownloadShelfState.PAUSED
-    DownloadFilter.READY -> entry.downloadShelfState() == DownloadShelfState.COMPLETED
     DownloadFilter.ERRORS -> entry.downloadShelfState() == DownloadShelfState.ERROR
 }
 
@@ -953,6 +972,13 @@ private fun rememberDownloadRowCustomActions(
     actions: LibraryCardActions?,
 ): List<CustomAccessibilityAction> {
     if (actions == null) return emptyList()
+    val itemState = actions.itemState
+    val onAction = actions.onAction
+    if (itemState != null && onAction != null) {
+        return itemState.menu
+            .filter { it.blockedReason == null }
+            .map { entry -> CustomAccessibilityAction(entry.label) { onAction(entry.action); true } }
+    }
     val playLabel = stringResource(R.string.detail_play)
     val myListLabel = stringResource(
         if (actions.isInMyList) R.string.library_menu_remove_my_list else R.string.library_menu_add_my_list,

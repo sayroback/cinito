@@ -100,29 +100,35 @@ data class DownloadEntry(
     val complete get() = !directPlay && metadataReady && selected.isNotEmpty() && !checking &&
         files.filter { it.index in selected }.all { it.isVerifiedComplete }
 
+    /** «Sin archivos»: the files were erased on purpose; the row stays for History and Mi lista. */
+    val filesRemoved get() = !directPlay && metadataReady && files.isNotEmpty() && selected.isNotEmpty() &&
+        engineId == null && files.all { it.uri == null && it.progress <= 0.0 && it.verifiedBytes <= 0L }
+
     fun controlsBusy(): Boolean = isDeleting || lifecycleState == EntryLifecycleState.PREPARING ||
         lifecycleState == EntryLifecycleState.PAUSING || lifecycleState == EntryLifecycleState.STOPPING ||
         lifecycleState == EntryLifecycleState.DELETING
 
+    /** User-visible state in Spanish: it reaches the screen, TalkBack and the status sort. */
     fun stateLabel(): String = when {
-        isDeleting || lifecycleState == EntryLifecycleState.DELETING -> "Removing…"
-        lifecycleState == EntryLifecycleState.PAUSING -> "Pausing…"
-        lifecycleState == EntryLifecycleState.STOPPING -> "Stopping…"
-        lifecycleState == EntryLifecycleState.PREPARING -> "Preparing…"
-        directPlay && engineId == null && error == null -> "Stopped"
-        directPlay && !paused && liveStatus()?.resting == true -> "Direct Play · resting"
-        paused || lifecycleState == EntryLifecycleState.PAUSED -> "Paused"
-        error != null || lifecycleState == EntryLifecycleState.ERROR -> "Needs attention"
-        !metadataReady -> "Waiting for peers"
-        liveStatus()?.seeding == true -> "Seeding"
-        complete || lifecycleState == EntryLifecycleState.COMPLETED -> "Complete"
+        isDeleting || lifecycleState == EntryLifecycleState.DELETING -> "Quitando…"
+        lifecycleState == EntryLifecycleState.PAUSING -> "Pausando…"
+        lifecycleState == EntryLifecycleState.STOPPING -> "Deteniendo…"
+        lifecycleState == EntryLifecycleState.PREPARING -> "Preparando…"
+        filesRemoved && error == null -> "Sin archivos"
+        directPlay && engineId == null && error == null -> "Detenido"
+        directPlay && !paused && liveStatus()?.resting == true -> "Por internet · en reposo"
+        paused || lifecycleState == EntryLifecycleState.PAUSED -> "En pausa"
+        error != null || lifecycleState == EntryLifecycleState.ERROR -> "Requiere atención"
+        !metadataReady -> "Esperando pares"
+        liveStatus()?.seeding == true -> "Compartiendo"
+        complete || lifecycleState == EntryLifecycleState.COMPLETED -> "Descargado"
         transferReason != null && transferStage != TransferStage.DOWNLOADING -> transferReason
         paused || (engineId == null && lifecycleState != EntryLifecycleState.DOWNLOADING) ||
             lifecycleState == EntryLifecycleState.PAUSED ||
-            lifecycleState == EntryLifecycleState.STOPPED -> "Paused"
-        checking -> "Checking saved data"
-        directPlay -> "Direct Play"
-        else -> "Downloading"
+            lifecycleState == EntryLifecycleState.STOPPED -> "En pausa"
+        checking -> "Verificando datos guardados"
+        directPlay -> "Por internet"
+        else -> "Descargando"
     }
 }
 
@@ -155,11 +161,12 @@ fun restoreValidationError(entry: DownloadEntry): String? {
 
 fun downloadSummaryLabel(entry: DownloadEntry, error: String? = null): String = when {
     entry.controlsBusy() -> entry.stateLabel()
-    error != null || entry.error != null -> "Needs attention"
-    entry.complete -> "Complete"
-    entry.directPlay && entry.engineId == null -> "Stopped"
+    error != null || entry.error != null -> "Requiere atención"
+    entry.filesRemoved -> "Sin archivos"
+    entry.complete -> "Descargado"
+    entry.directPlay && entry.engineId == null -> "Detenido"
     entry.paused || entry.lifecycleState == EntryLifecycleState.PAUSED ||
-        (entry.metadataReady && (entry.lifecycleState == EntryLifecycleState.STOPPED || entry.engineId == null)) -> "Paused"
+        (entry.metadataReady && (entry.lifecycleState == EntryLifecycleState.STOPPED || entry.engineId == null)) -> "En pausa"
     else -> entry.stateLabel()
 }
 

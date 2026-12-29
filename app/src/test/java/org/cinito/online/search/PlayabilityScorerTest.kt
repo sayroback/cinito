@@ -1,6 +1,5 @@
 package org.cinito.online.search
 
-import org.cinito.online.cast.WebOsCastMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -94,7 +93,7 @@ class PlayabilityScorerTest {
             hevc,
             PlayabilityContext(
                 isCastingToTv = true,
-                activeWebOsMode = WebOsCastMode.Browser,
+                tvCodecProfile = TvCodecProfile.BrowserConstrained,
                 requestedSeason = 1,
                 requestedEpisode = 3,
             ),

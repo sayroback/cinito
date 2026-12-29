@@ -28,14 +28,13 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import org.cinito.online.cast.CastSessionState
-import org.cinito.online.cast.WebOsCastMode
-import org.cinito.online.cast.WebOsRemoteKey
 import org.cinito.online.player.CinemaPlayerUiLogic
-import org.cinito.online.settings.SubtitleStyleConfig
 import org.cinito.online.ui.player.remote.CastDpadSheetContent
 import org.cinito.online.ui.player.remote.CastInfoPanel
+import org.cinito.online.ui.player.remote.CastMediaOverlayState
 import org.cinito.online.ui.player.remote.CastRemoteHeader
 import org.cinito.online.ui.player.remote.CastTransportDock
+import org.cinito.online.ui.player.remote.CastUiActions
 import org.cinito.online.ui.player.remote.RemoteAudioSheet
 import org.cinito.online.ui.player.remote.RemoteEpisodesSheet
 import org.cinito.online.ui.player.remote.RemoteSubtitleSheet
@@ -60,38 +59,16 @@ private enum class RemoteSheet {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CastRemoteOverlay(
-    title: String,
     castState: CastSessionState,
-    subtitleStyle: SubtitleStyleConfig = SubtitleStyleConfig(),
-    onUpdateSubtitleStyle: (SubtitleStyleConfig) -> Unit = {},
+    overlayState: CastMediaOverlayState = CastMediaOverlayState(),
+    actions: CastUiActions,
     onBack: () -> Unit,
-    onOpenCastDevices: () -> Unit,
-    onTogglePlayPause: () -> Unit,
-    onSeekTo: (Long) -> Unit,
-    onVolumeChange: (Float) -> Unit,
-    onToggleMute: (Boolean) -> Unit = {},
-    onSelectAudio: (Int) -> Unit = {},
-    onSelectSubtitle: (Int?) -> Unit = {},
-    onToggleTvSubtitles: (Boolean) -> Unit = {},
-    onPickLocalSubtitle: () -> Unit = {},
-    onSelectPlaylistIndex: (Int) -> Unit = {},
-    onSelectWebOsMode: (WebOsCastMode) -> Unit = {},
-    onSendRemoteKey: (WebOsRemoteKey) -> Unit = {},
-    onRetryCast: () -> Unit = {},
-    onStopPlaybackKeepTv: (() -> Unit)? = null,
-    onStopCastingToPhone: (() -> Unit)? = null,
-    onDisconnectTv: (() -> Unit)? = null,
-    isSavedInLibrary: Boolean = false,
-    onSaveToLibrary: (() -> Unit)? = null,
-    isInMyList: Boolean = false,
-    onToggleMyList: (() -> Unit)? = null,
-    downloadProgressPercent: Int? = null,
 ) {
     var activeSheet by remember { mutableStateOf(RemoteSheet.None) }
     // Hoisted above the layout branch: the panel keeps its scroll position across portrait/landscape.
     val infoScroll = rememberScrollState()
 
-    val resolvedTitle = title.ifBlank { castState.mediaTitle }
+    val resolvedTitle = overlayState.title.ifBlank { castState.mediaTitle }
     val formattedTitle = remember(resolvedTitle) {
         if (resolvedTitle.isBlank()) null else CinemaPlayerUiLogic.formatMediaTitle(resolvedTitle)
     }
@@ -108,10 +85,10 @@ fun CastRemoteOverlay(
             hasDlna = dev.hasDlna,
             castState = castState,
             formattedTitle = formattedTitle,
-            isInMyList = isInMyList,
-            onToggleMyList = onToggleMyList,
-            onRetryCast = onRetryCast,
-            onSelectWebOsMode = onSelectWebOsMode,
+            isInMyList = overlayState.isInMyList,
+            onToggleMyList = overlayState.onToggleMyList,
+            onRetryCast = actions.onRetryCast,
+            onSelectWebOsMode = actions.onSelectWebOsMode,
             onOpenAudioSheet = { activeSheet = RemoteSheet.Audio },
             onOpenSubtitleSheet = { activeSheet = RemoteSheet.Subtitles },
             onOpenControlSheet = { activeSheet = RemoteSheet.Control },
@@ -122,11 +99,11 @@ fun CastRemoteOverlay(
         CastTransportDock(
             modifier = modifier,
             castState = castState,
-            onTogglePlayPause = onTogglePlayPause,
-            onSeekTo = onSeekTo,
-            onSelectPlaylistIndex = onSelectPlaylistIndex,
-            onVolumeChange = onVolumeChange,
-            onToggleMute = onToggleMute,
+            onTogglePlayPause = actions.onTogglePlayPause,
+            onSeekTo = actions.onSeekTo,
+            onSelectPlaylistIndex = actions.onSelectPlaylistIndex,
+            onVolumeChange = actions.onVolumeChange,
+            onToggleMute = actions.onToggleMute,
         )
     }
 
@@ -148,13 +125,13 @@ fun CastRemoteOverlay(
             deviceName = dev.name,
             modeLabel = castState.activeModeLabel,
             onBack = onBack,
-            onOpenCastDevices = onOpenCastDevices,
-            downloadProgressPercent = if (castState.hasActiveMedia) downloadProgressPercent else null,
-            onSaveToLibrary = if (castState.hasActiveMedia) onSaveToLibrary else null,
-            isSavedInLibrary = castState.hasActiveMedia && isSavedInLibrary,
-            onWatchOnPhone = if (castState.hasActiveMedia) onStopCastingToPhone else null,
-            onStopPlayback = if (castState.hasActiveMedia) onStopPlaybackKeepTv else null,
-            onDisconnectTv = onDisconnectTv,
+            onOpenCastDevices = actions.onOpenDevices,
+            downloadProgressPercent = if (castState.hasActiveMedia) overlayState.downloadProgressPercent else null,
+            onSaveToLibrary = if (castState.hasActiveMedia) overlayState.onSaveToLibrary else null,
+            isSavedInLibrary = castState.hasActiveMedia && overlayState.isSavedInLibrary,
+            onWatchOnPhone = if (castState.hasActiveMedia) actions.onWatchOnPhone else null,
+            onStopPlayback = if (castState.hasActiveMedia) actions.onStopPlaybackKeepTv else null,
+            onDisconnectTv = actions.onDisconnectTv,
         )
 
         BoxWithConstraints(
@@ -194,11 +171,11 @@ fun CastRemoteOverlay(
                 RemoteSheet.Audio -> RemoteAudioSheet(
                     castState = castState,
                     onSelectAudio = { idx ->
-                        onSelectAudio(idx)
+                        actions.onSelectAudio(idx)
                         activeSheet = RemoteSheet.None
                     },
                     onSwitchMode = { mode ->
-                        onSelectWebOsMode(mode)
+                        actions.onSelectWebOsMode(mode)
                         activeSheet = RemoteSheet.None
                     },
                     onOpenDpad = { activeSheet = RemoteSheet.Control },
@@ -206,35 +183,35 @@ fun CastRemoteOverlay(
                 )
                 RemoteSheet.Subtitles -> RemoteSubtitleSheet(
                     castState = castState,
-                    subtitleStyle = subtitleStyle,
+                    subtitleStyle = overlayState.subtitleStyle,
                     onSelectSubtitle = { idx ->
-                        onSelectSubtitle(idx)
+                        actions.onSelectSubtitle(idx)
                         activeSheet = RemoteSheet.None
                     },
-                    onToggleTvSubtitles = onToggleTvSubtitles,
+                    onToggleTvSubtitles = actions.onToggleTvSubtitles,
                     onPickLocalSubtitle = {
                         activeSheet = RemoteSheet.None
-                        onPickLocalSubtitle()
+                        actions.onPickLocalSubtitle()
                     },
-                    onUpdateSubtitleStyle = onUpdateSubtitleStyle,
+                    onUpdateSubtitleStyle = actions.onUpdateSubtitleStyle,
                     onSwitchMode = { mode ->
-                        onSelectWebOsMode(mode)
+                        actions.onSelectWebOsMode(mode)
                         activeSheet = RemoteSheet.None
                     },
-                    onRemoteKey = onSendRemoteKey,
+                    onRemoteKey = actions.onSendRemoteKey,
                     onOpenDpad = { activeSheet = RemoteSheet.Control },
                     commandNotice = castState.commandNotice,
                 )
                 RemoteSheet.Episodes -> RemoteEpisodesSheet(
                     castState = castState,
                     onSelectIndex = { idx ->
-                        onSelectPlaylistIndex(idx)
+                        actions.onSelectPlaylistIndex(idx)
                         activeSheet = RemoteSheet.None
                     },
                     commandNotice = castState.commandNotice,
                 )
                 RemoteSheet.Control -> CastDpadSheetContent(
-                    onSendRemoteKey = onSendRemoteKey,
+                    onSendRemoteKey = actions.onSendRemoteKey,
                     commandNotice = castState.commandNotice,
                 )
                 RemoteSheet.None -> Unit

@@ -9,6 +9,7 @@ import okhttp3.mockwebserver.MockWebServer
 import org.cinito.online.metadata.AudioLanguageTag
 import org.cinito.online.network.DohProvider
 import org.cinito.online.network.HardenedNetworkClient
+import org.cinito.online.security.SecretStorage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue

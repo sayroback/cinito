@@ -72,7 +72,7 @@ class DownloadTelemetryTest {
     @Test fun waitingAndCheckingNotificationsAreHonest() {
         val entry = active()
         val waiting = active("waiting").copy(metadataReady = false, files = emptyList(), selected = emptySet())
-        assertEquals("Waiting for peers", downloadNotification(listOf(waiting))?.text)
+        assertEquals("Esperando fuentes", downloadNotification(listOf(waiting))?.text)
         assertEquals("200 B / 1000 B · 100 B/s · 2 peers · 1 waiting", downloadNotification(listOf(entry, waiting))?.text)
         val checking = entry.copy(status = entry.status!!.copy(checking = true, checkedPieces = 3, checkTotal = 10))
         assertEquals("Checking saved data · 30%", downloadNotification(listOf(checking))?.text)

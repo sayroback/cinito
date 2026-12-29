@@ -420,7 +420,7 @@ fun SettingsScreen(
                     SettingRow(
                         title = "Delete downloaded files",
                         titleColor = colors.error,
-                        supporting = "Erases every saved download from the phone. The library list stays.",
+                        supporting = "Erases every download CiniTo saved. The library list stays and the pinned versions are forgotten. Videos from your own folder are never touched.",
                     ) {
                         OutlinedButton(
                             onClick = onClearAll,

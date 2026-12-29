@@ -86,13 +86,16 @@ import org.cinito.online.ui.theme.CinemaCompactSearchField
 import org.cinito.online.ui.theme.CinemaSpacing
 import org.cinito.online.ui.theme.tabular
 import webtor.app.DownloadEntry
+import webtor.app.PinnedSource
+import webtor.app.PrimaryAction
+import webtor.app.SavedTitle
 
 @Composable
 fun DiscoverScreen(
     state: DiscoverUiState,
     metadataEnabled: Boolean,
     catalogRegion: CatalogRegion,
-    library: List<DownloadEntry>,
+    savedTitles: List<SavedTitle>,
     onRefresh: () -> Unit,
     onSelectCategoryTab: (DiscoverCategoryTab) -> Unit,
     onSelectFeed: (CatalogFeed) -> Unit,
@@ -107,6 +110,14 @@ fun DiscoverScreen(
     onFallbackDirectSearch: (String, SearchCategory) -> Unit,
     castState: CastSessionState = CastSessionState(),
     onOpenCast: (() -> Unit)? = null,
+    /** Finished downloads of the app (⬇ badge on posters). */
+    library: List<DownloadEntry> = emptyList(),
+    /** Pinned versions (PushPin badge on posters). */
+    pins: List<PinnedSource> = emptyList(),
+    /** Primary action of a catalog title for the hero button (destination + cost); null → «Buscar versión». */
+    primaryActionFor: ((MediaMetadata) -> PrimaryAction)? = null,
+    /** Runs the hero's primary action when it is not a search (play pinned / copy). */
+    onPlayPrimary: ((MediaMetadata) -> Unit)? = null,
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -132,7 +143,7 @@ fun DiscoverScreen(
         }
     }
 
-    val libraryIndex = remember(library) { buildCatalogLibraryIndex(library.map { it.title }) }
+    val libraryIndex = remember(savedTitles, library, pins) { buildCatalogLibraryIndex(savedTitles, library, pins) }
     val displayedItems = remember(
         isSearchMode,
         state.catalogSearchResults,
@@ -404,6 +415,8 @@ fun DiscoverScreen(
                             items = heroItems,
                             libraryIndex = libraryIndex,
                             onOpenMedia = onOpenMedia,
+                            primaryActionFor = primaryActionFor,
+                            onPlayPrimary = onPlayPrimary,
                         )
                     }
                 }
@@ -497,6 +510,8 @@ fun DiscoverScreen(
                     CatalogPosterCard(
                         item = meta,
                         inLibrary = inLib,
+                        isDownloaded = libraryIndex.isDownloaded(meta),
+                        isPinned = libraryIndex.isPinned(meta),
                         showTypeTag = state.categoryTab == DiscoverCategoryTab.All || isSearchMode,
                         onClick = { onOpenMedia(meta) },
                     )

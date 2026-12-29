@@ -73,10 +73,10 @@ class DirectPlayTest {
     }
     @Test fun streamingTelemetryDescribesCacheWithoutFullDownloadEta() {
         val entry=entry()
-        assertTrue(entryTelemetry(entry).contains("cached"))
+        assertTrue(entryTelemetry(entry).contains("en caché"))
         assertFalse(entryTelemetry(entry).contains(" of "))
         val notification=downloadNotification(listOf(entry))!!
-        assertTrue(notification.text.startsWith("Direct Play"))
+        assertTrue(notification.text.startsWith("Por internet"))
         assertEquals(0,notification.progress)
     }
 }

@@ -84,10 +84,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
-import org.cinito.online.cast.CastDevice
 import org.cinito.online.cast.CastSessionState
-import org.cinito.online.cast.WebOsCastMode
-import org.cinito.online.cast.WebOsRemoteKey
 import org.cinito.online.player.CinemaPlayerController
 import org.cinito.online.player.CinemaPlayerUiLogic
 import org.cinito.online.player.NextEpisodePromptMode
@@ -118,25 +115,7 @@ fun CinemaPlayerScreen(
     onRequestPip: () -> Unit,
     onPickLocalSubtitle: () -> Unit,
     onSelectPlaylistIndex: (Int) -> Unit,
-    onStartCastDiscovery: () -> Unit,
-    onRefreshCastDiscovery: () -> Unit = onStartCastDiscovery,
-    onStopCastDiscovery: () -> Unit,
-    onSelectCastDevice: (CastDevice) -> Unit,
-    onConnectCastByIp: (String, onError: (String) -> Unit, onSuccess: () -> Unit) -> Unit = { _, _, _ -> },
-    onSelectWebOsMode: (WebOsCastMode) -> Unit = {},
-    onRetryCast: () -> Unit = {},
-    onCastSelectPlaylistIndex: (Int) -> Unit = onSelectPlaylistIndex,
-    onCastTogglePlayPause: () -> Unit,
-    onCastSeekTo: (Long) -> Unit,
-    onCastVolume: (Float) -> Unit,
-    onCastToggleMute: (Boolean) -> Unit = {},
-    onCastSelectSubtitle: (Int?) -> Unit,
-    onCastToggleTvSubtitles: (Boolean) -> Unit = {},
-    onCastSelectAudio: (Int) -> Unit = {},
-    onCastSendRemoteKey: (WebOsRemoteKey) -> Unit = {},
-    onCastStopPlaybackKeepTv: (() -> Unit)? = null,
-    onStopCastingToPhone: () -> Unit,
-    onCastDisconnectTv: (() -> Unit)? = null,
+    onOpenCastDevices: () -> Unit,
     onSaveDirectPlay: ((DownloadEntry) -> Unit)? = null,
     onOpenExternalCast: () -> Unit,
     isInMyList: Boolean = false,
@@ -302,23 +281,6 @@ fun CinemaPlayerScreen(
         } else {
             autoNextCountdownSec = 5
         }
-    }
-
-    var castDiscoveryStartedAtMs by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(activeSheet) {
-        if (activeSheet == PlayerSheet.Cast) {
-            castDiscoveryStartedAtMs = System.currentTimeMillis()
-            onStartCastDiscovery()
-        } else if (castDiscoveryStartedAtMs > 0L) {
-            val elapsed = System.currentTimeMillis() - castDiscoveryStartedAtMs
-            val remaining = (2_500L - elapsed).coerceAtLeast(0L)
-            if (remaining > 0L) delay(remaining)
-            castDiscoveryStartedAtMs = 0L
-            onStopCastDiscovery()
-        }
-    }
-    DisposableEffect(Unit) {
-        onDispose { onStopCastDiscovery() }
     }
 
     fun triggerSeekFeedback(deltaMs: Long, isLeft: Boolean) {
@@ -744,7 +706,8 @@ fun CinemaPlayerScreen(
                     )
                 }
 
-                val canSaveDirectPlay = activeEntry != null && activeEntry.directPlay && onSaveDirectPlay != null
+                val saveDirectPlayEntry = activeEntry?.takeIf { it.directPlay }
+                val saveDirectPlayFn = onSaveDirectPlay
                 val p2pTelemetryLabel = if (activeEntry != null && !activeEntry.complete) {
                     "↓ ${formatSpeed(dlSpeed)} · $numPeers fuentes"
                 } else {
@@ -757,16 +720,16 @@ fun CinemaPlayerScreen(
                         isLandscape = isLandscape,
                         isSavedInLibrary = activeEntry != null && !activeEntry.directPlay,
                         p2pTelemetryLabel = p2pTelemetryLabel,
-                        onSaveToLibrary = if (canSaveDirectPlay) {
+                        onSaveToLibrary = if (saveDirectPlayEntry != null && saveDirectPlayFn != null) {
                             {
                                 interactTick++
-                                onSaveDirectPlay!!(activeEntry!!)
+                                saveDirectPlayFn(saveDirectPlayEntry)
                             }
                         } else null,
                         onBack = onBack,
                         onOpenCast = {
                             interactTick++
-                            activeSheet = PlayerSheet.Cast
+                            onOpenCastDevices()
                         },
                         onRequestPip = {
                             interactTick++
@@ -936,34 +899,6 @@ fun CinemaPlayerScreen(
                     modifier = Modifier.align(promptAlign),
                 )
             }
-        } else if (!state.isInPipMode && castState.isConnected) {
-            CastRemoteOverlay(
-                title = castState.mediaTitle.ifBlank { state.title },
-                castState = castState,
-                subtitleStyle = state.subtitleStyle,
-                onUpdateSubtitleStyle = onUpdateSubtitleStyle,
-                onBack = onBack,
-                onOpenCastDevices = { activeSheet = PlayerSheet.Cast },
-                onTogglePlayPause = onCastTogglePlayPause,
-                onSeekTo = onCastSeekTo,
-                onVolumeChange = onCastVolume,
-                onToggleMute = onCastToggleMute,
-                onSelectAudio = onCastSelectAudio,
-                onSelectSubtitle = onCastSelectSubtitle,
-                onToggleTvSubtitles = onCastToggleTvSubtitles,
-                onPickLocalSubtitle = onPickLocalSubtitle,
-                onSelectPlaylistIndex = onCastSelectPlaylistIndex,
-                onSelectWebOsMode = onSelectWebOsMode,
-                onSendRemoteKey = onCastSendRemoteKey,
-                onRetryCast = onRetryCast,
-                onStopPlaybackKeepTv = onCastStopPlaybackKeepTv,
-                onStopCastingToPhone = onStopCastingToPhone,
-                onDisconnectTv = onCastDisconnectTv,
-                isSavedInLibrary = activeEntry != null && !activeEntry.directPlay,
-                onSaveToLibrary = if (activeEntry != null && activeEntry.directPlay && onSaveDirectPlay != null) {
-                    { onSaveDirectPlay(activeEntry) }
-                } else null,
-            )
         } else if (state.isInPipMode && castState.isConnected) {
             Column(
                 modifier = Modifier
@@ -1057,42 +992,7 @@ fun CinemaPlayerScreen(
                         onSelectPlaylistIndex(idx)
                     },
                 )
-                PlayerSheet.Cast -> CastDeviceSheetContent(
-                    castState = castState,
-                    onRefreshDiscovery = onRefreshCastDiscovery,
-                    onSelectDevice = { dev ->
-                        activeSheet = PlayerSheet.None
-                        onSelectCastDevice(dev)
-                    },
-                    onConnectByIp = { ip, onError, onSuccess ->
-                        onConnectCastByIp(ip, onError) {
-                            onSuccess()
-                            activeSheet = PlayerSheet.None
-                        }
-                    },
-                    onSelectWebOsMode = onSelectWebOsMode,
-                    onTogglePlayPause = onCastTogglePlayPause,
-                    onVolumeChange = onCastVolume,
-                    onToggleMute = onCastToggleMute,
-                    onSelectSubtitle = onCastSelectSubtitle,
-                    onToggleTvSubtitles = onCastToggleTvSubtitles,
-                    onSelectAudio = onCastSelectAudio,
-                    onStopPlaybackKeepTv = onCastStopPlaybackKeepTv?.let { stopFn ->
-                        {
-                            activeSheet = PlayerSheet.None
-                            stopFn()
-                        }
-                    },
-                    onStopCasting = {
-                        activeSheet = PlayerSheet.None
-                        onStopCastingToPhone()
-                    },
-                    onOpenExternalFallback = {
-                        activeSheet = PlayerSheet.None
-                        onOpenExternalCast()
-                    },
-                )
-                PlayerSheet.None -> Unit
+                PlayerSheet.Cast, PlayerSheet.None -> Unit
             }
         }
     }

@@ -105,6 +105,12 @@ fun CineSettingsScreen(
     onNetworkPolicy: (TransferNetworkPolicy) -> Unit,
     onCleanupEngineCache: () -> Unit,
     onOpenAdvancedEngineSettings: () -> Unit,
+    onBackupPins: (Boolean) -> Unit = {},
+    onLocalMetadataLookup: (Boolean) -> Unit = {},
+    onScanLocalFolder: () -> Unit = {},
+    onAcknowledgeLocalVolume: () -> Unit = {},
+    onRestoreLocal: (webtor.app.local.LocalItem) -> Unit = {},
+    onExportBetaDiagnostics: () -> Unit = {},
 ) {
     var showTorznabDialog by remember { mutableStateOf(false) }
     var showTmdbDialog by remember { mutableStateOf(false) }
@@ -443,24 +449,24 @@ fun CineSettingsScreen(
             }
         }
 
+        item(key = "library") {
+            SettingsCard(LibrarySettingsModel.CARD_TITLE) {
+                LibrarySettingsContent(
+                    prefs = prefs,
+                    engineState = engineState,
+                    nowMs = System.currentTimeMillis(),
+                    onBackupPins = onBackupPins,
+                    onLocalLookup = onLocalMetadataLookup,
+                    onPickFolder = onPickFolder,
+                    onScanNow = onScanLocalFolder,
+                    onAcknowledgeVolume = onAcknowledgeLocalVolume,
+                    onRestoreLocal = onRestoreLocal,
+                )
+            }
+        }
+
         item(key = "engine") {
             SettingsCard("Motor BitTorrent y almacenamiento") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Carpeta de descargas", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            text = "${engineState.storageFolderName} · ${formatBytes(engineState.freeBytes.coerceAtLeast(0L))} libres",
-                            style = MaterialTheme.typography.bodySmall.tabular(),
-                            color = CinemaColors.TextSecondary,
-                        )
-                    }
-                    OutlinedButton(onClick = onPickFolder) { Text("Cambiar") }
-                }
-                SettingsDivider()
                 RowSwitch(
                     title = "Direct Play por defecto al abrir torrent",
                     subtitle = "Transmite en memoria RAM sin guardar el archivo completo salvo que elijas Descargar.",
@@ -486,6 +492,12 @@ fun CineSettingsScreen(
                     }
                 }
                 SettingsDivider()
+                OutlinedButton(
+                    onClick = onExportBetaDiagnostics,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Exportar diagnóstico beta (Cast y red)")
+                }
                 Text(
                     text = "CiniTo v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · Engine Rust + Media3 + NextLib FFmpeg",
                     style = MaterialTheme.typography.bodySmall.tabular(),

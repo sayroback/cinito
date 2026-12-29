@@ -39,7 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import org.cinito.online.R
-import org.cinito.online.cast.WebOsRemoteKey
+import org.cinito.online.cast.TvRemoteKey
 import org.cinito.online.ui.theme.CinemaColors
 import org.cinito.online.ui.theme.CinemaSizes
 import org.cinito.online.ui.theme.CinemaSpacing
@@ -50,7 +50,7 @@ import org.cinito.online.ui.theme.CinemaSpacing
  */
 @Composable
 internal fun CastDpadSheetContent(
-    onSendRemoteKey: (WebOsRemoteKey) -> Unit,
+    onSendRemoteKey: (TvRemoteKey) -> Unit,
     commandNotice: String?,
 ) {
     val paneTitle = stringResource(R.string.cast_dpad_title)
@@ -67,14 +67,10 @@ internal fun CastDpadSheetContent(
             style = MaterialTheme.typography.titleMedium,
             color = CinemaColors.TextPrimary,
         )
-        commandNotice?.let { notice ->
-            Text(
-                text = notice,
-                style = MaterialTheme.typography.bodySmall,
-                color = CinemaColors.Danger,
-                textAlign = TextAlign.Center,
-            )
-        }
+        CastCommandNoticeText(
+            notice = commandNotice,
+            textAlign = TextAlign.Center,
+        )
         Text(
             text = stringResource(R.string.cast_dpad_hint),
             style = MaterialTheme.typography.labelMedium,
@@ -83,24 +79,24 @@ internal fun CastDpadSheetContent(
         )
         Spacer(Modifier.size(CinemaSpacing.xxs))
         DpadKey(Icons.Default.KeyboardArrowUp, stringResource(R.string.cast_dpad_up)) {
-            onSendRemoteKey(WebOsRemoteKey.UP)
+            onSendRemoteKey(TvRemoteKey.UP)
         }
         Row(
             horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             DpadKey(Icons.AutoMirrored.Filled.KeyboardArrowLeft, stringResource(R.string.cast_dpad_left)) {
-                onSendRemoteKey(WebOsRemoteKey.LEFT)
+                onSendRemoteKey(TvRemoteKey.LEFT)
             }
             DpadOkKey(stringResource(R.string.cast_dpad_ok)) {
-                onSendRemoteKey(WebOsRemoteKey.ENTER)
+                onSendRemoteKey(TvRemoteKey.ENTER)
             }
             DpadKey(Icons.AutoMirrored.Filled.KeyboardArrowRight, stringResource(R.string.cast_dpad_right)) {
-                onSendRemoteKey(WebOsRemoteKey.RIGHT)
+                onSendRemoteKey(TvRemoteKey.RIGHT)
             }
         }
         DpadKey(Icons.Default.KeyboardArrowDown, stringResource(R.string.cast_dpad_down)) {
-            onSendRemoteKey(WebOsRemoteKey.DOWN)
+            onSendRemoteKey(TvRemoteKey.DOWN)
         }
         Spacer(Modifier.size(CinemaSpacing.xxs))
         Row(
@@ -108,13 +104,13 @@ internal fun CastDpadSheetContent(
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
             DpadTextKey(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.cast_dpad_back)) {
-                onSendRemoteKey(WebOsRemoteKey.BACK)
+                onSendRemoteKey(TvRemoteKey.BACK)
             }
             DpadTextKey(Icons.Default.Info, stringResource(R.string.cast_dpad_info)) {
-                onSendRemoteKey(WebOsRemoteKey.INFO)
+                onSendRemoteKey(TvRemoteKey.INFO)
             }
             DpadTextKey(Icons.Default.Home, stringResource(R.string.cast_dpad_home)) {
-                onSendRemoteKey(WebOsRemoteKey.HOME)
+                onSendRemoteKey(TvRemoteKey.HOME)
             }
         }
     }

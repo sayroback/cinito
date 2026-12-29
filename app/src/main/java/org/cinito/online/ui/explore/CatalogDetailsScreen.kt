@@ -93,7 +93,7 @@ import coil3.compose.AsyncImage
 import kotlinx.coroutines.flow.distinctUntilChanged
 import org.cinito.online.R
 import org.cinito.online.cast.CastSessionState
-import org.cinito.online.cast.WebOsCastMode
+import org.cinito.online.search.TvCodecProfile
 import org.cinito.online.ui.player.CastTopBarActionButton
 import org.cinito.online.metadata.MediaEpisode
 import org.cinito.online.metadata.MediaKind
@@ -113,6 +113,19 @@ import org.cinito.online.ui.theme.CinemaSizes
 import org.cinito.online.ui.theme.CinemaSpacing
 import org.cinito.online.ui.theme.tabular
 import webtor.app.DownloadEntry
+import webtor.app.extractQuality
+import webtor.app.TitlePlayFacts
+import webtor.app.PrimaryKind
+import webtor.app.PrimaryActionResolver
+import webtor.app.ItemStateText
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material.icons.filled.PushPin
+import webtor.app.PinnedSource
+import webtor.app.pinFor
 import webtor.app.SavedFile
 import webtor.app.isVideoName
 import webtor.app.resumeFile
@@ -124,7 +137,7 @@ fun CatalogDetailsScreen(
     detail: CatalogDetailState,
     library: List<DownloadEntry>,
     isCastingToTv: Boolean = false,
-    activeWebOsMode: WebOsCastMode? = null,
+    tvCodecProfile: TvCodecProfile = TvCodecProfile.None,
     castState: CastSessionState = CastSessionState(),
     onOpenCast: (() -> Unit)? = null,
     onBack: () -> Unit,
@@ -148,6 +161,14 @@ fun CatalogDetailsScreen(
     onScrollChanged: (Int, Int) -> Unit,
     isInMyList: Boolean = false,
     onToggleMyList: (() -> Unit)? = null,
+    /** All pinned versions; the pin of the visible season/episode is derived here (most specific scope). */
+    pins: List<PinnedSource> = emptyList(),
+    /** Pin (or unpin when it already is the pinned one) [result] for this title/season/episode. */
+    onTogglePin: ((TorrentSearchResult, Int?, Int?) -> Unit)? = null,
+    /** Real download of [result] (no chooser): «Descarga iniciada · en Mi lista». */
+    onDownloadResult: ((TorrentSearchResult, String) -> Unit)? = null,
+    /** Streams the pinned version (its magnet) when it is the primary action. */
+    onPlayPinned: ((PinnedSource, String) -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
 
@@ -163,6 +184,9 @@ fun CatalogDetailsScreen(
             .collect { (idx, off) -> onScrollChanged(idx, off) }
     }
 
+    val activePin = remember(pins, media.id, seasonArg, epArg) {
+        pinFor(pins, media.id, seasonArg, epArg)
+    }
     val libraryHashes = remember(library) {
         library.map { it.key.lowercase(Locale.ROOT) }.toSet()
     }
@@ -172,7 +196,7 @@ fun CatalogDetailsScreen(
         detail.selectedSeason,
         detail.selectedEpisode,
         isCastingToTv,
-        activeWebOsMode,
+        tvCodecProfile,
         libraryHashes,
     ) {
         PlayabilityContext(
@@ -180,7 +204,7 @@ fun CatalogDetailsScreen(
             requestedSeason = if (media.type == "series") detail.selectedSeason else null,
             requestedEpisode = if (media.type == "series") detail.selectedEpisode else null,
             isCastingToTv = isCastingToTv,
-            activeWebOsMode = activeWebOsMode,
+            tvCodecProfile = tvCodecProfile,
             inLibraryHashes = libraryHashes,
         )
     }
@@ -535,83 +559,67 @@ fun CatalogDetailsScreen(
             ) {
                 // Canonical order (§6.2): 2. Single primary CTA + context line
                 val findSourcesClickLabel = stringResource(R.string.a11y_find_sources_for, media.title)
-                val isFindSourceAction = matchingLibraryEntry == null && bestAuto == null && !detail.isSearching
+                // Primary CTA (R-ID-3/10): label and onClickLabel come from PrimaryActionResolver and name the
+                // destination ("Reproducir · 1080p, por internet"), never an implicit download.
+                val pinResults = detail.rawResults
+                val pinDead = remember(activePin, pinResults, assessmentsById) {
+                    isPinDead(activePin, pinResults, assessmentsById)
+                }
+                val phoneCopy = matchingLibraryEntry?.takeIf { it.complete && !it.directPlay }
+                val primary = PrimaryActionResolver.resolve(
+                    TitlePlayFacts(
+                        hasPhoneCopy = phoneCopy != null,
+                        hasPinned = activePin != null,
+                        pinDead = pinDead,
+                        pinnedQuality = activePin?.quality,
+                        hasLastSource = matchingLibraryEntry != null,
+                        lastSourceQuality = matchingLibraryEntry?.title?.let { extractQuality(it) },
+                        castActive = isCastingToTv,
+                    ),
+                )
+                // Without a pin or library copy, the auto-picked release is still played (online), named as such.
+                val autoPlay = primary.kind == PrimaryKind.SearchVersion && !pinDead && bestAuto != null
+                val primaryLabel = when {
+                    autoPlay && isCastingToTv -> ItemStateText.PLAY_ON_TV
+                    autoPlay -> ItemStateText.playOnline(extractQuality(bestAuto?.title.orEmpty()))
+                    else -> primary.label
+                }
+                val primaryClickLabel = when {
+                    autoPlay && isCastingToTv -> ItemStateText.CLICK_ON_TV
+                    autoPlay -> ItemStateText.CLICK_ONLINE
+                    else -> primary.onClickLabel
+                }
+                val isFindSourceAction = primary.kind == PrimaryKind.SearchVersion && !autoPlay
+                val pinnedStream = activePin?.takeIf { primary.kind == PrimaryKind.PlayPinned }
                 Column(verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs)) {
                     Button(
                         onClick = {
                             when {
-                                matchingLibraryEntry != null ->
+                                primary.kind == PrimaryKind.PlayOnPhone && matchingLibraryEntry != null ->
                                     onPlayLibraryEntry(matchingLibraryEntry, seasonArg, epArg)
-                                bestAuto != null ->
+                                pinnedStream != null ->
+                                    onPlayPinned?.invoke(pinnedStream, targetLabel)
+                                        ?: onSearchMoreInTab()
+                                primary.kind == PrimaryKind.PlayLast && matchingLibraryEntry != null ->
+                                    onPlayLibraryEntry(matchingLibraryEntry, seasonArg, epArg)
+                                autoPlay && bestAuto != null ->
                                     onStreamResult(bestAuto, seasonArg, epArg, targetLabel)
                                 else ->
                                     onSearchMoreInTab()
                             }
                         },
-                        enabled = matchingLibraryEntry != null || bestAuto != null || !detail.isSearching,
+                        enabled = !isFindSourceAction || !detail.isSearching,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CinemaColors.Primary,
+                            contentColor = CinemaColors.OnPrimary,
+                        ),
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = CinemaSizes.buttonPrimary)
-                            .then(
-                                if (isFindSourceAction) {
-                                    Modifier.semantics { onClick(label = findSourcesClickLabel, action = null) }
-                                } else {
-                                    Modifier
-                                },
-                            ),
+                            .semantics { onClick(label = primaryClickLabel, action = null) },
                     ) {
                         when {
-                            matchingLibraryEntry != null -> {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
-                                Spacer(Modifier.width(CinemaSpacing.xs))
-                                val epCode = if (media.type == "series" && detail.selectedEpisode != null) {
-                                    formatSeasonEpisodeCode(detail.selectedSeason, detail.selectedEpisode)
-                                } else {
-                                    null
-                                }
-                                val ctaLabel = when {
-                                    isCastingToTv && epCode != null ->
-                                        stringResource(R.string.detail_continue_on_tv_episode, epCode)
-                                    isCastingToTv ->
-                                        stringResource(R.string.detail_continue_on_tv)
-                                    epCode != null ->
-                                        stringResource(R.string.detail_continue_episode, epCode)
-                                    resumeBadgeLabel != null ->
-                                        stringResource(R.string.detail_continue)
-                                    else ->
-                                        stringResource(R.string.detail_play)
-                                }
-                                Text(
-                                    text = ctaLabel,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            bestAuto != null -> {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
-                                Spacer(Modifier.width(CinemaSpacing.xs))
-                                val epCode = if (media.type == "series" && detail.selectedEpisode != null) {
-                                    formatSeasonEpisodeCode(detail.selectedSeason, detail.selectedEpisode)
-                                } else {
-                                    null
-                                }
-                                val ctaLabel = when {
-                                    isCastingToTv && epCode != null ->
-                                        stringResource(R.string.detail_continue_on_tv_episode, epCode)
-                                    isCastingToTv ->
-                                        stringResource(R.string.detail_continue_on_tv)
-                                    epCode != null ->
-                                        "${stringResource(R.string.detail_play)} $epCode"
-                                    else ->
-                                        stringResource(R.string.detail_play)
-                                }
-                                Text(
-                                    text = ctaLabel,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            detail.isSearching -> {
+                            isFindSourceAction && detail.isSearching -> {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(18.dp),
                                     strokeWidth = 2.dp,
@@ -619,25 +627,34 @@ fun CatalogDetailsScreen(
                                 )
                                 Spacer(Modifier.width(CinemaSpacing.sm))
                                 Text(
-                                    text = "Buscando mejor fuente (${detail.completedProviders}/${detail.totalProviders})…",
+                                    text = stringResource(
+                                        R.string.detail_searching_version,
+                                        detail.completedProviders,
+                                        detail.totalProviders,
+                                    ),
                                     style = MaterialTheme.typography.labelLarge.tabular(),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            else -> {
+                            isFindSourceAction -> {
                                 Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(CinemaSpacing.xs))
-                                Text(
-                                    text = stringResource(R.string.detail_find_source),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Text(text = primaryLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            else -> {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(CinemaSpacing.xs))
+                                Text(text = primaryLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
 
-                    if (matchingLibraryEntry == null && bestAuto != null) {
+                    if (pinDead) {
+                        PinDeadLine(onSearchOther = onRetrySearch)
+                    }
+
+                    if (autoPlay && bestAuto != null) {
                         val bestSeeders = assessmentsById[bestAuto.id]?.effectiveSeeders ?: bestAuto.seeders
                         val bestSummary = listOfNotNull(
                             bestAuto.languageTag.shortLabel,
@@ -740,12 +757,11 @@ fun CatalogDetailsScreen(
                     }
                 }
 
-                // 4. Single-line library status row
-                if (matchingLibraryEntry != null) {
-                    val statusText = if (!resumeBadgeLabel.isNullOrBlank()) {
-                        stringResource(R.string.detail_status_in_library_episode, resumeBadgeLabel)
-                    } else {
-                        stringResource(R.string.detail_status_in_library)
+                // 4. Concrete state line (never «En tu biblioteca»): Descargado / Versión fijada.
+                if (phoneCopy != null || activePin != null) {
+                    val statusText = when {
+                        phoneCopy != null -> stringResource(R.string.badge_downloaded)
+                        else -> stringResource(R.string.badge_pinned)
                     }
                     Surface(
                         shape = RoundedCornerShape(CinemaRadius.md),
@@ -755,7 +771,13 @@ fun CatalogDetailsScreen(
                             .fillMaxWidth()
                             .heightIn(min = CinemaSizes.rowHeader)
                             .clip(RoundedCornerShape(CinemaRadius.md))
-                            .clickable { onOpenLibraryEntry(matchingLibraryEntry) },
+                            .then(
+                                if (matchingLibraryEntry != null) {
+                                    Modifier.clickable { onOpenLibraryEntry(matchingLibraryEntry) }
+                                } else {
+                                    Modifier
+                                },
+                            ),
                     ) {
                         Row(
                             modifier = Modifier
@@ -765,7 +787,7 @@ fun CatalogDetailsScreen(
                             horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                         ) {
                             Icon(
-                                imageVector = Icons.Default.CheckCircle,
+                                imageVector = if (phoneCopy != null) Icons.Default.CloudDownload else Icons.Default.PushPin,
                                 contentDescription = null,
                                 tint = CinemaColors.Secondary,
                                 modifier = Modifier.size(18.dp),
@@ -777,11 +799,6 @@ fun CatalogDetailsScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
-                            )
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = CinemaColors.TextSecondary,
                             )
                         }
                     }
@@ -1134,11 +1151,17 @@ fun CatalogDetailsScreen(
 
         items(displayList, key = { it.id }) { res ->
             val canInspect = res.description == null && !res.sourceRecordId.isNullOrBlank()
-            val inLibrary = isResultInLibrary(res, library)
+            val isDownloaded = isResultInLibrary(res, library)
+            val pinState = releasePinState(res, activePin, assessmentsById[res.id])
             Box(modifier = Modifier.padding(horizontal = CinemaSpacing.screen, vertical = CinemaSpacing.xxs)) {
                 TorrentReleaseCard(
                     result = res,
-                    inLibrary = inLibrary,
+                    isDownloaded = isDownloaded,
+                    isDownloading = isResultDownloading(res, library),
+                    pinState = pinState,
+                    onTogglePin = onTogglePin?.let { fn -> { fn(res, seasonArg, epArg) } },
+                    onDownload = onDownloadResult?.let { fn -> { fn(res, targetLabel) } },
+                    onSearchOther = onRetrySearch,
                     isEnriching = res.id in detail.enrichingIds,
                     assessment = assessmentsById[res.id],
                     isTopRecommended = res.id == topRecommendedId,
@@ -1334,6 +1357,34 @@ private fun EpisodeSelectorCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
+    }
+}
+
+/** «Esta versión ya no responde · Buscar otra»: polite live region, first focus on the action, ≥ 48 dp. */
+@Composable
+private fun PinDeadLine(onSearchOther: () -> Unit) {
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { focusRequester.requestFocus() } }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(R.string.detail_pin_dead_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = CinemaColors.Danger,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(
+            onClick = onSearchOther,
+            modifier = Modifier
+                .heightIn(min = CinemaSizes.touchMin)
+                .focusRequester(focusRequester),
+        ) {
+            Text(text = stringResource(R.string.release_pin_dead_action), maxLines = 1)
         }
     }
 }

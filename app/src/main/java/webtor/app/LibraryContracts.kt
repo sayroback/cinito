@@ -32,7 +32,7 @@ fun List<SavedTitle>.myList(hideAdult: Boolean, limit: Int = Int.MAX_VALUE): Lis
 fun List<DownloadEntry>.historyRows(hideAdult: Boolean, limit: Int = Int.MAX_VALUE): List<DownloadEntry> =
     deriveHistoryRows(hideAdult, limit)
 
-/** "Descargas": entries with `directPlay == false`. */
+/** All app downloads (`directPlay == false`), finished or not. Shelves use [transferRows] / [completedDownloadRows]. */
 fun List<DownloadEntry>.downloadRows(hideAdult: Boolean, limit: Int = Int.MAX_VALUE): List<DownloadEntry> =
     deriveDownloadRows(hideAdult, limit)
 
@@ -42,3 +42,11 @@ fun List<DownloadEntry>.downloadRows(hideAdult: Boolean, limit: Int = Int.MAX_VA
  */
 fun List<DownloadEntry>.continueRow(hideAdult: Boolean, limit: Int = 10): List<ContinueWatchingTarget> =
     deriveContinueRow(hideAdult, limit)
+
+/** "Descargas" (v2): only transfers that are active, paused or with error. Finished ones live in «En este teléfono». */
+fun List<DownloadEntry>.transferRows(hideAdult: Boolean, limit: Int = Int.MAX_VALUE): List<DownloadEntry> =
+    deriveTransferRows(hideAdult, limit)
+
+/** Finished downloads of the app (torrent half of «En este teléfono»), newest first. */
+fun List<DownloadEntry>.completedDownloadRows(hideAdult: Boolean, limit: Int = Int.MAX_VALUE): List<DownloadEntry> =
+    deriveCompletedDownloadRows(hideAdult, limit)

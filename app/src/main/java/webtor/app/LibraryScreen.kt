@@ -704,8 +704,8 @@ private fun StatusMark(entry: DownloadEntry) {
     val isPaused = entry.paused || entry.lifecycleState == EntryLifecycleState.PAUSED ||
         (entry.metadataReady && (entry.lifecycleState == EntryLifecycleState.STOPPED || entry.engineId == null))
     val (label, bg, fg) = when {
-        entry.error != null -> Triple("Needs attention", colors.errorContainer, colors.onErrorContainer)
-        entry.complete -> Triple("Complete", colors.primaryContainer, colors.onPrimaryContainer)
+        entry.error != null -> Triple("Requiere atención", colors.errorContainer, colors.onErrorContainer)
+        entry.complete -> Triple("Descargado", colors.primaryContainer, colors.onPrimaryContainer)
         isPaused -> Triple(entry.stateLabel(), colors.tertiaryContainer, colors.onTertiaryContainer)
         entry.controlsBusy() -> Triple(entry.stateLabel(), colors.tertiaryContainer, colors.onTertiaryContainer)
         else -> Triple(entry.stateLabel(), colors.primaryContainer, colors.onPrimaryContainer)

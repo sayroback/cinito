@@ -94,6 +94,27 @@ internal fun List<DownloadEntry>.deriveDownloadRows(
     return if (limit == Int.MAX_VALUE) sorted else sorted.take(limit)
 }
 
+/**
+ * «Descargas» (v2 §6): ONLY transfers that are not finished — active, paused or with error.
+ * A finished download moves to «En este teléfono» ([deriveCompletedDownloadRows]).
+ */
+internal fun List<DownloadEntry>.deriveTransferRows(
+    hideAdult: Boolean,
+    limit: Int,
+): List<DownloadEntry> =
+    deriveDownloadRows(hideAdult, Int.MAX_VALUE)
+        .filter { it.downloadShelfState() != DownloadShelfState.COMPLETED }
+        .let { if (limit == Int.MAX_VALUE) it else it.take(limit.coerceAtLeast(0)) }
+
+/** Verified downloads of the app (the torrent half of «En este teléfono»), newest first. */
+internal fun List<DownloadEntry>.deriveCompletedDownloadRows(
+    hideAdult: Boolean,
+    limit: Int,
+): List<DownloadEntry> =
+    deriveDownloadRows(hideAdult, Int.MAX_VALUE)
+        .filter { it.downloadShelfState() == DownloadShelfState.COMPLETED }
+        .let { if (limit == Int.MAX_VALUE) it else it.take(limit.coerceAtLeast(0)) }
+
 private val shelfResumeOrder = compareByDescending<ContinueWatchingTarget.Resume> {
     maxOf(it.file.bookmarkUpdatedAt, it.entry.lastPlayedAt ?: 0L, it.entry.addedAt)
 }

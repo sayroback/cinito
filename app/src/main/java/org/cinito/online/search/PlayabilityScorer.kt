@@ -1,11 +1,16 @@
 package org.cinito.online.search
 
-import org.cinito.online.cast.WebOsCastMode
 import org.cinito.online.metadata.MediaTitleParser
 import org.cinito.online.search.core.ReleaseFlags
 import java.util.Locale
 import kotlin.math.ln
 import kotlin.math.roundToInt
+
+enum class TvCodecProfile {
+    None,
+    StandardTv,
+    BrowserConstrained,
+}
 
 enum class PlayabilityVerdict(val label: String) {
     Optimal("Fluido"),
@@ -63,7 +68,7 @@ data class PlayabilityContext(
     val requestedSeason: Int? = null,
     val requestedEpisode: Int? = null,
     val isCastingToTv: Boolean = false,
-    val activeWebOsMode: WebOsCastMode? = null,
+    val tvCodecProfile: TvCodecProfile = TvCodecProfile.None,
     val inLibraryHashes: Set<String> = emptySet(),
 ) {
     companion object {
@@ -262,8 +267,8 @@ object PlayabilityScorer {
         }
 
         // 5. Cast / device compatibility hints
-        if (context.isCastingToTv) {
-            if (context.activeWebOsMode == WebOsCastMode.Browser &&
+        if (context.isCastingToTv || context.tvCodecProfile != TvCodecProfile.None) {
+            if (context.tvCodecProfile == TvCodecProfile.BrowserConstrained &&
                 (BROWSER_FRAGILE_VIDEO_REGEX.containsMatchIn(result.title) || HEAVY_AUDIO_REGEX.containsMatchIn(result.title))
             ) {
                 score -= 16.0

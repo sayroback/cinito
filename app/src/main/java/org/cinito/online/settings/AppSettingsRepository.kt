@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.update
 import org.cinito.online.metadata.CatalogRegion
 import org.cinito.online.network.DohProvider
 import org.cinito.online.search.SearchLanguageFilter
-import org.cinito.online.search.SecretStorage
+import org.cinito.online.security.SecretStorage
 
 enum class SubtitleEdgeStyle(val label: String) {
     DropShadow("Sombra"),
@@ -58,6 +58,13 @@ data class AppPreferences(
     val allowMobileData: Boolean = false,
     val hasTmdbApiKey: Boolean = false,
     val recentSearchQueries: List<String> = emptyList(),
+    /** Include pinned versions (magnets) in Android cloud backup. See PRIVACY.md. */
+    val backupPinsEnabled: Boolean = true,
+    /**
+     * Allow network lookups (TMDB/JustWatch) for videos found in the user's folder. Their file
+     * names are private, so this is a separate opt-in from [metadataLookupEnabled] and defaults to off.
+     */
+    val localMetadataLookupEnabled: Boolean = false,
 ) {
     companion object {
         val DEFAULT_PROVIDER_IDS: Set<String> = setOf(
@@ -249,6 +256,16 @@ class AppSettingsRepository(
         _preferences.update { it.copy(allowMobileData = allow) }
     }
 
+    fun setLocalMetadataLookupEnabled(enabled: Boolean) {
+        storage.putBoolean(KEY_LOCAL_METADATA_LOOKUP, enabled)
+        _preferences.update { it.copy(localMetadataLookupEnabled = enabled) }
+    }
+
+    fun setBackupPinsEnabled(enabled: Boolean) {
+        storage.putBoolean(KEY_BACKUP_PINS_ENABLED, enabled)
+        _preferences.update { it.copy(backupPinsEnabled = enabled) }
+    }
+
     fun addRecentSearchQuery(query: String) {
         val clean = query.trim().replace("\n", " ")
         if (clean.length < 2) return
@@ -332,6 +349,8 @@ class AppSettingsRepository(
                 ?.take(MAX_RECENT_SEARCHES)
                 ?.toList()
                 .orEmpty(),
+            backupPinsEnabled = storage.getBoolean(KEY_BACKUP_PINS_ENABLED, true),
+            localMetadataLookupEnabled = storage.getBoolean(KEY_LOCAL_METADATA_LOOKUP, false),
         )
     }
 
@@ -361,6 +380,8 @@ class AppSettingsRepository(
         private const val KEY_DISABLED_ADULT_PROVIDERS = "disabled_adult_provider_ids"
         private const val KEY_ALLOW_MOBILE_DATA = "allow_mobile_data"
         private const val KEY_RECENT_SEARCHES = "recent_search_queries_v1"
+        const val KEY_BACKUP_PINS_ENABLED = "backup_pins_enabled"
+        const val KEY_LOCAL_METADATA_LOOKUP = "local_metadata_lookup_enabled"
         private const val MAX_RECENT_SEARCHES = 10
     }
 }

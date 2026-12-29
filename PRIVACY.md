@@ -22,4 +22,15 @@ CiniTo contains **zero** advertisements, **zero** analytics SDKs, **zero** crash
 
 ## Local storage
 
-All library state, playback positions, preferences, cached metadata/posters, and Torznab, TMDB, and LG webOS SSAP pairing keys (encrypted via Android Keystore AES-256-GCM) stay exclusively on your device and are excluded from cloud backups.
+All library state, playback positions, preferences, cached metadata/posters, and Torznab, TMDB, and LG webOS SSAP pairing keys (encrypted via Android Keystore AES-256-GCM) stay on your device. Torznab, TMDB and LG webOS keys, local-folder data, hidden/ignored videos, and any storage-folder (SAF) URI are excluded from cloud backups.
+
+### Android cloud backup: "My list" and pinned versions
+
+Two items are the exception and **are included** in Android's automatic backup (Google Drive backup / device-to-device transfer), so they come back after a reinstall or a new phone:
+
+- **My list** (titles you marked: name, year, poster URL).
+- **Pinned versions** (the exact release you chose for a title, season or episode): release name, size, quality/language labels, provider, **BitTorrent infohash and full magnet link**.
+
+This means the magnet links of your pinned versions are stored in your Google account's Android backup, which reveals which releases you chose to watch. CiniTo itself never sends them anywhere; the backup is performed by Android and governed by Google's terms.
+
+To keep pinned versions out of the cloud backup: turn off **Settings > Include pinned versions in backup** (setting `backup_pins_enabled`). CiniTo then keeps them in a separate local file that is never backed up, and removes the copy from the backed-up file; Android may keep a backup made earlier until it is replaced by the next backup or deleted. You can also disable Android backup entirely under system Settings > Google > Backup, or delete the existing backup there. "My list" can only be excluded by disabling Android backup.

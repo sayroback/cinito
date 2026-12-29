@@ -25,3 +25,20 @@ sealed interface CastCommandResult {
         }
     }
 }
+
+/**
+ * Cancellation-safe replacement for `runCatching` around suspending calls.
+ * Always rethrows real coroutine [CancellationException]s while still returning failure
+ * when a local `withTimeout` expires and the caller coroutine remains active.
+ */
+internal suspend inline fun <T> runCancellableCatching(block: () -> T): Result<T> = try {
+    Result.success(block())
+} catch (ce: CancellationException) {
+    if (ce is TimeoutCancellationException && currentCoroutineContext().isActive) {
+        Result.failure(ce)
+    } else {
+        throw ce
+    }
+} catch (t: Throwable) {
+    Result.failure(t)
+}

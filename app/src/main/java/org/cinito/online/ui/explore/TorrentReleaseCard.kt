@@ -22,10 +22,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Bolt
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material3.Button
@@ -36,10 +37,15 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,6 +57,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -94,13 +106,16 @@ private val RESOLUTION_BADGE_REGEX = Regex("""^(2160p|4k|1080p|720p|480p)$""", R
  * - Row A: Quality, audio, subtitles (+18, in-downloads at end) in 1-line LazyRow | verdict + seeders.
  * - Row B: Size, codec/HDR, episode on left | measured speed / stalled / retry on right.
  * - Row C: Release name (1 line with MiddleEllipsis; tap/long-press expands full name).
- * - Row D: Primary "Reproducir", tonal "Descargar", compact 32dp audio probe icon, and ⋮ overflow.
+ * - Row D (v2, §3/§6): Reproducir · Descargar · Fijar versión (PushPin toggle) · ⋮, every target ≥ 48 dp.
+ *   «Descargar» downloads for real; «Fijar» only pins this exact release (and implies Mi lista); the
+ *   audio probe lives in the ⋮ menu. With a large font the row wraps into two rows.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TorrentReleaseCard(
     result: TorrentSearchResult,
-    inLibrary: Boolean,
+    /** True only for a verified, finished download of this exact release (badge «Descargado»), not for a sample or a transfer in progress. */
+    isDownloaded: Boolean,
     isEnriching: Boolean,
     assessment: PlayabilityAssessment? = null,
     isTopRecommended: Boolean = false,
@@ -113,6 +128,16 @@ fun TorrentReleaseCard(
     onChooseFiles: () -> Unit,
     modifier: Modifier = Modifier,
     searchQuery: String? = null,
+    /** A transfer of exactly this release is in the library but not finished (button says «Descargando»). */
+    isDownloading: Boolean = false,
+    /** «Fijar versión» state of this exact release. */
+    pinState: ReleasePinState = ReleasePinState.None,
+    /** Toggles the pin of this release; null hides the Fijar button. */
+    onTogglePin: (() -> Unit)? = null,
+    /** Real download («Descarga iniciada · en Mi lista»); null falls back to the file chooser. */
+    onDownload: (() -> Unit)? = null,
+    /** Moves focus to «Buscar otra» when the pinned release is dead (set by the host list, once). */
+    onSearchOther: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val app = remember(context) { context.applicationContext as WebtorApp }
@@ -171,7 +196,7 @@ fun TorrentReleaseCard(
             color = when {
                 isProbingSwarm -> CinemaColors.Gold.copy(alpha = 0.72f)
                 isVerifiedWorking -> CinemaColors.Secondary.copy(alpha = 0.65f)
-                inLibrary -> CinemaColors.Secondary.copy(alpha = 0.48f)
+                isDownloaded -> CinemaColors.Secondary.copy(alpha = 0.48f)
                 isTopRecommended -> CinemaColors.Secondary.copy(alpha = 0.55f)
                 else -> CinemaColors.HairlineBorder
             },
@@ -240,7 +265,16 @@ fun TorrentReleaseCard(
                             )
                         }
                     }
-                    if (inLibrary) {
+                    if (pinState != ReleasePinState.None) {
+                        item(key = "pinned") {
+                            ReleaseStateBadge(
+                                icon = Icons.Default.PushPin,
+                                text = stringResource(R.string.release_badge_pinned),
+                                tint = if (pinState == ReleasePinState.Dead) CinemaColors.Danger else CinemaColors.PrimarySoft,
+                            )
+                        }
+                    }
+                    if (isDownloaded) {
                         item(key = "in_downloads") {
                             Surface(
                                 modifier = Modifier.heightIn(min = CinemaSizes.badge),
@@ -254,7 +288,7 @@ fun TorrentReleaseCard(
                                     horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.CheckCircle,
+                                        imageVector = Icons.Default.DownloadDone,
                                         contentDescription = null,
                                         tint = CinemaColors.Secondary,
                                         modifier = Modifier.size(12.dp),
@@ -298,12 +332,11 @@ fun TorrentReleaseCard(
                 val metaParts = buildList {
                     result.sizeText?.takeIf { it.isNotBlank() }?.let { add(it) }
                     addAll(secondarySpecs)
-                    if (isCastingToTv) add("Enviar a TV")
                 }
                 Text(
                     text = metaParts.joinToString(" · "),
                     style = MaterialTheme.typography.labelMedium.tabular(),
-                    color = if (isCastingToTv) CinemaColors.Secondary else CinemaColors.TextSecondary,
+                    color = CinemaColors.TextSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
@@ -314,7 +347,7 @@ fun TorrentReleaseCard(
                 when {
                     isVerifiedWorking && probe != null -> {
                         Text(
-                            text = "✓ ↓ ${formatSpeed(probe.measuredDownloadBps)}",
+                            text = stringResource(R.string.release_verified_speed, formatSpeed(probe.measuredDownloadBps)),
                             style = MaterialTheme.typography.labelSmall.tabular(),
                             color = CinemaColors.Secondary,
                             fontWeight = FontWeight.SemiBold,
@@ -325,7 +358,7 @@ fun TorrentReleaseCard(
 
                     connectedPeersNoFlow != null && !isFailedDead -> {
                         Text(
-                            text = "◐ ${stringResource(R.string.release_swarm_stalled, connectedPeersNoFlow)}",
+                            text = stringResource(R.string.release_swarm_stalled, connectedPeersNoFlow),
                             style = MaterialTheme.typography.labelSmall.tabular(),
                             color = CinemaColors.Gold,
                             fontWeight = FontWeight.SemiBold,
@@ -404,165 +437,298 @@ fun TorrentReleaseCard(
 
             Spacer(Modifier.height(CinemaSpacing.sm))
 
-            // Row D: [▶ Reproducir] [⬇ Descargar] [Audio 32dp] [⋮]
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
-            ) {
+            // Row D (v2): Reproducir · Descargar · Fijar versión · ⋮ — every target ≥ 48 dp (R-A11Y-13).
+            val largeFont = LocalDensity.current.fontScale > 1.15f
+            val playText = stringResource(if (isCastingToTv) R.string.release_play_on_tv else R.string.release_play)
+            val downloadText = stringResource(
+                when {
+                    isDownloaded -> R.string.release_downloaded
+                    isDownloading -> R.string.release_downloading
+                    else -> R.string.release_download
+                },
+            )
+            val canProbeAudio = verifiedProbe == null && result.magnetUri.isNotBlank()
+            val audioTrackKey = resolvedHash?.let { AudioTrackProbeRepository.hashPrimaryKey(it) }
+                ?: "magnet:${result.magnetUri.hashCode()}"
+            val isProbingAudio = audioTrackKey in probingKeys
+            val audioUnavailable = audioTrackKey in unavailableKeys
+            val actionDownload = onDownload ?: onChooseFiles
+
+            val playButton: @Composable (Modifier) -> Unit = { m ->
                 Button(
                     onClick = onStream,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = CinemaSizes.buttonCompact),
+                    modifier = m.heightIn(min = CinemaSizes.touchMin),
                     shape = RoundedCornerShape(CinemaRadius.sm),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = CinemaColors.Primary,
-                        contentColor = CinemaColors.TextPrimary,
+                        contentColor = CinemaColors.OnPrimary,
                     ),
-                    contentPadding = PaddingValues(horizontal = CinemaSpacing.sm, vertical = CinemaSpacing.xs),
+                    contentPadding = PaddingValues(horizontal = CinemaSpacing.xs, vertical = CinemaSpacing.xs),
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.PlayArrow,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.size(CinemaSpacing.xxs))
                     Text(
-                        text = stringResource(R.string.release_play),
+                        text = playText,
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-
+            }
+            val downloadButton: @Composable (Modifier) -> Unit = { m ->
                 FilledTonalButton(
-                    onClick = onChooseFiles,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = CinemaSizes.buttonCompact),
+                    onClick = actionDownload,
+                    modifier = m.heightIn(min = CinemaSizes.touchMin),
                     shape = RoundedCornerShape(CinemaRadius.sm),
                     colors = ButtonDefaults.filledTonalButtonColors(
                         containerColor = CinemaColors.SurfaceElevated,
                         contentColor = CinemaColors.TextPrimary,
                     ),
                     border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
-                    contentPadding = PaddingValues(horizontal = CinemaSpacing.sm, vertical = CinemaSpacing.xs),
+                    contentPadding = PaddingValues(horizontal = CinemaSpacing.xs, vertical = CinemaSpacing.xs),
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.CloudDownload,
-                        contentDescription = null,
-                        tint = CinemaColors.PrimarySoft,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.size(CinemaSpacing.xxs))
                     Text(
-                        text = stringResource(R.string.release_download),
+                        text = downloadText,
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-
-                if (verifiedProbe == null && result.magnetUri.isNotBlank()) {
-                    val trackKey = resolvedHash?.let { AudioTrackProbeRepository.hashPrimaryKey(it) }
-                        ?: "magnet:${result.magnetUri.hashCode()}"
-                    val isProbingAudio = trackKey in probingKeys
-                    val isUnavailable = trackKey in unavailableKeys
-                    val failureReason = failureReasons[trackKey]
-                    val audioDesc = failureReason ?: stringResource(R.string.a11y_release_audio)
-
-                    IconButton(
-                        onClick = {
-                            if (!isProbingAudio) {
-                                scope.launch {
-                                    probeRepo.probeCandidate(
-                                        magnetUri = result.magnetUri,
-                                        infoHash = resolvedHash,
-                                        preferredFileIndex = null,
-                                        forceRefresh = isUnavailable,
-                                    )
-                                }
-                            }
-                        },
-                        enabled = !isProbingAudio,
-                        modifier = Modifier.sizeIn(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin),
-                    ) {
-                        Surface(
-                            modifier = Modifier.size(CinemaSizes.chip),
-                            shape = CircleShape,
-                            color = CinemaColors.SurfaceElevated,
-                            border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                if (isProbingAudio) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(14.dp),
-                                        strokeWidth = 1.5.dp,
-                                        color = CinemaColors.PrimarySoft,
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = if (isUnavailable) Icons.Default.Refresh else Icons.Default.Audiotrack,
-                                        contentDescription = audioDesc,
-                                        tint = if (isUnavailable && failureReason != null) {
-                                            CinemaColors.Gold
-                                        } else {
-                                            CinemaColors.PrimarySoft
-                                        },
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                            }
-                        }
-                    }
+            }
+            val trailing: @Composable () -> Unit = {
+                if (onTogglePin != null) {
+                    ReleasePinToggle(pinState = pinState, onToggle = onTogglePin)
                 }
+                ReleaseOverflowMenu(
+                    expanded = menuExpanded,
+                    onExpandedChange = { menuExpanded = it },
+                    onChooseFiles = onChooseFiles,
+                    onDiagnoseSwarm = onDiagnoseSwarm,
+                    onInspectDetails = onInspectDetails,
+                    showAudioProbe = canProbeAudio,
+                    isProbingAudio = isProbingAudio,
+                    audioProbeFailed = audioUnavailable,
+                    onProbeAudio = {
+                        if (!isProbingAudio) {
+                            scope.launch {
+                                probeRepo.probeCandidate(
+                                    magnetUri = result.magnetUri,
+                                    infoHash = resolvedHash,
+                                    preferredFileIndex = null,
+                                    forceRefresh = audioUnavailable,
+                                )
+                            }
+                        }
+                    },
+                )
+            }
 
-                Box {
-                    IconButton(
-                        onClick = { menuExpanded = true },
-                        modifier = Modifier.sizeIn(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin),
+            if (largeFont) {
+                Column(verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.MoreVert,
-                            contentDescription = stringResource(R.string.a11y_more_options),
-                            tint = CinemaColors.TextSecondary,
-                        )
+                        playButton(Modifier.weight(1f))
+                        downloadButton(Modifier.weight(1f))
                     }
-                    DropdownMenu(
-                        expanded = menuExpanded,
-                        onDismissRequest = { menuExpanded = false },
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.release_choose_files)) },
-                            onClick = {
-                                menuExpanded = false
-                                onChooseFiles()
-                            },
-                        )
-                        if (onDiagnoseSwarm != null) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.release_test)) },
-                                onClick = {
-                                    menuExpanded = false
-                                    onDiagnoseSwarm()
-                                },
-                            )
-                        }
-                        if (onInspectDetails != null) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.library_menu_details)) },
-                                onClick = {
-                                    menuExpanded = false
-                                    onInspectDetails()
-                                },
-                            )
-                        }
-                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.End,
+                    ) { trailing() }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                ) {
+                    playButton(Modifier.weight(1f))
+                    downloadButton(Modifier.weight(1f))
+                    trailing()
                 }
             }
+
+            if (pinState == ReleasePinState.Dead && onSearchOther != null) {
+                ReleasePinDeadLine(onSearchOther = onSearchOther)
+            }
+        }
+    }
+}
+
+/** «Fijar versión» toggle: PushPin, its own state, 48 dp, never the Mi lista bookmark. */
+@Composable
+private fun ReleasePinToggle(pinState: ReleasePinState, onToggle: () -> Unit) {
+    val pinned = pinState != ReleasePinState.None
+    val label = stringResource(
+        when (pinState) {
+            ReleasePinState.None -> R.string.release_pin
+            ReleasePinState.Pinned -> R.string.release_pin_remove
+            ReleasePinState.Dead -> R.string.release_pin_remove
+        },
+    )
+    val stateText = stringResource(
+        if (pinned) R.string.release_pin_state_pinned else R.string.release_pin_state_none,
+    )
+    IconToggleButton(
+        checked = pinned,
+        onCheckedChange = { onToggle() },
+        modifier = Modifier
+            .sizeIn(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin)
+            .semantics {
+                contentDescription = label
+                stateDescription = stateText
+            },
+    ) {
+        Icon(
+            imageVector = if (pinned) Icons.Default.PushPin else Icons.Outlined.PushPin,
+            contentDescription = null,
+            tint = when (pinState) {
+                ReleasePinState.None -> CinemaColors.TextSecondary
+                ReleasePinState.Pinned -> CinemaColors.PrimarySoft
+                ReleasePinState.Dead -> CinemaColors.Danger
+            },
+        )
+    }
+}
+
+/** «Esta versión ya no responde · Buscar otra» (R-A11Y UC): a polite live region, action ≥ 48 dp. */
+@Composable
+private fun ReleasePinDeadLine(onSearchOther: () -> Unit) {
+    // Focus lands on «Buscar otra» once, the first time the dead pin is shown.
+    val focusRequester = remember { FocusRequester() }
+    var focusedOnce by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (!focusedOnce) {
+            focusedOnce = true
+            runCatching { focusRequester.requestFocus() }
+        }
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(R.string.detail_pin_dead_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = CinemaColors.Danger,
+            modifier = Modifier.weight(1f),
+        )
+        androidx.compose.material3.TextButton(
+            onClick = onSearchOther,
+            modifier = Modifier
+                .heightIn(min = CinemaSizes.touchMin)
+                .focusRequester(focusRequester),
+        ) {
+            Text(text = stringResource(R.string.release_pin_dead_action), maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun ReleaseOverflowMenu(
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+    onChooseFiles: () -> Unit,
+    onDiagnoseSwarm: (() -> Unit)?,
+    onInspectDetails: (() -> Unit)?,
+    showAudioProbe: Boolean,
+    isProbingAudio: Boolean,
+    audioProbeFailed: Boolean,
+    onProbeAudio: () -> Unit,
+) {
+    Box {
+        IconButton(
+            onClick = { onExpandedChange(true) },
+            modifier = Modifier.sizeIn(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin),
+        ) {
+            Icon(
+                imageVector = Icons.Default.MoreVert,
+                contentDescription = stringResource(R.string.a11y_more_options),
+                tint = CinemaColors.TextSecondary,
+            )
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { onExpandedChange(false) },
+        ) {
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.release_choose_files)) },
+                onClick = {
+                    onExpandedChange(false)
+                    onChooseFiles()
+                },
+            )
+            if (showAudioProbe) {
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            stringResource(
+                                if (isProbingAudio) R.string.release_probing_audio else R.string.release_probe_audio,
+                            ),
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = if (audioProbeFailed) Icons.Default.Refresh else Icons.Default.Audiotrack,
+                            contentDescription = null,
+                        )
+                    },
+                    enabled = !isProbingAudio,
+                    onClick = {
+                        onExpandedChange(false)
+                        onProbeAudio()
+                    },
+                )
+            }
+            if (onDiagnoseSwarm != null) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.release_test)) },
+                    onClick = {
+                        onExpandedChange(false)
+                        onDiagnoseSwarm()
+                    },
+                )
+            }
+            if (onInspectDetails != null) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.library_menu_details)) },
+                    onClick = {
+                        onExpandedChange(false)
+                        onInspectDetails()
+                    },
+                )
+            }
+        }
+    }
+}
+
+/** Small icon + text chip (pinned version). Icon + text, never colour alone. */
+@Composable
+private fun ReleaseStateBadge(icon: androidx.compose.ui.graphics.vector.ImageVector, text: String, tint: Color) {
+    Surface(
+        modifier = Modifier.heightIn(min = CinemaSizes.badge),
+        shape = RoundedCornerShape(CinemaRadius.sm),
+        color = tint.copy(alpha = 0.16f),
+        border = BorderStroke(1.dp, tint.copy(alpha = 0.35f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = CinemaSpacing.xs, vertical = CinemaSpacing.xxs),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
+        ) {
+            Icon(imageVector = icon, contentDescription = null, tint = tint, modifier = Modifier.size(12.dp))
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelSmall,
+                color = tint,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -690,8 +856,11 @@ private fun SwarmVerdictBadge(
 ) {
     when {
         isProbingSwarm -> {
+            val probingDesc = stringResource(R.string.release_probing_a11y, seeders)
             Surface(
-                modifier = Modifier.heightIn(min = CinemaSizes.badge),
+                modifier = Modifier
+                    .heightIn(min = CinemaSizes.badge)
+                    .semantics(mergeDescendants = true) { contentDescription = probingDesc },
                 shape = RoundedCornerShape(CinemaRadius.sm),
                 color = CinemaColors.Gold.copy(alpha = 0.16f),
                 border = BorderStroke(1.dp, CinemaColors.Gold.copy(alpha = 0.45f)),
@@ -724,8 +893,11 @@ private fun SwarmVerdictBadge(
             } else {
                 "Sin fuentes"
             }
+            val failDesc = stringResource(R.string.release_dead_a11y, seeders)
             Surface(
-                modifier = Modifier.heightIn(min = CinemaSizes.badge),
+                modifier = Modifier
+                    .heightIn(min = CinemaSizes.badge)
+                    .semantics(mergeDescendants = true) { contentDescription = failDesc },
                 shape = RoundedCornerShape(CinemaRadius.sm),
                 color = CinemaColors.Danger.copy(alpha = 0.16f),
                 border = BorderStroke(1.dp, CinemaColors.Danger.copy(alpha = 0.42f)),
@@ -781,8 +953,11 @@ private fun PlayabilityConnectionsBadge(
     }
     val peersPart = if (peers > 0 && seeders == 0) " · ↓$peers" else ""
     val liveDot = if (isLiveScraped) "✓" else ""
+    val badgeDesc = stringResource(R.string.release_seeders_a11y, prefix, seeders)
     Surface(
-        modifier = Modifier.heightIn(min = CinemaSizes.badge),
+        modifier = Modifier
+            .heightIn(min = CinemaSizes.badge)
+            .semantics(mergeDescendants = true) { contentDescription = badgeDesc },
         shape = RoundedCornerShape(CinemaRadius.sm),
         color = bg,
         border = BorderStroke(1.dp, fg.copy(alpha = 0.28f)),

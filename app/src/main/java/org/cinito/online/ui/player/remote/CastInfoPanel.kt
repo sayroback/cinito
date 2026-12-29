@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -38,7 +37,7 @@ import androidx.compose.foundation.ScrollState
 import org.cinito.online.R
 import org.cinito.online.cast.CastPlaybackStatus
 import org.cinito.online.cast.CastSessionState
-import org.cinito.online.cast.WebOsCastMode
+import org.cinito.online.cast.CastTransportMode
 import org.cinito.online.player.FormattedPlayerMedia
 import org.cinito.online.ui.theme.CinemaColors
 import org.cinito.online.ui.theme.CinemaRadius
@@ -63,7 +62,7 @@ internal fun CastInfoPanel(
     isInMyList: Boolean,
     onToggleMyList: (() -> Unit)?,
     onRetryCast: () -> Unit,
-    onSelectWebOsMode: (WebOsCastMode) -> Unit,
+    onSelectWebOsMode: (CastTransportMode) -> Unit,
     onOpenAudioSheet: () -> Unit,
     onOpenSubtitleSheet: () -> Unit,
     onOpenControlSheet: () -> Unit,
@@ -84,34 +83,16 @@ internal fun CastInfoPanel(
             onToggleMyList = onToggleMyList,
         )
 
-        castState.pairingPromptDeviceName?.let { tvName ->
-            Surface(
-                shape = RoundedCornerShape(CinemaRadius.md),
-                color = CinemaColors.PrimaryMuted,
-                border = BorderStroke(1.dp, CinemaColors.Primary),
-            ) {
-                Text(
-                    text = stringResource(R.string.cast_remote_pairing, tvName),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = CinemaColors.TextPrimary,
-                    modifier = Modifier.padding(horizontal = CinemaSpacing.md, vertical = CinemaSpacing.sm),
-                )
-            }
-        }
+        CastPairingBanner(deviceName = castState.pairingPromptDeviceName)
 
-        if (castState.hasActiveMedia) {
+        if (castState.hasActiveMedia || castState.status == CastPlaybackStatus.Error || castState.errorMessage != null) {
             PanelStatus(castState = castState, deviceName = deviceName)
         }
 
-        castState.commandNotice?.let { notice ->
-            Text(
-                text = notice,
-                style = MaterialTheme.typography.bodySmall,
-                color = CinemaColors.Danger,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-            )
-        }
+        CastCommandNoticeText(
+            notice = castState.commandNotice,
+            textAlign = TextAlign.Center,
+        )
 
         if (castState.status == CastPlaybackStatus.Error) {
             FlowRow(
@@ -124,17 +105,13 @@ internal fun CastInfoPanel(
                 ) {
                     Text(stringResource(R.string.cast_retry))
                 }
-                if (castState.canSwitchWebOsMode) {
-                    val altMode = if (castState.activeWebOsMode == WebOsCastMode.Browser && hasDlna) {
-                        WebOsCastMode.Dlna
-                    } else {
-                        WebOsCastMode.Browser
-                    }
+                val fallbackMode = castState.capabilities.fallbackTransportMode
+                if (fallbackMode != null) {
                     OutlinedButton(
-                        onClick = { onSelectWebOsMode(altMode) },
+                        onClick = { onSelectWebOsMode(fallbackMode) },
                         modifier = Modifier.heightIn(min = CinemaSizes.buttonPrimary),
                     ) {
-                        Text(stringResource(R.string.cast_try_mode, altMode.label))
+                        Text(stringResource(R.string.cast_try_mode, fallbackMode.label))
                     }
                 }
             }

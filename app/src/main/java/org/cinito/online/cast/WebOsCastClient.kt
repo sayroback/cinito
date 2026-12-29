@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -419,7 +420,7 @@ class WebOsCastClient(
                 ),
             )
         }
-        val dlnaResult = runCatching {
+        try {
             activeBridgeAlive = false
             transport = ActiveTransport.Dlna
             activeModeResolved = WebOsCastMode.Dlna
@@ -437,20 +438,19 @@ class WebOsCastClient(
                 subtitleStyle = subtitleStyle,
                 onUpdate = wrappedUpdate,
             )
-        }
-        if (dlnaResult.isSuccess) {
             CastLog.i("WebOS", "connectAndLoad using DLNA")
             return true
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            CastLog.w("WebOS", "DLNA failed, fallback check", err)
+            transport = ActiveTransport.None
+            activeModeResolved = null
+            if (!allowFallback) {
+                throw err
+            }
+            return false
         }
-        val err = dlnaResult.exceptionOrNull()
-        if (err is CancellationException) throw err
-        CastLog.w("WebOS", "DLNA failed, fallback check", err)
-        transport = ActiveTransport.None
-        activeModeResolved = null
-        if (!allowFallback) {
-            throw err!!
-        }
-        return false
     }
 
     private suspend fun tryBrowser(
@@ -477,8 +477,12 @@ class WebOsCastClient(
         return true
     }
 
-    fun setPreferredMode(mode: WebOsCastMode) {
+    fun setPreferredMode(mode: CastTransportMode) {
         currentPreferredMode = mode
+    }
+
+    override fun setPreferredTransportMode(mode: CastTransportMode) {
+        setPreferredMode(mode)
     }
 
     private suspend fun activateBridgeTransport(
@@ -503,20 +507,20 @@ class WebOsCastClient(
         onUpdate(CastRemoteUpdate(subtitleCapabilityOverride = bridgeSubCap))
         mediaServer.setTvReportListener(expectedMediaId = mediaId) { report ->
             val reportedTracks = report.reportedAudioTracks
-            val hasNonEmptyReported = !reportedTracks.isNullOrEmpty()
-            if (hasNonEmptyReported) {
+            val nonEmptyReported = reportedTracks?.takeIf { it.isNotEmpty() }
+            if (nonEmptyReported != null) {
                 bridgeReportedAudioTracksSeen = true
             }
             if (report.status == CastPlaybackStatus.Error) {
                 activeBridgeAlive = false
             }
-            val audioTracksUpdate = if (hasNonEmptyReported && (reportedTracks!!.size > 1 || phoneAudioTracks.isEmpty())) {
-                reportedTracks
+            val audioTracksUpdate = if (nonEmptyReported != null && (nonEmptyReported.size > 1 || phoneAudioTracks.isEmpty())) {
+                nonEmptyReported
             } else {
                 null
             }
-            val audioCapOverride = when {
-                hasNonEmptyReported -> if (reportedTracks!!.size > 1) {
+            val audioCapOverride = report.audioCapabilityOverride ?: when {
+                nonEmptyReported != null -> if (nonEmptyReported.size > 1) {
                     CastAudioControlCapability.NativeSwitch
                 } else {
                     CastAudioControlCapability.SingleTrack
@@ -555,15 +559,21 @@ class WebOsCastClient(
         ssapAudioJob?.cancel()
         ssapAudioJob = scope.launch {
             while (isActive && ssap.isConnected) {
-                val (vol, muted) = ssap.getVolumeAndMute()
-                if (vol != null || muted != null) {
-                    onUpdate(
-                        CastRemoteUpdate(
-                            status = null,
-                            volume = vol,
-                            isMuted = muted,
-                        ),
-                    )
+                try {
+                    val (vol, muted) = ssap.getVolumeAndMute()
+                    if (vol != null || muted != null) {
+                        onUpdate(
+                            CastRemoteUpdate(
+                                status = null,
+                                volume = vol,
+                                isMuted = muted,
+                            ),
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    CastLog.w("WebOS", "SSAP audio sync tick failed", t)
                 }
                 delay(4_500L)
             }
@@ -677,9 +687,8 @@ class WebOsCastClient(
     }
 
     override fun close() {
-        ssapReconnectJob?.cancel()
+        scope.coroutineContext.cancelChildren()
         ssapReconnectJob = null
-        ssapAudioJob?.cancel()
         ssapAudioJob = null
         unbindMediaListener()
         statusCallback = null

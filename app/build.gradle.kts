@@ -50,6 +50,8 @@ android {
         targetSdk = 36
         versionCode = providers.gradleProperty("APP_VERSION_CODE").map { it.toInt() }.getOrElse(1)
         versionName = providers.gradleProperty("APP_VERSION_NAME").getOrElse("0.1.3-alpha.1")
+        val cafAppId = providers.gradleProperty("CINITO_CAF_APP_ID").getOrElse("").trim()
+        buildConfigField("String", "CAST_CAF_APP_ID", "\"$cafAppId\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters.add("arm64-v8a")

@@ -1,0 +1,60 @@
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background-color: #090b10;
+  color: #f3f5f8;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  overflow: hidden;
+}
+
+cast-media-player {
+  --theme-hue: 210;
+  --progress-color: #e50914;
+  --splash-color: #090b10;
+  --background-color: #090b10;
+  --playback-logo-image: none;
+  width: 100%;
+  height: 100%;
+}
+
+.hud {
+  position: fixed;
+  left: 48px;
+  right: 48px;
+  bottom: 48px;
+  padding: 18px 24px;
+  border-radius: 14px;
+  background: rgba(12, 15, 22, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  z-index: 20;
+  pointer-events: none;
+  transition: opacity 0.25s ease;
+}
+
+.hud.hidden {
+  opacity: 0;
+}
+
+.hud-brand {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #e50914;
+  margin-bottom: 6px;
+}
+
+.hud-status {
+  font-size: 24px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.hud-detail {
+  margin-top: 6px;
+  font-size: 16px;
+  color: #b7c0ce;
+}

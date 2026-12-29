@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CiniTo Cast Receiver</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+</head>
+<body>
+  <cast-media-player id="player"></cast-media-player>
+
+  <div id="cinito-hud" class="hud hidden" aria-live="polite">
+    <div class="hud-brand">CiniTo</div>
+    <div id="hud-status" class="hud-status">Listo para recibir contenido</div>
+    <div id="hud-detail" class="hud-detail"></div>
+  </div>
+
+  <script src="./receiver.js"></script>
+</body>
+</html>

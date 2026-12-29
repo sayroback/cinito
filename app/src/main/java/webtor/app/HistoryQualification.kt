@@ -91,3 +91,11 @@ fun keysReleased(before: Set<String>, after: Set<String>): Set<String> = before 
 
 /** Grace period before discarding an unqualified sample on exit (§2.2.2). */
 fun exitGraceMs(touchExploration: Boolean): Long = if (touchExploration) 30_000L else 8_000L
+
+/**
+ * A Direct Play sample that has not qualified for History (<60 s watched): hidden from every
+ * shelf and discarded on exit. Marking it (Mi lista) or asking to download it never makes it visible
+ * by itself; a download request promotes it ([LibrarySession] `promoteDirectPlayToDownload`).
+ */
+fun isHiddenSample(entry: DownloadEntry): Boolean =
+    entry.directPlay && entry.lastPlayedAt == null && !entry.isDeleting

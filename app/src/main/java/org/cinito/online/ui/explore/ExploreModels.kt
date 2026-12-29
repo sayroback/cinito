@@ -23,6 +23,9 @@ import org.cinito.online.search.core.AutoPickOutcome
 import org.cinito.online.search.core.SearchRanker
 import org.cinito.online.search.core.SearchRequest
 import webtor.app.DownloadEntry
+import webtor.app.PinnedSource
+import webtor.app.SAVED_TITLE_BT_PREFIX
+import webtor.app.SavedTitle
 import java.util.Locale
 
 enum class DiscoverCategoryTab(val label: String) {
@@ -452,11 +455,21 @@ fun filterCatalogDetailResults(
     return (liveOnly.ifEmpty { titleMatched }).take(25)
 }
 
+/**
+ * "Descargado" badge on a release: the torrent has a verified, finished download in the library.
+ * A Direct Play sample, a transfer in progress or an entry being removed does not count.
+ */
 fun isResultInLibrary(result: TorrentSearchResult, library: List<DownloadEntry>): Boolean {
     val hash = result.infoHash ?: org.cinito.online.search.SearchUtils.extractInfoHash(result.magnetUri)
-    return hash != null && library.any { it.key.equals(hash, ignoreCase = true) }
+    return hash != null && library.any {
+        it.key.equals(hash, ignoreCase = true) && !it.directPlay && !it.isDeleting && it.complete
+    }
 }
 
+/**
+ * Library entry that corresponds to [media]: same torrent hash as one of [resolvedResults], or
+ * the same catalog id ([DownloadEntry.media]). Never compared by title and year.
+ */
 fun findMatchingLibraryEntry(
     media: MediaMetadata,
     library: List<DownloadEntry>,
@@ -469,55 +482,48 @@ fun findMatchingLibraryEntry(
     if (resultHashes.isNotEmpty()) {
         library.firstOrNull { it.key.lowercase(Locale.ROOT) in resultHashes }?.let { return it }
     }
-
-    val targets = listOfNotNull(media.title, media.originalTitle)
-        .map(::normalizeCatalogTitle)
-        .filter { it.length >= 2 }
-        .toSet()
-    if (targets.isEmpty()) return null
-
-    return library.firstOrNull { entry ->
-        val parsed = MediaTitleParser.parse(entry.title)
-        val normalizedEntry = normalizeCatalogTitle(parsed.cleanTitle)
-        val titleMatches = normalizedEntry in targets
-        val yearMatches = media.year == null || parsed.year == null || media.year == parsed.year
-        titleMatches && yearMatches
-    }
+    if (media.id.isBlank()) return null
+    return library.firstOrNull { it.media?.id == media.id }
 }
 
 /**
- * Lightweight pre-parsed library title index so Discover grids don't re-run title regexes on
- * every live torrent progress tick.
+ * Catalog ids of the titles the user marked in "Mi lista". Drives the Bookmark badge in Discover:
+ * the badge means "marked", never "there is something in the library with a similar name".
  */
 data class CatalogLibraryIndex(
-    private val yearsByNormalizedTitle: Map<String, Set<Int?>>,
+    private val savedMediaIds: Set<String>,
+    /** Catalog ids with a finished download on the phone (⬇✓). */
+    private val downloadedMediaIds: Set<String> = emptySet(),
+    /** Catalog ids with a pinned version (PushPin). */
+    private val pinnedMediaIds: Set<String> = emptySet(),
 ) {
-    fun contains(media: MediaMetadata): Boolean {
-        if (yearsByNormalizedTitle.isEmpty()) return false
-        val targets = listOfNotNull(media.title, media.originalTitle)
-            .map(::normalizeCatalogTitle)
-            .filter { it.length >= 2 }
-        for (target in targets) {
-            val years = yearsByNormalizedTitle[target] ?: continue
-            if (media.year == null || null in years || media.year in years) {
-                return true
-            }
-        }
-        return false
-    }
+    /** In «Mi lista» (Bookmark). Independent from [isDownloaded] and [isPinned]. */
+    fun contains(media: MediaMetadata): Boolean = media.id.isNotBlank() && media.id in savedMediaIds
+    fun isDownloaded(media: MediaMetadata): Boolean = media.id.isNotBlank() && media.id in downloadedMediaIds
+    fun isPinned(media: MediaMetadata): Boolean = media.id.isNotBlank() && media.id in pinnedMediaIds
 }
 
-fun buildCatalogLibraryIndex(titles: List<String>): CatalogLibraryIndex {
-    if (titles.isEmpty()) return CatalogLibraryIndex(emptyMap())
-    val map = HashMap<String, MutableSet<Int?>>(titles.size)
-    for (rawTitle in titles) {
-        val parsed = MediaTitleParser.parse(rawTitle)
-        val norm = normalizeCatalogTitle(parsed.cleanTitle)
-        if (norm.length >= 2) {
-            map.getOrPut(norm) { HashSet() }.add(parsed.year)
-        }
+/**
+ * Each badge reads its own source of truth: Bookmark ← saved titles, ⬇ ← finished downloads,
+ * PushPin ← pinned versions. A pin or a download does not fake the Bookmark here (the session already
+ * adds those titles to Mi lista, so the badge shows up through [savedTitles]).
+ */
+fun buildCatalogLibraryIndex(
+    savedTitles: List<SavedTitle>,
+    library: List<DownloadEntry> = emptyList(),
+    pins: List<PinnedSource> = emptyList(),
+): CatalogLibraryIndex {
+    val ids = HashSet<String>(savedTitles.size * 2)
+    for (title in savedTitles) {
+        title.mediaId?.takeIf { it.isNotBlank() }?.let(ids::add)
+        // `key` is the media id when metadata is known; "bt:" keys never match a catalog id.
+        if (!title.key.startsWith(SAVED_TITLE_BT_PREFIX)) ids.add(title.key)
     }
-    return CatalogLibraryIndex(map)
+    val downloaded = library
+        .filter { !it.isDeleting && !it.directPlay && it.complete }
+        .mapNotNullTo(HashSet()) { it.media?.id?.takeIf(String::isNotBlank) }
+    val pinned = pins.mapNotNullTo(HashSet()) { it.titleKey.takeUnless { k -> k.startsWith(SAVED_TITLE_BT_PREFIX) } }
+    return CatalogLibraryIndex(ids, downloaded, pinned)
 }
 
 /**

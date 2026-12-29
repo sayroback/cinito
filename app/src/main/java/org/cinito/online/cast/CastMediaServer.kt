@@ -87,10 +87,15 @@ class CastMediaServer(
     },
     private val hostIpProvider: () -> String? = { findLocalLanIpv4Address() },
 ) : TvBridge {
-    private val localClient = OkHttpClient.Builder()
+    private val localClient = CastHttpClients.sharedBase.newBuilder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .build()
+    private val httpResponder = CastMediaHttpResponder(
+        context = context,
+        localClient = localClient,
+        assetReader = assetReader,
+    )
 
     private val json = Json { ignoreUnknownKeys = true }
     private val running = AtomicBoolean(false)
@@ -149,7 +154,7 @@ class CastMediaServer(
         ensureStarted(lanIp)
         val port = serverSocket?.localPort ?: return null
         val baseUrl = "http://$lanIp:$port/$sessionTokenHex"
-        CastLog.i("Server", "prepareIdle device=$deviceName baseUrl=$baseUrl")
+        CastLog.i("Server", "prepareIdle device=$deviceName baseUrl=${CastSafety.redactTokens(baseUrl)}")
         synchronized(stateLock) {
             idleDeviceName = deviceName
             currentSnapshot = null
@@ -333,7 +338,8 @@ class CastMediaServer(
     private fun ensureStarted(bindIp: String? = hostIpProvider()) {
         val overridePort = if (context != null) CastDebugOverrides.portOverride() else null
         val bindHost = if (overridePort != null) "0.0.0.0" else (bindIp?.takeIf { it.isNotBlank() } ?: "127.0.0.1")
-        if (running.get() && serverSocket != null && !serverSocket!!.isClosed) {
+        val existingSocket = serverSocket
+        if (running.get() && existingSocket != null && !existingSocket.isClosed) {
             if (overridePort != null || boundIp == bindHost) return
             CastLog.i("Server", "LAN IP changed ($boundIp -> $bindHost); restarting ServerSocket")
             stopSocketOnly()
@@ -444,9 +450,6 @@ class CastMediaServer(
                 val method = parts[0].uppercase(Locale.ROOT)
                 val rawPath = parts[1].substringBefore('?')
                 val rawQuery = parts[1].substringAfter('?', "")
-                if (!rawPath.endsWith("/tv/session.json") && !rawPath.endsWith("/tv/report")) {
-                    CastLog.i("HTTP", "$remote $method $rawPath")
-                }
 
                 if (method == "OPTIONS") {
                     writeCorsPreflight(out)
@@ -460,6 +463,10 @@ class CastMediaServer(
                         headers[reqLines[i].substring(0, idx).trim().lowercase(Locale.ROOT)] =
                             reqLines[i].substring(idx + 1).trim()
                     }
+                }
+                if (!rawPath.endsWith("/tv/session.json") && !rawPath.endsWith("/tv/report")) {
+                    val ua = headers["user-agent"]?.take(80)
+                    CastLog.i("Server", "$remote $method ${CastSafety.redactTokens(rawPath)}${if (ua != null) " ua=$ua" else ""}")
                 }
 
                 val segments = rawPath.trim('/').split('/')
@@ -750,253 +757,21 @@ class CastMediaServer(
         writeJsonResponse(out, 200, payload, isHead)
     }
 
-    private fun serveAsset(out: OutputStream, isHead: Boolean, assetPath: String, contentType: String) {
-        val bytes = assetReader(assetPath)
-        if (bytes == null) {
-            writeSimpleResponse(out, 404, "Asset Not Found")
-            return
-        }
-        val header = buildString {
-            append("HTTP/1.1 200 OK\r\n")
-            append("Content-Type: $contentType\r\n")
-            append("Content-Length: ${bytes.size}\r\n")
-            append("Access-Control-Allow-Origin: *\r\n")
-            append("Cache-Control: no-store\r\n")
-            append("Connection: close\r\n\r\n")
-        }
-        out.write(header.toByteArray(Charsets.ISO_8859_1))
-        if (!isHead) out.write(bytes)
-        out.flush()
-    }
+    private fun serveAsset(out: OutputStream, isHead: Boolean, assetPath: String, contentType: String) =
+        httpResponder.serveAsset(out, isHead, assetPath, contentType)
 
     private fun serveMedia(out: OutputStream, snap: PublishedSnapshot?, isHead: Boolean, rangeHeader: String?) {
-        val source = snap?.sourceUri.orEmpty()
-        if (source.isBlank() || snap == null) {
-            writeSimpleResponse(out, 404, "No Active Media")
-            return
+        val activeSrtUrl = snap?.activeSubtitleIndex?.let { idx ->
+            snap.publishedSubtitles.getOrNull(idx)?.srtUrl
         }
-        val scheme = runCatching { java.net.URI(source).scheme }.getOrNull()?.lowercase(Locale.ROOT)
-        when (scheme) {
-            "http" -> relayLoopbackHttp(out, snap, source, snap.mimeType, isHead, rangeHeader)
-            "content", "file" -> serveContentUri(out, snap, Uri.parse(source), snap.mimeType, isHead, rangeHeader)
-            else -> writeSimpleResponse(out, 400, "Unsupported Source")
-        }
-    }
-
-    private fun appendSubtitleHeaders(sb: StringBuilder, snap: PublishedSnapshot) {
-        val activeIdx = snap.activeSubtitleIndex ?: return
-        val srtUrl = snap.publishedSubtitles.getOrNull(activeIdx)?.srtUrl ?: return
-        sb.append("CaptionInfo.sec: $srtUrl\r\n")
-        sb.append("PV-SubtitleLocation: $srtUrl\r\n")
-    }
-
-    private fun relayLoopbackHttp(
-        out: OutputStream,
-        snap: PublishedSnapshot,
-        sourceUrl: String,
-        mimeType: String,
-        isHead: Boolean,
-        rangeHeader: String?,
-    ) {
-        val parsed = runCatching { java.net.URI(sourceUrl) }.getOrNull()
-        if (parsed?.host != "127.0.0.1" && parsed?.host != "localhost") {
-            writeSimpleResponse(out, 403, "Invalid Loopback Source")
-            return
-        }
-
-        val reqBuilder = Request.Builder()
-            .url(sourceUrl)
-            .header("Connection", "close")
-        if (isHead) reqBuilder.head() else reqBuilder.get()
-        if (!rangeHeader.isNullOrBlank()) reqBuilder.header("Range", rangeHeader)
-
-        val call = localClient.newCall(reqBuilder.build())
-        val resp = try {
-            call.execute()
-        } catch (_: IOException) {
-            writeSimpleResponse(out, 502, "Bad Gateway")
-            return
-        }
-        resp.use { upResp ->
-            val statusCode = upResp.code
-            val statusText = upResp.message.ifBlank { if (statusCode == 206) "Partial Content" else "OK" }
-            val contentLength = upResp.header("Content-Length") ?: upResp.body?.contentLength()?.takeIf { it >= 0L }?.toString()
-            val contentRange = upResp.header("Content-Range")
-            val upstreamMime = upResp.header("Content-Type")?.takeIf {
-                it.isNotBlank() && it != "application/octet-stream"
-            }
-            val resolvedMime = upstreamMime ?: mimeType
-
-            val headerBlock = buildString {
-                append("HTTP/1.1 $statusCode $statusText\r\n")
-                append("Content-Type: $resolvedMime\r\n")
-                append("Accept-Ranges: bytes\r\n")
-                contentLength?.let { append("Content-Length: $it\r\n") }
-                contentRange?.let { append("Content-Range: $it\r\n") }
-                append("Access-Control-Allow-Origin: *\r\n")
-                append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n")
-                append("transferMode.dlna.org: Streaming\r\n")
-                append("contentFeatures.dlna.org: DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n")
-                appendSubtitleHeaders(this, snap)
-                append("Connection: close\r\n\r\n")
-            }
-            out.write(headerBlock.toByteArray(Charsets.ISO_8859_1))
-
-            if (!isHead) {
-                val stream = upResp.body?.byteStream()
-                if (stream != null) {
-                    val buf = ByteArray(64 * 1024)
-                    try {
-                        while (true) {
-                            val read = stream.read(buf)
-                            if (read <= 0) break
-                            out.write(buf, 0, read)
-                        }
-                    } catch (_: IOException) {
-                        // TV aborted stream connection on seek or stop
-                    }
-                }
-            }
-            runCatching { out.flush() }
-        }
-    }
-
-    private fun serveContentUri(
-        out: OutputStream,
-        snap: PublishedSnapshot,
-        uri: Uri,
-        mimeType: String,
-        isHead: Boolean,
-        rangeHeader: String?,
-    ) {
-        val resolver = context?.contentResolver
-        if (resolver == null) {
-            writeSimpleResponse(out, 404, "ContentResolver Unavailable")
-            return
-        }
-        val afd = runCatching { resolver.openAssetFileDescriptor(uri, "r") }.getOrNull()
-        if (afd != null) {
-            afd.use { descriptor ->
-                serveDescriptor(
-                    out = out,
-                    snap = snap,
-                    uri = uri,
-                    fd = descriptor.fileDescriptor,
-                    declaredSize = descriptor.length.takeIf { it >= 0L } ?: descriptor.parcelFileDescriptor.statSize,
-                    mimeType = mimeType,
-                    isHead = isHead,
-                    rangeHeader = rangeHeader,
-                )
-            }
-            return
-        }
-        val pfd = runCatching { resolver.openFileDescriptor(uri, "r") }.getOrNull()
-        if (pfd == null) {
-            writeSimpleResponse(out, 404, "File Unavailable")
-            return
-        }
-        pfd.use { descriptor ->
-            serveDescriptor(
-                out = out,
-                snap = snap,
-                uri = uri,
-                fd = descriptor.fileDescriptor,
-                declaredSize = descriptor.statSize,
-                mimeType = mimeType,
-                isHead = isHead,
-                rangeHeader = rangeHeader,
-            )
-        }
-    }
-
-    private fun serveDescriptor(
-        out: OutputStream,
-        snap: PublishedSnapshot,
-        uri: Uri,
-        fd: java.io.FileDescriptor,
-        declaredSize: Long,
-        mimeType: String,
-        isHead: Boolean,
-        rangeHeader: String?,
-    ) {
-        val totalLength = declaredSize.takeIf { it >= 0L } ?: queryContentSize(uri) ?: -1L
-        if (totalLength <= 0L) {
-            if (rangeHeader != null) {
-                writeSimpleResponse(out, 416, "Range Not Satisfiable")
-                return
-            }
-            val header = buildString {
-                append("HTTP/1.1 200 OK\r\n")
-                append("Content-Type: $mimeType\r\n")
-                append("Accept-Ranges: none\r\n")
-                append("Access-Control-Allow-Origin: *\r\n")
-                append("transferMode.dlna.org: Streaming\r\n")
-                appendSubtitleHeaders(this, snap)
-                append("Connection: close\r\n\r\n")
-            }
-            out.write(header.toByteArray(Charsets.ISO_8859_1))
-            if (!isHead) {
-                runCatching {
-                    FileInputStream(fd).use { fis -> copyBounded(fis, out, Long.MAX_VALUE) }
-                }
-            }
-            runCatching { out.flush() }
-            return
-        }
-
-        if (!rangeHeader.isNullOrBlank()) {
-            val range = CastProtocolUtils.parseHttpRangeHeader(rangeHeader, totalLength)
-            if (range == null) {
-                val header = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$totalLength\r\nConnection: close\r\n\r\n"
-                out.write(header.toByteArray(Charsets.ISO_8859_1))
-                runCatching { out.flush() }
-                return
-            }
-            val len = range.last - range.first + 1L
-            val header = buildString {
-                append("HTTP/1.1 206 Partial Content\r\n")
-                append("Content-Type: $mimeType\r\n")
-                append("Accept-Ranges: bytes\r\n")
-                append("Content-Length: $len\r\n")
-                append("Content-Range: bytes ${range.first}-${range.last}/$totalLength\r\n")
-                append("Access-Control-Allow-Origin: *\r\n")
-                append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n")
-                append("transferMode.dlna.org: Streaming\r\n")
-                append("contentFeatures.dlna.org: DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n")
-                appendSubtitleHeaders(this, snap)
-                append("Connection: close\r\n\r\n")
-            }
-            out.write(header.toByteArray(Charsets.ISO_8859_1))
-            if (!isHead) {
-                runCatching {
-                    FileInputStream(fd).use { fis ->
-                        fis.channel.position(range.first)
-                        copyBounded(fis, out, len)
-                    }
-                }
-            }
-            runCatching { out.flush() }
-        } else {
-            val header = buildString {
-                append("HTTP/1.1 200 OK\r\n")
-                append("Content-Type: $mimeType\r\n")
-                append("Accept-Ranges: bytes\r\n")
-                append("Content-Length: $totalLength\r\n")
-                append("Access-Control-Allow-Origin: *\r\n")
-                append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n")
-                append("transferMode.dlna.org: Streaming\r\n")
-                append("contentFeatures.dlna.org: DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n")
-                appendSubtitleHeaders(this, snap)
-                append("Connection: close\r\n\r\n")
-            }
-            out.write(header.toByteArray(Charsets.ISO_8859_1))
-            if (!isHead) {
-                runCatching {
-                    FileInputStream(fd).use { fis -> copyBounded(fis, out, totalLength) }
-                }
-            }
-            runCatching { out.flush() }
-        }
+        httpResponder.serveMedia(
+            out = out,
+            sourceUri = snap?.sourceUri,
+            mimeType = snap?.mimeType ?: "video/mp4",
+            activeSubtitleSrtUrl = activeSrtUrl,
+            isHead = isHead,
+            rangeHeader = rangeHeader,
+        )
     }
 
     private fun serveSubtitle(
@@ -1004,142 +779,19 @@ class CastMediaServer(
         isHead: Boolean,
         item: PlaybackItem,
         asWebVtt: Boolean,
-    ) {
-        val rawBytes = runCatching { readSmallSourceBytes(item.uri) }.getOrNull()
-        if (rawBytes == null) {
-            writeSimpleResponse(out, 404, "Subtitle Not Found")
-            return
-        }
-        val decodedText = CastProtocolUtils.decodeSubtitleBytes(rawBytes)
-        val ext = item.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        val payloadText = if (asWebVtt) {
-            when (ext) {
-                "ass", "ssa" -> CastProtocolUtils.assToWebVtt(decodedText)
-                "vtt" -> decodedText
-                else -> CastProtocolUtils.srtToWebVtt(decodedText)
-            }
-        } else {
-            when (ext) {
-                "vtt" -> CastProtocolUtils.vttToSrt(decodedText)
-                "ass", "ssa" -> CastProtocolUtils.vttToSrt(CastProtocolUtils.assToWebVtt(decodedText))
-                else -> decodedText
-            }
-        }
-        val payloadBytes = payloadText.toByteArray(Charsets.UTF_8)
-        val mime = if (asWebVtt) "text/vtt; charset=utf-8" else "text/srt; charset=utf-8"
-        val header = buildString {
-            append("HTTP/1.1 200 OK\r\n")
-            append("Content-Type: $mime\r\n")
-            append("Content-Length: ${payloadBytes.size}\r\n")
-            append("Access-Control-Allow-Origin: *\r\n")
-            append("Connection: close\r\n\r\n")
-        }
-        out.write(header.toByteArray(Charsets.ISO_8859_1))
-        if (!isHead) {
-            out.write(payloadBytes)
-        }
-        out.flush()
-    }
+    ) = httpResponder.serveSubtitle(out, isHead, item, asWebVtt)
 
-    private fun readSmallSourceBytes(uriStr: String): ByteArray? {
-        val parsed = runCatching { java.net.URI(uriStr) }.getOrNull() ?: return null
-        return when (parsed.scheme?.lowercase(Locale.ROOT)) {
-            "http" -> {
-                if (parsed.host != "127.0.0.1" && parsed.host != "localhost") return null
-                localClient.newCall(Request.Builder().url(uriStr).build()).execute().use { resp ->
-                    if (!resp.isSuccessful) null else resp.body?.bytes()
-                }
-            }
-            "content" -> {
-                context?.contentResolver?.openInputStream(Uri.parse(uriStr))?.use { it.readBytes() }
-            }
-            "file" -> {
-                context?.contentResolver?.openInputStream(Uri.parse(uriStr))?.use { it.readBytes() }
-                    ?: runCatching { java.io.File(parsed).takeIf { it.isFile }?.readBytes() }.getOrNull()
-            }
-            else -> null
-        }
-    }
+    private fun readHttpHeaders(input: InputStream): List<String>? =
+        httpResponder.readHttpHeaders(input)
 
-    private fun queryContentSize(uri: Uri): Long? = runCatching {
-        context?.contentResolver?.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
-            if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else null
-        }
-    }.getOrNull()
+    private fun writeCorsPreflight(out: OutputStream) =
+        httpResponder.writeCorsPreflight(out)
 
-    private fun copyBounded(input: InputStream, out: OutputStream, bytesToCopy: Long) {
-        val buf = ByteArray(64 * 1024)
-        var remaining = bytesToCopy
-        while (remaining > 0L) {
-            val chunk = minOf(buf.size.toLong(), remaining).toInt()
-            val n = input.read(buf, 0, chunk)
-            if (n <= 0) break
-            out.write(buf, 0, n)
-            remaining -= n
-        }
-    }
+    private fun writeJsonResponse(out: OutputStream, code: Int, bodyJson: String, isHead: Boolean) =
+        httpResponder.writeJsonResponse(out, code, bodyJson, isHead)
 
-    private fun readHttpHeaders(input: InputStream): List<String>? {
-        val buf = ByteArrayOutputStream()
-        var prev = -1
-        var lineEndCount = 0
-        while (buf.size() < 16 * 1024) {
-            val b = input.read()
-            if (b < 0) return null
-            buf.write(b)
-            if (b == '\n'.code) {
-                if (prev == '\r'.code || prev == '\n'.code) {
-                    lineEndCount++
-                    if (lineEndCount >= 2) break
-                } else {
-                    lineEndCount = 1
-                }
-            } else if (b != '\r'.code) {
-                lineEndCount = 0
-            }
-            prev = b
-        }
-        return buf.toString(Charsets.ISO_8859_1.name())
-            .split("\r\n", "\n")
-            .filter { it.isNotEmpty() }
-    }
-
-    private fun writeCorsPreflight(out: OutputStream) {
-        val resp = buildString {
-            append("HTTP/1.1 204 No Content\r\n")
-            append("Access-Control-Allow-Origin: *\r\n")
-            append("Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n")
-            append("Access-Control-Allow-Headers: Range, Content-Type\r\n")
-            append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n")
-            append("Content-Length: 0\r\n")
-            append("Connection: close\r\n\r\n")
-        }
-        out.write(resp.toByteArray(Charsets.ISO_8859_1))
-        out.flush()
-    }
-
-    private fun writeJsonResponse(out: OutputStream, code: Int, bodyJson: String, isHead: Boolean) {
-        val bytes = bodyJson.toByteArray(Charsets.UTF_8)
-        val header = buildString {
-            append("HTTP/1.1 $code OK\r\n")
-            append("Content-Type: application/json; charset=utf-8\r\n")
-            append("Content-Length: ${bytes.size}\r\n")
-            append("Access-Control-Allow-Origin: *\r\n")
-            append("Cache-Control: no-store\r\n")
-            append("Connection: close\r\n\r\n")
-        }
-        out.write(header.toByteArray(Charsets.ISO_8859_1))
-        if (!isHead) out.write(bytes)
-        out.flush()
-    }
-
-    private fun writeSimpleResponse(out: OutputStream, code: Int, reason: String) {
-        val resp = "HTTP/1.1 $code $reason\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        runCatching {
-            out.write(resp.toByteArray(Charsets.ISO_8859_1))
-            out.flush()
-        }
-    }
+    private fun writeSimpleResponse(out: OutputStream, code: Int, reason: String) =
+        httpResponder.writeSimpleResponse(out, code, reason)
 
     companion object {
         private const val MAX_COMMAND_QUEUE_SIZE = 16

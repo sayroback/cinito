@@ -63,7 +63,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import org.cinito.online.cast.CastSessionState
-import org.cinito.online.cast.WebOsCastMode
+import org.cinito.online.search.TvCodecProfile
 import org.cinito.online.ui.player.CastTopBarActionButton
 import org.cinito.online.search.PlayabilityContext
 import org.cinito.online.search.PlayabilityVerdict
@@ -79,7 +79,10 @@ import org.cinito.online.ui.explore.SearchUiState
 import org.cinito.online.ui.explore.SwarmScanStatus
 import org.cinito.online.ui.explore.TorrentReleaseCard
 import org.cinito.online.ui.explore.filterSearchPlayableResults
+import org.cinito.online.ui.explore.isResultDownloading
 import org.cinito.online.ui.explore.isResultInLibrary
+import org.cinito.online.ui.explore.releasePinState
+import org.cinito.online.ui.explore.releaseTitleKey
 import org.cinito.online.ui.explore.languageGroupingHint
 import org.cinito.online.ui.explore.pendingReorderLabel
 import org.cinito.online.ui.theme.CinemaColors
@@ -88,6 +91,8 @@ import org.cinito.online.ui.theme.CinemaCompactSearchField
 import org.cinito.online.ui.theme.CinemaSpacing
 import org.cinito.online.ui.theme.tabular
 import webtor.app.DownloadEntry
+import webtor.app.PinnedSource
+import webtor.app.pinFor
 import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -106,7 +111,7 @@ fun SearchScreen(
     onDisableAdultOnlySearch: (() -> Unit)? = null,
     onToggleHideDeadResults: ((Boolean) -> Unit)? = null,
     isCastingToTv: Boolean = false,
-    activeWebOsMode: WebOsCastMode? = null,
+    tvCodecProfile: TvCodecProfile = TvCodecProfile.None,
     castState: CastSessionState = CastSessionState(),
     onOpenCast: (() -> Unit)? = null,
     onQueryChange: (String) -> Unit,
@@ -125,6 +130,10 @@ fun SearchScreen(
     onResumeScan: (() -> Unit)? = null,
     onStreamResult: (TorrentSearchResult, Int?, Int?) -> Unit,
     onChooseFilesResult: (TorrentSearchResult) -> Unit,
+    /** All pinned versions (a free-text result is pinned under `bt:<infohash>`). */
+    pins: List<PinnedSource> = emptyList(),
+    onTogglePin: ((TorrentSearchResult) -> Unit)? = null,
+    onDownloadResult: ((TorrentSearchResult) -> Unit)? = null,
     onRemoveRecentQuery: (String) -> Unit,
     onClearRecentQueries: () -> Unit,
     onReturnToCatalog: () -> Unit,
@@ -166,14 +175,14 @@ fun SearchScreen(
         state.activeSeasonHint,
         state.activeEpisodeHint,
         isCastingToTv,
-        activeWebOsMode,
+        tvCodecProfile,
         libraryHashes,
     ) {
         PlayabilityContext(
             requestedSeason = state.activeSeasonHint,
             requestedEpisode = state.activeEpisodeHint,
             isCastingToTv = isCastingToTv,
-            activeWebOsMode = activeWebOsMode,
+            tvCodecProfile = tvCodecProfile,
             inLibraryHashes = libraryHashes,
         )
     }
@@ -778,10 +787,21 @@ fun SearchScreen(
             }
             items(displayResults, key = { it.id }) { res ->
                 val canInspect = res.description == null && !res.sourceRecordId.isNullOrBlank()
-                val inLibrary = isResultInLibrary(res, library)
+                val isDownloaded = isResultInLibrary(res, library)
+                val pinKey = releaseTitleKey(null, res)
+                val pinState = releasePinState(
+                    res,
+                    pinKey?.let { pinFor(pins, it, null, null) },
+                    assessmentsById[res.id],
+                )
                 TorrentReleaseCard(
                     result = res,
-                    inLibrary = inLibrary,
+                    isDownloaded = isDownloaded,
+                    isDownloading = isResultDownloading(res, library),
+                    pinState = pinState,
+                    onTogglePin = onTogglePin?.let { fn -> { fn(res) } },
+                    onDownload = onDownloadResult?.let { fn -> { fn(res) } },
+                    onSearchOther = onRetrySearch,
                     isEnriching = res.id in state.enrichingIds,
                     assessment = assessmentsById[res.id],
                     isTopRecommended = res.id == topRecommendedId,

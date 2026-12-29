@@ -75,13 +75,18 @@ import org.cinito.online.ui.theme.CinemaSizes
 import org.cinito.online.ui.theme.CinemaSpacing
 import webtor.app.ContinueWatchingTarget
 import webtor.app.DownloadEntry
+import webtor.app.PinScope
 import webtor.app.DownloadShelfState
+import webtor.app.ItemState
+import webtor.app.completedDownloadRows
+import webtor.app.local.LocalFolderStatus
+import webtor.app.local.LocalItem
+import webtor.app.local.continueTargetsWithLocals
+import webtor.app.transferRows
 import webtor.app.LibraryFilter
 import webtor.app.LibrarySort
 import webtor.app.SavedFile
 import webtor.app.SavedTitle
-import webtor.app.continueRow
-import webtor.app.downloadRows
 import webtor.app.downloadShelfState
 import webtor.app.episodeProgressCounts
 import webtor.app.historyRows
@@ -134,9 +139,19 @@ fun GalleryLibraryScreen(
     onRemoveFromHistory: ((DownloadEntry) -> Unit)? = null,
     onDeleteDownload: ((DownloadEntry) -> Unit)? = null,
     onPlaySavedTitle: ((SavedTitle) -> Unit)? = null,
+    // ---- Biblioteca v2: «En este teléfono» ----
+    localShelf: LocalShelfState = LocalShelfState(),
+    localCallbacks: LocalItemCallbacks = LocalItemCallbacks(),
+    /** Scopes with a pinned version (title / season / episode); see [isEntryPinned]. */
+    pinnedScopes: Set<PinScope> = emptySet(),
+    /** Key of the entry being played or cast right now (blocks «Borrar descarga»). */
+    inUseKey: String? = null,
+    onSeeAllOnPhone: (() -> Unit)? = null,
+    /** «Buscar videos nuevos» of the «En este teléfono» See-All menu; null hides the entry. */
+    onScanLocalFolder: (() -> Unit)? = null,
 ) {
-    val continueTargets = remember(rawEntries, hideAdult) {
-        rawEntries.continueRow(hideAdult = hideAdult, limit = CONTINUE_ROW_LIMIT)
+    val continueTargets = remember(rawEntries, localShelf.items, hideAdult) {
+        continueTargetsWithLocals(rawEntries, localShelf.items, hideAdult = hideAdult, limit = CONTINUE_ROW_LIMIT)
     }
     val myListTitles = remember(savedTitles, hideAdult) {
         savedTitles.myList(hideAdult = hideAdult, limit = ROOT_ROW_LIMIT)
@@ -144,23 +159,25 @@ fun GalleryLibraryScreen(
     val historyEntries = remember(rawEntries, hideAdult) {
         rawEntries.historyRows(hideAdult = hideAdult, limit = ROOT_ROW_LIMIT)
     }
-    val allDownloads = remember(rawEntries, hideAdult) {
-        rawEntries.downloadRows(hideAdult = hideAdult, limit = Int.MAX_VALUE)
+    // «Descargas» (v2): only active, paused or failed transfers. Finished ones move to «En este teléfono».
+    val allTransfers = remember(rawEntries, hideAdult) {
+        rawEntries.transferRows(hideAdult = hideAdult)
     }
-    val activeOrErrorDownloads = remember(allDownloads) {
-        allDownloads.filter { entry ->
-            val state = entry.downloadShelfState()
-            state == DownloadShelfState.ACTIVE || state == DownloadShelfState.ERROR
-        }.take(ROOT_ROW_LIMIT)
-    }
-    val activeOrErrorDownloadCount = remember(allDownloads) {
-        allDownloads.count { entry ->
+    val activeOrErrorDownloads = remember(allTransfers) { allTransfers.take(ROOT_ROW_LIMIT) }
+    val activeOrErrorDownloadCount = remember(allTransfers) {
+        allTransfers.count { entry ->
             val state = entry.downloadShelfState()
             state == DownloadShelfState.ACTIVE || state == DownloadShelfState.ERROR
         }
     }
-    val hasErrorDownload = remember(allDownloads) {
-        allDownloads.any { it.downloadShelfState() == DownloadShelfState.ERROR }
+    val hasErrorDownload = remember(allTransfers) {
+        allTransfers.any { it.downloadShelfState() == DownloadShelfState.ERROR }
+    }
+    val completedDownloads = remember(rawEntries, hideAdult) {
+        rawEntries.completedDownloadRows(hideAdult = hideAdult)
+    }
+    val phoneItems = remember(completedDownloads, localShelf.items) {
+        phoneShelfItems(completedDownloads, localShelf.items)
     }
 
     val cardsByKey = remember(cards) { cards.associateBy { it.entry.key } }
@@ -168,6 +185,7 @@ fun GalleryLibraryScreen(
     val savedTitleKeys = remember(savedTitles) { savedTitles.map { it.key }.toSet() }
 
     var activeMenuTarget by remember { mutableStateOf<LibraryCardMenuTarget?>(null) }
+    var phoneSeeAll by rememberSaveable { mutableStateOf(false) }
 
     val openEntryDetails: (DownloadEntry) -> Unit = { entry ->
         if (onOpenEntry != null) {
@@ -194,41 +212,48 @@ fun GalleryLibraryScreen(
         }
     }
 
+    val stateOfEntry: (DownloadEntry) -> ItemState = { entry ->
+        val key = titleKey(entry)
+        ItemState.of(
+            entry.toItemFacts(
+                inMyList = key in savedTitleKeys,
+                pinned = isEntryPinned(pinnedScopes, key, entry.media?.season, entry.media?.episode),
+                castActive = castState.isConnected,
+                inUse = inUseKey == entry.key,
+            ),
+        )
+    }
+    val stateOfLocal: (LocalItem) -> ItemState = { item ->
+        ItemState.of(
+            item.toItemFacts(
+                inMyList = titleKey(item.entry) in savedTitleKeys,
+                castActive = castState.isConnected,
+                inUse = inUseKey == item.key,
+            ),
+        )
+    }
+
     val buildEntryActions: (DownloadEntry, SavedFile?, Boolean) -> LibraryCardActions =
         { entry, continueFile, includeRemoveContinue ->
-            val matchingSaved = entriesByTitleKey[titleKey(entry)]?.isNotEmpty() == true &&
-                titleKey(entry) in savedTitleKeys
-            val isInMyList = titleKey(entry) in savedTitleKeys || matchingSaved
             val playFile = continueFile
                 ?: cardsByKey[entry.key]?.primaryPlayFile
                 ?: entry.files.firstOrNull { it.index in entry.selected || it.isVerifiedComplete }
-            val videoFiles = entry.files.filter { it.name.isVideoName() || it.path.isVideoName() }
-            val isWatched = videoFiles.isNotEmpty() && videoFiles.all { it.completedAt > 0L }
-
-            LibraryCardActions(
-                isInMyList = isInMyList,
-                isWatched = isWatched,
-                onPlay = playFile?.let { file -> { onQuickPlay(entry, file) } },
+            // The delete action follows the ORIGIN of the bytes (ItemState), not `!directPlay` alone:
+            // a sample («directPlay») has nothing to delete, a transfer or finished download does.
+            entryCardActions(
+                entry = entry,
+                state = stateOfEntry(entry),
+                playFile = playFile,
+                callbacks = localCallbacks,
+                onPlay = onQuickPlay,
+                onOpenDetails = { openEntryDetails(entry) },
+                onToggleMyList = onToggleMyListForEntry,
+                onToggleWatched = onToggleWatchedForEntry,
+                onRemoveFromHistory = onRemoveFromHistory,
+                onDeleteDownload = onDeleteDownload,
+                onDownload = onDownloadEntry,
                 onRemoveFromContinue = if (includeRemoveContinue && continueFile != null) {
                     onRemoveFromContinue?.let { cb -> { cb(entry, continueFile) } }
-                } else {
-                    null
-                },
-                onToggleMyList = onToggleMyListForEntry?.let { cb -> { cb(entry) } },
-                onToggleWatched = onToggleWatchedForEntry?.let { cb -> { cb(entry) } },
-                onDownload = if (entry.directPlay) {
-                    onDownloadEntry?.let { cb -> { cb(entry) } }
-                } else {
-                    null
-                },
-                onOpenDetails = { openEntryDetails(entry) },
-                onRemoveFromHistory = if (entry.lastPlayedAt != null) {
-                    onRemoveFromHistory?.let { cb -> { cb(entry) } }
-                } else {
-                    null
-                },
-                onDeleteDownload = if (!entry.directPlay) {
-                    onDeleteDownload?.let { cb -> { cb(entry) } }
                 } else {
                     null
                 },
@@ -273,6 +298,42 @@ fun GalleryLibraryScreen(
         )
     }
 
+    // «Ver todo» of «En este teléfono»: full grid with its own compact top bar (back + «Buscar videos nuevos»).
+    if (phoneSeeAll && phoneItems.isNotEmpty()) {
+        PhoneSeeAllScreen(
+            items = phoneItems,
+            rawEntries = rawEntries,
+            metadataMap = metadataMap,
+            hideAdult = hideAdult,
+            stateOfLocal = stateOfLocal,
+            buildEntryActions = { entry -> buildEntryActions(entry, null, false) },
+            onOpenEntry = openEntryDetails,
+            callbacks = localCallbacks,
+            onBack = { phoneSeeAll = false },
+            onScanFolder = onScanLocalFolder,
+            onOpenMenu = { title, subtitle, actions ->
+                activeMenuTarget = LibraryCardMenuTarget(title = title, subtitle = subtitle, actions = actions)
+            },
+        )
+        activeMenuTarget?.let { target ->
+            LibraryCardOptionsSheet(
+                target = target,
+                onDismiss = { activeMenuTarget = null },
+            )
+        }
+        return
+    }
+
+    // First scan only (R-ID-11): inline progress + an explicit «Entendido»; later scans are silent.
+    val folderConnected = localShelf.scan.folder != LocalFolderStatus.NoFolder
+    val firstScan = rememberSaveable(folderConnected) {
+        folderConnected && localShelf.scan.lastScanAt == 0L
+    }
+    var scanRowClosed by rememberSaveable { mutableStateOf(false) }
+    val scanRowVisible = firstScan && !scanRowClosed &&
+        localShelf.scan.folder == LocalFolderStatus.Ready &&
+        (localShelf.scan.scanning || localShelf.scan.lastScanAt > 0L)
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -304,7 +365,9 @@ fun GalleryLibraryScreen(
         val allRowsEmpty = continueTargets.isEmpty() &&
             myListTitles.isEmpty() &&
             historyEntries.isEmpty() &&
-            activeOrErrorDownloads.isEmpty()
+            activeOrErrorDownloads.isEmpty() &&
+            phoneItems.isEmpty() &&
+            localShelf.hidden.isEmpty()
 
         if (allRowsEmpty) {
             if (showMigrationBanner) {
@@ -316,10 +379,14 @@ fun GalleryLibraryScreen(
                     ),
                 )
             }
+            FolderStatusBanners(
+                folder = localShelf.scan.folder,
+                callbacks = localCallbacks,
+            )
             EmptyGalleryState(
-                onOpenAddSheet = onOpenAddSheet,
                 onNavigateDiscover = onNavigateDiscover,
-                onNavigateSearch = onNavigateSearch,
+                showConnectFolder = localShelf.scan.folder == LocalFolderStatus.NoFolder,
+                onConnectFolder = localCallbacks.onGrantFolderAccess,
             )
         } else {
             val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
@@ -385,6 +452,64 @@ fun GalleryLibraryScreen(
                     }
                 }
 
+                if (localShelf.scan.folder == LocalFolderStatus.PermissionLost ||
+                    localShelf.scan.folder == LocalFolderStatus.NeedsVolumeAck
+                ) {
+                    item(key = "folder_banner") {
+                        FolderStatusBanners(
+                            folder = localShelf.scan.folder,
+                            callbacks = localCallbacks,
+                        )
+                    }
+                }
+
+                if (scanRowVisible) {
+                    item(key = "scan_inline") {
+                        LocalScanInlineRow(
+                            scanning = localShelf.scan.scanning,
+                            foundCount = localShelf.items.size,
+                            onClose = { scanRowClosed = true },
+                        )
+                    }
+                }
+
+                if (localShelf.scan.unconfirmed > 0 && localShelf.scan.unconfirmedVisible) {
+                    item(key = "unconfirmed_line") {
+                        UnconfirmedLine(
+                            count = localShelf.scan.unconfirmed,
+                            onRecognize = localCallbacks.onRecognize,
+                            onDismiss = localCallbacks.onDismissUnconfirmed,
+                        )
+                    }
+                }
+
+                if (phoneItems.isNotEmpty()) {
+                    item(key = "row_on_phone") {
+                        PhoneShelfSection(
+                            items = phoneItems.take(ROOT_ROW_LIMIT),
+                            totalCount = phoneItems.size,
+                            newCount = localShelf.scan.newCount,
+                            rawEntries = rawEntries,
+                            metadataMap = metadataMap,
+                            hideAdult = hideAdult,
+                            onSeeAll = onSeeAllOnPhone ?: { phoneSeeAll = true },
+                            onMarkSeen = localCallbacks.onMarkLocalsSeen,
+                            stateOfEntry = stateOfEntry,
+                            stateOfLocal = stateOfLocal,
+                            buildEntryActions = { entry -> buildEntryActions(entry, null, false) },
+                            onOpenEntry = openEntryDetails,
+                            callbacks = localCallbacks,
+                            onOpenMenu = { title, subtitle, actions ->
+                                activeMenuTarget = LibraryCardMenuTarget(
+                                    title = title,
+                                    subtitle = subtitle,
+                                    actions = actions,
+                                )
+                            },
+                        )
+                    }
+                }
+
                 if (historyEntries.isNotEmpty()) {
                     item(key = "row_history") {
                         EntryPosterRowSection(
@@ -431,6 +556,24 @@ fun GalleryLibraryScreen(
                                     actions = actions,
                                 )
                             },
+                        )
+                    }
+                }
+
+                if (localShelf.hidden.isNotEmpty()) {
+                    item(key = "hidden_locals") {
+                        HiddenLocalsSection(
+                            hidden = localShelf.hidden,
+                            onRestore = localCallbacks.onRestoreLocal,
+                        )
+                    }
+                }
+
+                if (localShelf.scan.folder == LocalFolderStatus.NoFolder) {
+                    item(key = "connect_folder") {
+                        ConnectFolderCard(
+                            onConnect = localCallbacks.onGrantFolderAccess,
+                            modifier = Modifier.padding(horizontal = CinemaSpacing.screen),
                         )
                     }
                 }
@@ -841,6 +984,154 @@ private fun resolveSavedTitleIndicator(matchingEntries: List<DownloadEntry>): Li
 }
 
 @Composable
+private fun FolderStatusBanners(
+    folder: LocalFolderStatus,
+    callbacks: LocalItemCallbacks,
+) {
+    when (folder) {
+        LocalFolderStatus.PermissionLost -> LibraryActionBanner(
+            text = stringResource(R.string.library_folder_lost),
+            actionLabel = stringResource(R.string.library_choose_folder),
+            onAction = callbacks.onGrantFolderAccess,
+        )
+        LocalFolderStatus.NeedsVolumeAck -> LibraryActionBanner(
+            text = stringResource(R.string.library_volume_ack),
+            actionLabel = stringResource(R.string.library_volume_ack_action),
+            onAction = callbacks.onAcknowledgeVolume,
+        )
+        else -> Unit
+    }
+}
+
+/** «En este teléfono»: finished CiniTo downloads + folder videos, same ⬇✓ poster, origin in the subtitle. */
+@Composable
+private fun PhoneShelfSection(
+    items: List<PhoneShelfItem>,
+    totalCount: Int,
+    newCount: Int,
+    rawEntries: List<DownloadEntry>,
+    metadataMap: Map<String, MediaMetadata>,
+    hideAdult: Boolean,
+    onSeeAll: (() -> Unit)?,
+    onMarkSeen: () -> Unit,
+    stateOfEntry: (DownloadEntry) -> ItemState,
+    stateOfLocal: (LocalItem) -> ItemState,
+    buildEntryActions: (DownloadEntry) -> LibraryCardActions,
+    onOpenEntry: (DownloadEntry) -> Unit,
+    callbacks: LocalItemCallbacks,
+    onOpenMenu: (title: String, subtitle: String?, actions: LibraryCardActions) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LibrarySectionHeader(
+                title = stringResource(R.string.library_row_on_phone),
+                itemCount = totalCount,
+                onSeeAll = onSeeAll,
+                modifier = Modifier.weight(1f),
+            )
+            NewLocalsChip(
+                count = newCount,
+                onClick = onMarkSeen,
+                modifier = Modifier.padding(end = CinemaSpacing.screen),
+            )
+        }
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = CinemaSpacing.screen),
+            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
+        ) {
+            items(
+                items = items,
+                key = { it.key },
+            ) { shelfItem ->
+                PhoneShelfCard(
+                    shelfItem = shelfItem,
+                    rawEntries = rawEntries,
+                    metadataMap = metadataMap,
+                    hideAdult = hideAdult,
+                    stateOfLocal = stateOfLocal,
+                    buildEntryActions = buildEntryActions,
+                    onOpenEntry = onOpenEntry,
+                    callbacks = callbacks,
+                    onOpenMenu = onOpenMenu,
+                    modifier = Modifier.width(CinemaSizes.posterRow),
+                )
+            }
+        }
+    }
+}
+
+/** One poster of «En este teléfono» (shelf and «Ver todo» grid): a finished download or a folder video. */
+@Composable
+internal fun PhoneShelfCard(
+    shelfItem: PhoneShelfItem,
+    rawEntries: List<DownloadEntry>,
+    metadataMap: Map<String, MediaMetadata>,
+    hideAdult: Boolean,
+    stateOfLocal: (LocalItem) -> ItemState,
+    buildEntryActions: (DownloadEntry) -> LibraryCardActions,
+    onOpenEntry: (DownloadEntry) -> Unit,
+    callbacks: LocalItemCallbacks,
+    onOpenMenu: (title: String, subtitle: String?, actions: LibraryCardActions) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    when (shelfItem) {
+        is PhoneShelfItem.Torrent -> {
+            val entry = shelfItem.entry
+            val parsed = remember(entry.title, entry.media?.type) {
+                MediaTitleParser.parse(
+                    entry.title,
+                    isAnimeHint = entry.media?.type.equals("anime", ignoreCase = true),
+                )
+            }
+            val posterOverride = entry.media?.posterUrl ?: metadataMap[parsed.lookupKey]?.posterUrl
+            val key = titleKey(entry)
+            val counts = remember(rawEntries, key, hideAdult) {
+                rawEntries.episodeProgressCounts(key, hideAdult = hideAdult)
+            }
+            val actions = buildEntryActions(entry)
+            EntryPosterCard(
+                entry = entry,
+                onClick = { onOpenEntry(entry) },
+                onMoreClick = {
+                    val displayTitle = entry.media?.title?.takeIf { it.isNotBlank() }
+                        ?: parsed.cleanTitle
+                    onOpenMenu(displayTitle, (entry.media?.year ?: parsed.year)?.toString(), actions)
+                },
+                modifier = modifier,
+                posterUrlOverride = posterOverride,
+                watchedEpisodes = counts.watched,
+                totalEpisodes = counts.total,
+                actions = actions,
+            )
+        }
+        is PhoneShelfItem.Local -> {
+            val item = shelfItem.item
+            val state = stateOfLocal(item)
+            val actions = localCardActions(item, state, callbacks)
+            val openMenu = { onOpenMenu(item.title, item.year?.toString(), actions) }
+            LocalPosterCard(
+                item = item,
+                state = state,
+                // Tapping never casts: it plays on the phone, or repairs when the file is not there.
+                onClick = {
+                    when (item.availability) {
+                        webtor.app.Availability.Available -> callbacks.onPlay(item)
+                        webtor.app.Availability.NoAccess -> callbacks.onGrantFolderAccess()
+                        webtor.app.Availability.Missing -> openMenu()
+                    }
+                },
+                onMoreClick = openMenu,
+                actions = actions,
+                modifier = modifier,
+            )
+        }
+    }
+}
+
+@Composable
 private fun MigrationNoticeBanner(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
@@ -922,9 +1213,9 @@ fun PosterFallbackTile(title: String, kind: MediaKind) {
 
 @Composable
 private fun EmptyGalleryState(
-    onOpenAddSheet: () -> Unit,
     onNavigateDiscover: () -> Unit,
-    onNavigateSearch: () -> Unit,
+    showConnectFolder: Boolean,
+    onConnectFolder: () -> Unit,
 ) {
     Box(
         modifier = Modifier
@@ -969,33 +1260,8 @@ private fun EmptyGalleryState(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                OutlinedButton(
-                    onClick = onNavigateSearch,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = CinemaSizes.buttonPrimary),
-                ) {
-                    Icon(Icons.Default.Search, contentDescription = null)
-                    Spacer(Modifier.width(CinemaSpacing.xs))
-                    Text(
-                        text = stringResource(R.string.a11y_search),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                OutlinedButton(
-                    onClick = onOpenAddSheet,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = CinemaSizes.buttonPrimary),
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = null)
-                    Spacer(Modifier.width(CinemaSpacing.xs))
-                    Text(
-                        text = stringResource(R.string.a11y_add_torrent),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                if (showConnectFolder) {
+                    ConnectFolderCard(onConnect = onConnectFolder)
                 }
             }
         }
@@ -1006,3 +1272,14 @@ private fun String.isVideoName(): Boolean =
     substringAfterLast('.', "").lowercase() in setOf(
         "mp4", "mkv", "avi", "mov", "webm", "m4v", "ts", "m2ts",
     )
+
+/**
+ * True when the entry's title has a pin that applies to it: its exact episode, its season, or the whole
+ * title (the same scopes `pinFor` resolves). A pin on episode 3 does not mark episode 4 of the same show.
+ */
+internal fun isEntryPinned(pinnedScopes: Set<PinScope>, titleKey: String, season: Int?, episode: Int?): Boolean {
+    if (pinnedScopes.isEmpty()) return false
+    return PinScope(titleKey, season, episode) in pinnedScopes ||
+        PinScope(titleKey, season, null) in pinnedScopes ||
+        PinScope(titleKey, null, null) in pinnedScopes
+}

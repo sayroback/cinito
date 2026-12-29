@@ -1,13 +1,40 @@
 package org.cinito.online.cast
 
+import android.net.Uri
+import org.cinito.online.BuildConfig
 import org.cinito.online.metadata.AudioLanguageTag
 import org.cinito.online.metadata.AudioTrackProbeRepository
 import org.cinito.online.metadata.ContainerProbeResult
+import org.cinito.online.player.CinemaPlayerState
+import org.cinito.online.player.SubtitleSource
 import org.cinito.online.player.TrackLabels
 import org.cinito.online.player.TrackLanguageFormatter
 import org.cinito.online.settings.SubtitleStyleConfig
 import webtor.app.DownloadEntry
 import webtor.app.PlaybackItem
+import webtor.app.PlaybackProvider
+import webtor.app.SavedFile
+
+data class CastMediaBuildRequest(
+    val probeRepo: AudioTrackProbeRepository,
+    val entry: DownloadEntry?,
+    val title: String,
+    val sourceUri: String,
+    val mimeType: String,
+    val positionMs: Long,
+    val durationMs: Long,
+    val sidecarSubtitles: List<PlaybackItem>,
+    val playerState: CinemaPlayerState,
+    val castSnapshot: CastSessionState,
+    val targetDevice: CastDevice,
+    val preferredAudioLanguage: String?,
+    val prioritizeLatino: Boolean,
+    val playlist: List<PlaybackItem>,
+    val currentPlaylistIndex: Int,
+    val subtitleStyle: SubtitleStyleConfig,
+    val leaseKey: String?,
+    val bookmarkUri: String,
+)
 
 /**
  * Pure helpers for resolving container audio tracks and constructing [CastMediaSource] objects
@@ -205,6 +232,163 @@ object CastRoutingHelper {
             embeddedSubtitleLabels = embeddedSubtitleLabels,
             embeddedSubtitles = embeddedSubtitles,
             isSourceFileComplete = isSourceFileComplete,
+        )
+    }
+
+    /**
+     * Resuelve el índice inicial de subtítulo y si debe preservarse explícitamente
+     * (incluyendo `null` cuando el usuario desactivó subtítulos en el reproductor o en Cast).
+     */
+    fun resolveInitialSubtitleSelection(
+        sameCastMedia: Boolean,
+        castActiveSubtitleIndex: Int?,
+        samePlayerMedia: Boolean,
+        playerState: CinemaPlayerState,
+        sidecarSubtitles: List<PlaybackItem>,
+        localSubtitles: List<PlaybackItem>,
+        combinedSubtitles: List<PlaybackItem>,
+    ): Pair<Int?, Boolean> = when {
+        sameCastMedia -> castActiveSubtitleIndex to true
+        samePlayerMedia && (playerState.subtitleTracks.isNotEmpty() || localSubtitles.isNotEmpty()) -> {
+            if (playerState.subtitlesDisabled) {
+                null to true
+            } else {
+                val activeTrack = playerState.activeSubtitleTrack
+                val mappedIdx = when (activeTrack?.source) {
+                    SubtitleSource.TorrentSidecar -> {
+                        val sidecarTracks = playerState.subtitleTracks.filter { it.source == SubtitleSource.TorrentSidecar }
+                        val pos = sidecarTracks.indexOfFirst { it.id == activeTrack.id }
+                        sidecarSubtitles.getOrNull(pos)?.let { item ->
+                            combinedSubtitles.indexOfFirst { it.uri == item.uri }.takeIf { it >= 0 }
+                        }
+                    }
+                    SubtitleSource.LocalFile -> {
+                        val localTracks = playerState.subtitleTracks.filter { it.source == SubtitleSource.LocalFile }
+                        val pos = localTracks.indexOfFirst { it.id == activeTrack.id }
+                        localSubtitles.getOrNull(pos)?.let { item ->
+                            combinedSubtitles.indexOfFirst { it.uri == item.uri }.takeIf { it >= 0 }
+                        }
+                    }
+                    else -> null
+                }
+                if (mappedIdx != null) mappedIdx to true else null to false
+            }
+        }
+        else -> null to false
+    }
+
+    /**
+     * Determina si el archivo fuente está completo en disco (invariante AGENTS.md §3.4:
+     * `MkvSubtitleExtractor` solo corre cuando `isSourceFileComplete == true`).
+     */
+    fun isSourceFileComplete(
+        entry: DownloadEntry?,
+        sourceUri: String,
+        matchedFile: SavedFile?,
+        isPlaybackProviderStream: Boolean,
+    ): Boolean = when {
+        entry == null -> true
+        sourceUri.startsWith("file://") -> true
+        !entry.directPlay && matchedFile != null -> matchedFile.isVerifiedComplete && matchedFile.uri != null
+        sourceUri.startsWith("content://") && !isPlaybackProviderStream -> true
+        else -> false
+    }
+
+    fun preferredWebOsModeFor(
+        sameDevice: Boolean,
+        activeWebOsMode: CastTransportMode,
+    ): CastTransportMode = if (sameDevice) activeWebOsMode else CastTransportMode.Auto
+
+    fun buildMediaSourceForPlayback(req: CastMediaBuildRequest): CastMediaSource {
+        val sameDevice = req.castSnapshot.connectedDevice?.id == req.targetDevice.id
+        val sameCastMedia = sameDevice &&
+            req.castSnapshot.hasActiveMedia &&
+            req.castSnapshot.activeSourceUri == req.sourceUri
+        val samePlayerMedia = req.playerState.mediaUri == req.sourceUri
+
+        val localSubs = if (samePlayerMedia) req.playerState.localSubtitles else emptyList()
+        val combinedSubtitles = (req.sidecarSubtitles + localSubs).distinctBy { it.uri }
+
+        val parsedSource = runCatching { Uri.parse(req.sourceUri) }.getOrNull()
+        val isPlaybackProviderStream = parsedSource?.scheme == "content" &&
+            parsedSource.authority == "${BuildConfig.APPLICATION_ID}.playback"
+        val torrentFileIdx = extractFileIndexFromStreamUri(req.sourceUri)
+        val castInfoHash = req.entry?.let { AudioTrackProbeRepository.extractEntryInfoHash(it) }
+
+        val probedAudio = resolveAudioTracks(
+            probeRepo = req.probeRepo,
+            entry = req.entry,
+            sourceUri = req.sourceUri,
+            infoHashHint = castInfoHash,
+            fileIndexHint = torrentFileIdx,
+        )
+        val probedEmbeddedLabels = resolveEmbeddedSubtitleLabels(
+            probeRepo = req.probeRepo,
+            entry = req.entry,
+            sourceUri = req.sourceUri,
+            infoHashHint = castInfoHash,
+            fileIndexHint = torrentFileIdx,
+        )
+        val resolvedTracks = TrackCatalog.resolve(
+            probeAudio = probedAudio,
+            phoneAudio = TrackCatalog.phoneAudioTracks(req.playerState.audioTracks),
+            phoneSelectedAudioIndex = TrackCatalog.phoneSelectedAudioIndex(req.playerState.audioTracks),
+            probeEmbeddedSubtitleLabels = probedEmbeddedLabels,
+            phoneEmbeddedSubtitleLabels = TrackCatalog.phoneEmbeddedSubtitleLabels(req.playerState.subtitleTracks),
+            samePlayerMedia = samePlayerMedia,
+        )
+
+        val (initialSubtitleIndex, preserveInitialSubtitle) = resolveInitialSubtitleSelection(
+            sameCastMedia = sameCastMedia,
+            castActiveSubtitleIndex = req.castSnapshot.activeSubtitleIndex,
+            samePlayerMedia = samePlayerMedia,
+            playerState = req.playerState,
+            sidecarSubtitles = req.sidecarSubtitles,
+            localSubtitles = localSubs,
+            combinedSubtitles = combinedSubtitles,
+        )
+        val embeddedSubtitles = resolveEmbeddedSubtitles(
+            probeRepo = req.probeRepo,
+            entry = req.entry,
+            sourceUri = req.sourceUri,
+            infoHashHint = castInfoHash,
+            fileIndexHint = torrentFileIdx,
+        )
+        val matchedFile = req.entry?.files?.firstOrNull { file ->
+            file.uri == req.sourceUri ||
+                PlaybackProvider.uriFor(req.entry, file).toString() == req.bookmarkUri ||
+                PlaybackProvider.uriFor(req.entry, file).toString() == req.sourceUri ||
+                (torrentFileIdx != null && file.index == torrentFileIdx)
+        }
+        val sourceComplete = isSourceFileComplete(
+            entry = req.entry,
+            sourceUri = req.sourceUri,
+            matchedFile = matchedFile,
+            isPlaybackProviderStream = isPlaybackProviderStream,
+        )
+
+        return buildMediaSource(
+            title = req.title,
+            sourceUri = req.sourceUri,
+            mimeType = req.mimeType,
+            positionMs = req.positionMs,
+            durationMs = req.durationMs,
+            subtitles = combinedSubtitles,
+            audioTracks = resolvedTracks.audioTracks,
+            preferredAudioLanguage = req.preferredAudioLanguage,
+            prioritizeLatino = req.prioritizeLatino,
+            explicitAudioIndex = resolvedTracks.preferredAudioIndex,
+            playlist = req.playlist,
+            currentPlaylistIndex = req.currentPlaylistIndex,
+            preferredWebOsMode = preferredWebOsModeFor(sameDevice, req.castSnapshot.activeWebOsMode),
+            subtitleStyle = req.subtitleStyle,
+            initialSubtitleIndex = initialSubtitleIndex,
+            preserveInitialSubtitle = preserveInitialSubtitle,
+            embeddedSubtitleLabels = resolvedTracks.embeddedSubtitleLabels,
+            embeddedSubtitles = embeddedSubtitles,
+            isSourceFileComplete = sourceComplete,
+            leaseKey = req.leaseKey,
+            bookmarkUri = req.bookmarkUri,
         )
     }
 

@@ -50,14 +50,21 @@ class CastManagerCommandsTest {
         var commandFailure: Throwable? = null
         var remoteKeyResult: Boolean = true
         var audioFailure: Throwable? = null
+        var subtitleStyleFailure: Throwable? = null
         var lastCallback: ((CastRemoteUpdate) -> Unit)? = null
         var seeks = mutableListOf<Long>()
         var volumes = mutableListOf<Float>()
         var mutes = mutableListOf<Boolean>()
+        var subtitleStyles = mutableListOf<SubtitleStyleConfig>()
         var playCount = 0
         var pauseCount = 0
         var loadBehavior: suspend (callIndex: Int) -> Unit = {}
         var loadCalls = 0
+        var lastLoadedPositionMs = 0L
+        var lastLoadedSubtitleStyle: SubtitleStyleConfig? = null
+        var lastLoadedSubtitles: List<CastSubtitleTrack> = emptyList()
+        var lastLoadedAudioIndex: Int? = null
+        var lastLoadedSubtitleIndex: Int? = null
         var stopCount = 0
         var stopBehavior: suspend (callIndex: Int) -> Unit = {}
         var closeCount = 0
@@ -87,6 +94,11 @@ class CastManagerCommandsTest {
         ) {
             lastCallback = onUpdate
             loadCalls++
+            lastLoadedPositionMs = positionMs
+            lastLoadedSubtitleStyle = subtitleStyle
+            lastLoadedSubtitles = subtitles
+            lastLoadedAudioIndex = initialAudioIndex
+            lastLoadedSubtitleIndex = initialSubtitleIndex
             loadBehavior(loadCalls)
             onUpdate(CastRemoteUpdate(status = CastPlaybackStatus.Playing, positionMs = positionMs, durationMs = 120_000L))
         }
@@ -127,6 +139,12 @@ class CastManagerCommandsTest {
         }
 
         override suspend fun sendTvRemoteKey(key: WebOsRemoteKey): Boolean = remoteKeyResult
+
+        override suspend fun updateSubtitleStyle(style: SubtitleStyleConfig) {
+            subtitleStyles += style
+            subtitleStyleFailure?.let { throw it }
+        }
+
         override suspend fun stop() {
             stopCount++
             stopBehavior(stopCount)
@@ -656,6 +674,107 @@ class CastManagerCommandsTest {
 
         assertEquals(reported, manager.session.value.audioTracks)
         assertEquals(0, manager.session.value.activeAudioIndex)
+        manager.shutdown()
+    }
+
+    @Test
+    fun updateSubtitleStyleIsSafeWhenDisconnectedAndPropagatesOnRetry() = runTest(testDispatcher) {
+        val client = ScriptedClient()
+        val manager = newManager(client)
+        val updatedStyle = SubtitleStyleConfig(fontSizeSp = 28f)
+
+        // Disconnected: safe no-op with no spurious error or commandNotice.
+        manager.updateSubtitleStyle(updatedStyle)
+        advanceUntilIdle()
+        assertNull(manager.session.value.commandNotice)
+        assertNull(manager.session.value.errorMessage)
+        assertTrue(client.subtitleStyles.isEmpty())
+
+        // Connected: forwards to client and persists in currentSource for retryCast().
+        manager.castMedia(tv, media())
+        advanceUntilIdle()
+        manager.updateSubtitleStyle(updatedStyle)
+        advanceUntilIdle()
+        assertEquals(listOf(updatedStyle), client.subtitleStyles)
+
+        manager.retryCast()
+        advanceUntilIdle()
+        assertEquals(updatedStyle, client.lastLoadedSubtitleStyle)
+
+        // Failure while connected surfaces commandNotice (check via runCurrent before 4s auto-clear).
+        client.subtitleStyleFailure = IllegalStateException("receiver offline")
+        manager.updateSubtitleStyle(SubtitleStyleConfig(fontSizeSp = 22f))
+        runCurrent()
+        assertNotNull(manager.session.value.commandNotice)
+        manager.shutdown()
+    }
+
+    @Test
+    fun switchWebOsModeAndRetryPreservePlaybackPositionAndSubtitles() = runTest(testDispatcher) {
+        val webOsTv = CastDevice(
+            id = "webos:192.168.1.70",
+            name = "LG OLED",
+            model = "OLED",
+            host = "192.168.1.70",
+            port = 3001,
+            protocol = CastProtocol.WebOs,
+            vendor = CastVendor.LG,
+            avTransportControlUrl = "http://192.168.1.70:1234/avt",
+        )
+        val requestedModes = mutableListOf<WebOsCastMode>()
+        val client = ScriptedClient()
+        val manager = CastManager(
+            context = null,
+            networkClient = HardenedNetworkClient(DohProvider.System),
+            playbackLeases = webtor.app.PlaybackLeases {},
+            onProgressBookmark = { _, _, _ -> },
+            hostIpProvider = { "127.0.0.1" },
+            ioDispatcher = testDispatcher,
+            clientFactory = { _, mode, _ ->
+                requestedModes += mode
+                client
+            },
+        )
+
+        manager.castMedia(webOsTv, media(audio = listOf(CastAudioTrack(0, "EN", "en"), CastAudioTrack(1, "ES", "es"))))
+        advanceUntilIdle()
+        client.lastCallback!!(CastRemoteUpdate(status = CastPlaybackStatus.Playing, positionMs = 45_000L, durationMs = 120_000L))
+        manager.addLocalSubtitle(PlaybackItem("content://subs/custom.srt", "custom.srt"))
+        advanceUntilIdle()
+
+        manager.switchWebOsMode(WebOsCastMode.Dlna)
+        advanceUntilIdle()
+
+        assertEquals(listOf(WebOsCastMode.Auto, WebOsCastMode.Dlna), requestedModes)
+        assertEquals(45_000L, client.lastLoadedPositionMs)
+        assertTrue(client.lastLoadedSubtitles.any { it.name.contains("custom", ignoreCase = true) })
+        manager.shutdown()
+    }
+
+    @Test
+    fun addLocalSubtitleWithoutActiveMediaReportsCommandNotice() = runTest(testDispatcher) {
+        val client = ScriptedClient()
+        val manager = newManager(client)
+        manager.connectDevice(tv)
+        advanceUntilIdle()
+
+        manager.addLocalSubtitle(PlaybackItem("content://subs/orphan.srt", "orphan.srt"))
+        runCurrent()
+
+        assertNotNull(manager.session.value.commandNotice)
+        manager.shutdown()
+    }
+
+    @Test
+    fun connectByIpWhenDiscoveryUnavailableCallsOnNotFoundImmediately() = runTest(testDispatcher) {
+        val client = ScriptedClient()
+        val manager = newManager(client)
+        var errorMsg: String? = null
+
+        manager.connectByIp("192.168.1.99", onNotFound = { errorMsg = it })
+        advanceUntilIdle()
+
+        assertNotNull(errorMsg)
         manager.shutdown()
     }
 }

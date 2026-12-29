@@ -16,6 +16,8 @@ import android.system.ErrnoException
 import android.system.OsConstants
 import java.io.FileNotFoundException
 import org.cinito.online.BuildConfig
+import webtor.app.local.isLocalKey
+import webtor.app.local.localSizeMatches
 
 /** A read grant exposes one selected file, with stable size and seek support. */
 class PlaybackProvider : ContentProvider() {
@@ -25,9 +27,14 @@ class PlaybackProvider : ContentProvider() {
         val parts = uri.pathSegments
         if (parts.size != 3) throw FileNotFoundException("Invalid playback URI")
         val app = context!!.applicationContext as WebtorApp
-        val entry = app.session.ui.value.library.find { it.key == parts[0] }
-            ?: DownloadStorage(app).load().find { it.key == parts[0] }
-            ?: throw FileNotFoundException("Download was removed")
+        val entry = if (isLocalKey(parts[0])) {
+            // Folder video: synthetic read-only entry; never searched in the library or in storage.
+            app.session.localEntry(parts[0]) ?: throw FileNotFoundException("Video is no longer in the folder")
+        } else {
+            app.session.ui.value.library.find { it.key == parts[0] }
+                ?: DownloadStorage(app).load().find { it.key == parts[0] }
+                ?: throw FileNotFoundException("Download was removed")
+        }
         val index = parts[1].toIntOrNull()
         val file = entry.files.find {
             it.index == index && (it.index in entry.selected || (!entry.directPlay && it.isVerifiedComplete))
@@ -63,7 +70,13 @@ class PlaybackProvider : ContentProvider() {
             if (!entry.directPlay && file.isVerifiedComplete) {
                 val descriptor = app.contentResolver.openFileDescriptor(Uri.parse(file.uri), "r")
                     ?: throw FileNotFoundException("Downloaded file is unavailable")
-                if (descriptor.statSize >= 0 && descriptor.statSize < file.length) {
+                if (isLocalKey(entry.key)) {
+                    // A folder video must still have the size recorded at scan time.
+                    if (!localSizeMatches(descriptor.statSize, file.length)) {
+                        descriptor.close()
+                        throw FileNotFoundException("Video changed since it was recognised")
+                    }
+                } else if (descriptor.statSize >= 0 && descriptor.statSize < file.length) {
                     descriptor.close()
                     throw FileNotFoundException("Downloaded file is shorter than expected; resume it first")
                 }

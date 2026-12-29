@@ -39,12 +39,18 @@ import javax.net.ssl.X509TrustManager
 import kotlin.math.roundToInt
 
 /**
- * Pure-Kotlin Cast V2 TLS client (port 8009) targeting Default Media Receiver (CC1AD845).
+ * Pure-Kotlin Cast V2 TLS client (port 8009) targeting Default Media Receiver (CC1AD845)
+ * or an optional Custom CAF Web Receiver App ID (with automatic fallback to CC1AD845).
  * Requires zero Google Play Services SDK and keeps all communication inside the private Wi-Fi LAN.
  */
-class GoogleCastClient : CastSessionClient {
+class GoogleCastClient(
+    private val customReceiverAppId: String? = null,
+) : CastSessionClient {
     override val canReuseConnection: Boolean
         get() = socket?.let { !it.isClosed && it.isConnected } == true && transportId != null
+
+    val isUsingCustomReceiver: Boolean
+        get() = activeAppId != DEFAULT_MEDIA_RECEIVER_APP_ID
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true }
@@ -56,6 +62,8 @@ class GoogleCastClient : CastSessionClient {
     private var readerJob: Job? = null
     private var keepAliveJob: Job? = null
 
+    @Volatile private var activeAppId: String =
+        customReceiverAppId?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_MEDIA_RECEIVER_APP_ID
     @Volatile private var connectedHost: String? = null
     @Volatile private var transportId: String? = null
     @Volatile private var mediaSessionId: Int? = null
@@ -123,18 +131,47 @@ class GoogleCastClient : CastSessionClient {
         startReaderLoop(sock)
         startHeartbeatAndPoller()
 
-        // Connect to receiver and launch Default Media Receiver
+        // Connect to receiver and launch target receiver (Custom CAF or Default Media Receiver)
+        activeAppId = customReceiverAppId?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_MEDIA_RECEIVER_APP_ID
         sendJson(SENDER_ID, RECEIVER_ID, NS_CONNECTION, buildConnectPayload())
-        val launchId = nextId()
-        sendJson(SENDER_ID, RECEIVER_ID, NS_RECEIVER, buildJsonObject {
-            put("type", JsonPrimitive("LAUNCH"))
-            put("appId", JsonPrimitive(DEFAULT_MEDIA_RECEIVER_APP_ID))
-            put("requestId", JsonPrimitive(launchId))
-        })
+        sendLaunch(activeAppId)
 
         val appTransport = withTimeout(10_000L) { readySignal.await() }
         transportId = appTransport
         return appTransport
+    }
+
+    private suspend fun sendLaunch(appId: String) {
+        val launchId = nextId()
+        sendJson(SENDER_ID, RECEIVER_ID, NS_RECEIVER, buildJsonObject {
+            put("type", JsonPrimitive("LAUNCH"))
+            put("appId", JsonPrimitive(appId))
+            put("requestId", JsonPrimitive(launchId))
+        })
+    }
+
+    /**
+     * Pushes a WebVTT subtitle payload directly over the Cast V2 TLS custom namespace so the CAF
+     * receiver can mount it as a local Blob URL without HTTP/CORS/Mixed-Content fetches.
+     */
+    suspend fun sendSubtitleBlob(
+        trackId: Int,
+        name: String,
+        language: String?,
+        vttText: String,
+        active: Boolean = true,
+    ): Boolean {
+        val tId = transportId ?: return false
+        if (!isUsingCustomReceiver) return false
+        sendJson(SENDER_ID, tId, NS_CINITO_CUSTOM, buildJsonObject {
+            put("type", JsonPrimitive("LOAD_SUBTITLE_BLOB"))
+            put("trackId", JsonPrimitive(trackId))
+            put("name", JsonPrimitive(name))
+            put("language", JsonPrimitive(language ?: "und"))
+            put("vttText", JsonPrimitive(vttText))
+            put("active", JsonPrimitive(active))
+        })
+        return true
     }
 
     override suspend fun connectAndLoad(
@@ -493,7 +530,7 @@ class GoogleCastClient : CastSessionClient {
                     val app = apps
                         ?.mapNotNull { it as? JsonObject }
                         ?.firstOrNull { appObj ->
-                            appObj["appId"]?.jsonPrimitive?.contentOrNull == DEFAULT_MEDIA_RECEIVER_APP_ID
+                            appObj["appId"]?.jsonPrimitive?.contentOrNull == activeAppId
                         }
                     val tId = app?.get("transportId")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                     if (tId != null) {
@@ -536,6 +573,25 @@ class GoogleCastClient : CastSessionClient {
                 }
                 "LAUNCH_ERROR" -> {
                     val reason = obj["reason"]?.jsonPrimitive?.contentOrNull ?: "LAUNCH_ERROR"
+                    if (activeAppId != DEFAULT_MEDIA_RECEIVER_APP_ID) {
+                        val failedAppId = activeAppId
+                        activeAppId = DEFAULT_MEDIA_RECEIVER_APP_ID
+                        CastLog.event(
+                            "CAF",
+                            "launch.fallback",
+                            "failedAppId" to failedAppId,
+                            "reason" to reason,
+                            "fallbackAppId" to DEFAULT_MEDIA_RECEIVER_APP_ID,
+                        )
+                        try {
+                            sendLaunch(DEFAULT_MEDIA_RECEIVER_APP_ID)
+                            return
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (err: Throwable) {
+                            CastLog.w("CAF", "fallback LAUNCH failed", err)
+                        }
+                    }
                     val launchError = "No se pudo iniciar Cast receiver ($reason)"
                     transportReady?.completeExceptionally(IllegalStateException(launchError))
                     statusCallback?.invoke(
@@ -544,6 +600,17 @@ class GoogleCastClient : CastSessionClient {
                             errorMessage = launchError,
                         ),
                     )
+                }
+            }
+            NS_CINITO_CUSTOM -> {
+                if (type == "TELEMETRY") {
+                    val evName = obj["event"]?.jsonPrimitive?.contentOrNull ?: "UNKNOWN"
+                    val payloadText = obj["payload"]?.toString()?.take(360) ?: "{}"
+                    if (evName.contains("ERROR", ignoreCase = true)) {
+                        CastLog.w("CAF", "$evName $payloadText")
+                    } else {
+                        CastLog.event("CAF", evName, "payload" to payloadText)
+                    }
                 }
             }
             NS_MEDIA -> {
@@ -716,8 +783,11 @@ class GoogleCastClient : CastSessionClient {
 
     internal fun currentMediaSessionIdForUnitTest(): Int? = mediaSessionId
 
+    internal fun currentAppIdForUnitTest(): String = activeAppId
+
     companion object {
-        private const val DEFAULT_MEDIA_RECEIVER_APP_ID = "CC1AD845"
+        internal const val DEFAULT_MEDIA_RECEIVER_APP_ID = "CC1AD845"
+        internal const val NS_CINITO_CUSTOM = "urn:x-cast:org.cinito.cast"
         private const val SENDER_ID = "sender-0"
         private const val RECEIVER_ID = "receiver-0"
         private const val NS_CONNECTION = "urn:x-cast:com.google.cast.tp.connection"

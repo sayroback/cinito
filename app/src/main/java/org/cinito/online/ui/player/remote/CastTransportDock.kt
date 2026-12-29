@@ -222,7 +222,7 @@ private fun CastTransportRow(
             shape = CircleShape,
             colors = IconButtonDefaults.filledIconButtonColors(
                 containerColor = CinemaColors.Primary,
-                contentColor = CinemaColors.TextPrimary,
+                contentColor = CinemaColors.OnPrimary,
             ),
         ) {
             Icon(

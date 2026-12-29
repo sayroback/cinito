@@ -211,9 +211,9 @@ class DownloadEntryTest {
         )
         assertFalse(checking.complete)
         assertFalse(checking.controlsBusy())
-        assertEquals("Checking saved data", checking.stateLabel())
+        assertEquals("Verificando datos guardados", checking.stateLabel())
         assertEquals(30, checking.checkPercent)
-        assertEquals("Paused", checking.copy(paused = true).stateLabel())
+        assertEquals("En pausa", checking.copy(paused = true).stateLabel())
         assertTrue(checking.copy(status = status.copy(checking = false)).complete)
     }
 
@@ -327,7 +327,7 @@ class DownloadEntryTest {
         )
         assertEquals(0f, e.progress)
         assertFalse(e.complete)
-        assertEquals("Waiting for peers", e.stateLabel())
+        assertEquals("Esperando pares", e.stateLabel())
     }
 
     @Test
@@ -410,12 +410,12 @@ class DownloadEntryTest {
         val base = entry(listOf(file(0, 100, 0.4)), setOf(0))
         val downloading = base.copy(engineId = "e1", lifecycleState = EntryLifecycleState.DOWNLOADING)
         assertFalse(downloading.controlsBusy())
-        assertEquals("Downloading", downloading.stateLabel())
-        assertEquals("Pausing…", downloading.copy(lifecycleState = EntryLifecycleState.PAUSING).stateLabel())
+        assertEquals("Descargando", downloading.stateLabel())
+        assertEquals("Pausando…", downloading.copy(lifecycleState = EntryLifecycleState.PAUSING).stateLabel())
         assertTrue(downloading.copy(lifecycleState = EntryLifecycleState.PAUSING).controlsBusy())
         assertTrue(base.copy(isDeleting = true, lifecycleState = EntryLifecycleState.DELETING).controlsBusy())
-        assertEquals("Paused", base.copy(paused = true, engineId = null, lifecycleState = EntryLifecycleState.STOPPED).stateLabel())
-        assertEquals("Complete", base.copy(files = listOf(file(0, 100, 1.0)), lifecycleState = EntryLifecycleState.COMPLETED).stateLabel())
+        assertEquals("En pausa", base.copy(paused = true, engineId = null, lifecycleState = EntryLifecycleState.STOPPED).stateLabel())
+        assertEquals("Descargado", base.copy(files = listOf(file(0, 100, 1.0)), lifecycleState = EntryLifecycleState.COMPLETED).stateLabel())
     }
 
     @Test
@@ -609,10 +609,10 @@ class DownloadEntryTest {
     @Test
     fun stateLabelPreservesDownloadingWhenEngineIdNull() {
         val base = entry(listOf(file(0, 100, 0.4)), setOf(0))
-        assertEquals("Downloading", base.copy(paused = false, engineId = null, lifecycleState = EntryLifecycleState.DOWNLOADING).stateLabel())
-        assertEquals("Paused", base.copy(paused = true, engineId = null, lifecycleState = EntryLifecycleState.PAUSED).stateLabel())
-        assertEquals("Paused", base.copy(paused = true, engineId = "e1", lifecycleState = EntryLifecycleState.PAUSED).stateLabel())
-        assertEquals("Complete", base.copy(paused = false, files = listOf(file(0, 100, 1.0)), lifecycleState = EntryLifecycleState.COMPLETED).stateLabel())
+        assertEquals("Descargando", base.copy(paused = false, engineId = null, lifecycleState = EntryLifecycleState.DOWNLOADING).stateLabel())
+        assertEquals("En pausa", base.copy(paused = true, engineId = null, lifecycleState = EntryLifecycleState.PAUSED).stateLabel())
+        assertEquals("En pausa", base.copy(paused = true, engineId = "e1", lifecycleState = EntryLifecycleState.PAUSED).stateLabel())
+        assertEquals("Descargado", base.copy(paused = false, files = listOf(file(0, 100, 1.0)), lifecycleState = EntryLifecycleState.COMPLETED).stateLabel())
     }
 
     @Test
@@ -662,21 +662,21 @@ class DownloadEntryTest {
         )
 
         // stateLabel: Waiting for peers when discovery is active, Paused when actually paused
-        assertEquals("Waiting for peers", pendingMagnet.stateLabel())
-        assertEquals("Waiting for peers", pendingMagnet.copy(engineId = "engine-1").stateLabel())
-        assertEquals("Paused", pendingMagnet.copy(paused = true).stateLabel())
-        assertEquals("Paused", pendingMagnet.copy(lifecycleState = EntryLifecycleState.PAUSED).stateLabel())
-        assertEquals("Paused", pendingMagnet.copy(paused = true, engineId = "engine-1").stateLabel())
+        assertEquals("Esperando pares", pendingMagnet.stateLabel())
+        assertEquals("Esperando pares", pendingMagnet.copy(engineId = "engine-1").stateLabel())
+        assertEquals("En pausa", pendingMagnet.copy(paused = true).stateLabel())
+        assertEquals("En pausa", pendingMagnet.copy(lifecycleState = EntryLifecycleState.PAUSED).stateLabel())
+        assertEquals("En pausa", pendingMagnet.copy(paused = true, engineId = "engine-1").stateLabel())
 
         // downloadSummaryLabel in DownloadSummary: engineId == null during pending discovery must show "Waiting for peers", NOT "Paused"
-        assertEquals("Waiting for peers", downloadSummaryLabel(pendingMagnet))
-        assertEquals("Waiting for peers", downloadSummaryLabel(pendingMagnet.copy(engineId = "engine-1")))
-        assertEquals("Paused", downloadSummaryLabel(pendingMagnet.copy(paused = true)))
-        assertEquals("Paused", downloadSummaryLabel(pendingMagnet.copy(paused = true, engineId = null)))
+        assertEquals("Esperando pares", downloadSummaryLabel(pendingMagnet))
+        assertEquals("Esperando pares", downloadSummaryLabel(pendingMagnet.copy(engineId = "engine-1")))
+        assertEquals("En pausa", downloadSummaryLabel(pendingMagnet.copy(paused = true)))
+        assertEquals("En pausa", downloadSummaryLabel(pendingMagnet.copy(paused = true, engineId = null)))
 
         val ready = entry(listOf(file(0, 100, 0.4)), setOf(0))
-        assertEquals("Paused", downloadSummaryLabel(ready.copy(engineId = null)))
-        assertEquals("Downloading", downloadSummaryLabel(ready.copy(engineId = "engine-1", lifecycleState = EntryLifecycleState.DOWNLOADING)))
-        assertEquals("Paused", downloadSummaryLabel(ready.copy(engineId = "engine-1", lifecycleState = EntryLifecycleState.STOPPED)))
+        assertEquals("En pausa", downloadSummaryLabel(ready.copy(engineId = null)))
+        assertEquals("Descargando", downloadSummaryLabel(ready.copy(engineId = "engine-1", lifecycleState = EntryLifecycleState.DOWNLOADING)))
+        assertEquals("En pausa", downloadSummaryLabel(ready.copy(engineId = "engine-1", lifecycleState = EntryLifecycleState.STOPPED)))
     }
 }

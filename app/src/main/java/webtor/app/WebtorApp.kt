@@ -3,8 +3,8 @@ package webtor.app
 import android.app.Activity
 import android.app.Application
 import android.net.ConnectivityManager
+import android.os.Build
 import android.util.Log
-import android.view.accessibility.AccessibilityManager
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
@@ -19,25 +19,27 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.cinito.online.BuildConfig
+import org.cinito.online.cast.CastDevice
 import org.cinito.online.cast.CastManager
+import org.cinito.online.di.AppContainer
+import org.cinito.online.diagnostics.DeviceFingerprint
+import org.cinito.online.diagnostics.DiagnosticsService
 import org.cinito.online.metadata.AudioTrackProbeRepository
 import org.cinito.online.metadata.MetadataRepository
 import org.cinito.online.network.HardenedNetworkClient
 import org.cinito.online.network.NetworkSafety
-import org.cinito.online.search.KeystoreSecretStorage
-import org.cinito.online.search.SearchCategory
 import org.cinito.online.search.SearchService
-import org.cinito.online.search.SearchTitleResolution
 import org.cinito.online.search.TorznabConfigStore
 import org.cinito.online.settings.AppSettingsRepository
-import org.cinito.online.settings.SharedPrefsStorage
+import webtor.app.local.LocalVideoStateStore
 import webtor.core.EngineClient
 import java.lang.ref.WeakReference
 
 class WebtorApp : Application(), SingletonImageLoader.Factory {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val playbackLeases: PlaybackLeases = PlaybackLeases {
-        if (::session.isInitialized) {
+        if (::container.isInitialized) {
             session.refreshTransferNotification()
             session.onPlaybackLeasesChanged(playbackLeases.activeKeys())
         }
@@ -58,9 +60,9 @@ class WebtorApp : Application(), SingletonImageLoader.Factory {
         }
         val snap = latestNetworkSnapshot
         if (!snap.connected) return false
-        val prefs = if (::appSettings.isInitialized) appSettings.preferences.value else null
+        val prefs = if (::container.isInitialized) appSettings.preferences.value else null
         val allowMobile = prefs?.allowMobileData ?: false
-        val policy = if (::session.isInitialized) {
+        val policy = if (::container.isInitialized) {
             session.ui.value.networkPolicy
         } else if (allowMobile) {
             TransferNetworkPolicy.ANY
@@ -78,43 +80,80 @@ class WebtorApp : Application(), SingletonImageLoader.Factory {
     fun setAllowMobileDataEnabled(allow: Boolean) {
         appSettings.setAllowMobileData(allow)
         val targetPolicy = if (allow) TransferNetworkPolicy.ANY else TransferNetworkPolicy.WIFI_ONLY
-        if (::session.isInitialized) {
+        if (::container.isInitialized) {
             session.setNetworkPolicy(targetPolicy)
         }
     }
 
-    fun setTransferNetworkPolicySynced(policy: TransferNetworkPolicy) {
-        if (::appSettings.isInitialized) {
-            appSettings.setAllowMobileData(policy == TransferNetworkPolicy.ANY)
+    /** Ajustes › «Incluir versiones fijadas en la copia de seguridad». Moves the stored pins to the matching file. */
+    fun setBackupPinsEnabled(enabled: Boolean) {
+        appSettings.setBackupPinsEnabled(enabled)
+        if (::container.isInitialized) {
+            runCatching { pinnedStore.applyBackupPreference() }
+                .onFailure { Log.w(EngineHost.TAG, "Could not move pinned versions between backup files", it) }
         }
-        if (::session.isInitialized) {
+    }
+
+    fun setTransferNetworkPolicySynced(policy: TransferNetworkPolicy) {
+        if (::container.isInitialized) {
+            appSettings.setAllowMobileData(policy == TransferNetworkPolicy.ANY)
             session.setNetworkPolicy(policy)
         }
     }
 
-    lateinit var engine: EngineHost
-        private set
-    lateinit var engineClient: EngineClient
-        private set
-    lateinit var session: LibrarySession
-        private set
-    lateinit var thumbnails: ThumbnailRepository
+    lateinit var container: AppContainer
         private set
 
-    lateinit var appSettings: AppSettingsRepository
-        private set
-    lateinit var networkClient: HardenedNetworkClient
-        private set
-    lateinit var metadataRepository: MetadataRepository
-        private set
-    lateinit var torznabStore: TorznabConfigStore
-        private set
-    lateinit var searchService: SearchService
-        private set
-    lateinit var castManager: CastManager
-        private set
-    lateinit var audioProbeRepository: AudioTrackProbeRepository
-        private set
+    val engine: EngineHost get() = container.engine
+    val engineClient: EngineClient get() = container.engineClient
+    val session: LibrarySession get() = container.session
+
+    /** Pinned versions (magnets). Backup membership follows `AppPreferences.backupPinsEnabled`. */
+    val pinnedStore: PinnedSourceStore get() = container.pinnedStore
+
+    /** Persisted facts about videos found in the user's folder (position, watched, hidden). Never backed up. */
+    val localStateStore: LocalVideoStateStore get() = container.localStateStore
+    val thumbnails: ThumbnailRepository get() = container.thumbnails
+
+    val appSettings: AppSettingsRepository get() = container.appSettings
+    val networkClient: HardenedNetworkClient get() = container.networkClient
+    val metadataRepository: MetadataRepository get() = container.metadataRepository
+    val torznabStore: TorznabConfigStore get() = container.torznabStore
+    val searchService: SearchService get() = container.searchService
+    val castManager: CastManager get() = container.castManager
+    val diagnosticsService: DiagnosticsService get() = container.diagnosticsService
+    val audioProbeRepository: AudioTrackProbeRepository get() = container.audioProbeRepository
+
+    fun exportBetaDiagnosticsJson(): String {
+        val castState = if (::container.isInitialized) castManager.session.value else null
+        fun CastDevice.toFingerprint() = DeviceFingerprint(
+            id = id,
+            name = name,
+            protocol = protocol.name,
+            host = host,
+            port = port,
+            model = model,
+            manufacturer = vendor.name,
+            extra = buildMap {
+                put("hasDlna", hasDlna.toString())
+                put("hasSsap", hasSsap.toString())
+                put("hasCiniToTvApp", hasCiniToTvApp.toString())
+            },
+        )
+        val exported = diagnosticsService.exportJson(
+            appVersion = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+            androidSdk = Build.VERSION.SDK_INT,
+            deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+            activeCastDevice = castState?.connectedDevice?.toFingerprint(),
+            discoveredDevices = castState?.devices.orEmpty().map { it.toFingerprint() },
+        )
+        runCatching {
+            val outFile = cacheDir.resolve("diagnostics/latest_export.json")
+            outFile.parentFile?.mkdirs()
+            outFile.writeText(exported)
+        }
+        return exported
+    }
 
     @Volatile private var activityRef: WeakReference<Activity>? = null
 
@@ -130,75 +169,10 @@ class WebtorApp : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
-        val secretStorage = KeystoreSecretStorage(this)
-        appSettings = AppSettingsRepository(SharedPrefsStorage(this), secretStorage)
-        val initialPrefs = appSettings.preferences.value
-        networkClient = HardenedNetworkClient(
-            initialDoh = initialPrefs.dohProvider,
-            initialNetworkGate = { host -> isAppNetworkAllowed(host) },
-        )
-        metadataRepository = MetadataRepository(
-            network = networkClient,
-            cacheDir = cacheDir.resolve("metadata_cache"),
-        ).apply {
-            lookupEnabled = initialPrefs.metadataLookupEnabled
-            catalogRegion = initialPrefs.catalogRegion
-            tmdbApiKey = appSettings.getTmdbApiKey()
-            canUseNetwork = { isAppNetworkAllowed(null) }
-        }
-        torznabStore = TorznabConfigStore(secretStorage)
-        searchService = SearchService(
-            network = networkClient,
-            titleResolver = { query, category ->
-                val typeHint = when (category) {
-                    SearchCategory.Movies -> "movie"
-                    SearchCategory.Series -> "series"
-                    else -> null
-                }
-                metadataRepository.resolveSearchQuery(query, typeHint)?.let { meta ->
-                    SearchTitleResolution(
-                        displayTitle = meta.title,
-                        originalTitle = meta.originalTitle,
-                        year = meta.year,
-                        imdbId = meta.id.takeIf { it.startsWith("tt") },
-                        mediaType = meta.type,
-                    )
-                }
-            },
-        )
-
-        engine = EngineHost(this)
-        engineClient = EngineClient(engine)
-        session = LibrarySession(this, engineClient, engine)
-        session.exitGraceMsProvider = {
-            val touchExploration = getSystemService(AccessibilityManager::class.java)
-                ?.isTouchExplorationEnabled == true
-            exitGraceMs(touchExploration)
-        }
-        if (!initialPrefs.allowMobileData && session.ui.value.networkPolicy == TransferNetworkPolicy.ANY) {
-            session.setNetworkPolicy(TransferNetworkPolicy.WIFI_ONLY)
-        } else if (initialPrefs.allowMobileData && session.ui.value.networkPolicy == TransferNetworkPolicy.WIFI_ONLY) {
-            appSettings.setAllowMobileData(false)
-        }
-        audioProbeRepository = AudioTrackProbeRepository.createDefault(
+        container = AppContainer(
             appContext = this,
-            engine = engine,
-            engineClient = engineClient,
-            activeInfoHashesProvider = {
-                session.ui.value.library.mapNotNull { AudioTrackProbeRepository.extractEntryInfoHash(it) }
-                    .map { it.lowercase() }
-                    .toSet()
-            },
-            canUseNetwork = { isAppNetworkAllowed(null) },
-        )
-        thumbnails = ThumbnailRepository(this, engine)
-        castManager = CastManager(
-            context = this,
-            networkClient = networkClient,
             playbackLeases = playbackLeases,
-            onProgressBookmark = { bookmarkUri, posMs, durMs ->
-                session.recordPlaybackPosition(bookmarkUri, posMs, durMs, allowAutoNext = false)
-            },
+            isNetworkAllowed = { host -> isAppNetworkAllowed(host) },
         )
         engine.start()
         session.start()

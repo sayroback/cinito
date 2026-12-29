@@ -64,6 +64,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import org.cinito.online.R
+import webtor.app.PrimaryKind
+import webtor.app.PrimaryAction
+import webtor.app.ItemStateText
+import org.cinito.online.ui.theme.CinemaSizes
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Download
 import org.cinito.online.metadata.MediaKind
 import org.cinito.online.metadata.MediaMetadata
 import org.cinito.online.ui.explore.CatalogLibraryIndex
@@ -76,6 +85,8 @@ internal fun FeaturedHeroPager(
     items: List<MediaMetadata>,
     libraryIndex: CatalogLibraryIndex,
     onOpenMedia: (MediaMetadata) -> Unit,
+    primaryActionFor: ((MediaMetadata) -> PrimaryAction)? = null,
+    onPlayPrimary: ((MediaMetadata) -> Unit)? = null,
 ) {
     if (items.isEmpty()) return
     val pagerState = rememberPagerState(pageCount = { items.size })
@@ -90,10 +101,22 @@ internal fun FeaturedHeroPager(
         ) { page ->
             val item = items[page]
             val inLib = remember(item.id, libraryIndex) { libraryIndex.contains(item) }
+            val primary = primaryActionFor?.invoke(item)
             FeaturedHeroCard(
                 item = item,
                 inLibrary = inLib,
+                isDownloaded = libraryIndex.isDownloaded(item),
+                isPinned = libraryIndex.isPinned(item),
+                primaryLabel = primary?.label ?: ItemStateText.SEARCH_VERSION,
+                primaryClickLabel = primary?.onClickLabel ?: ItemStateText.SEARCH_VERSION,
                 onClick = { onOpenMedia(item) },
+                onPrimary = {
+                    if (primary != null && primary.kind != PrimaryKind.SearchVersion && onPlayPrimary != null) {
+                        onPlayPrimary(item)
+                    } else {
+                        onOpenMedia(item)
+                    }
+                },
             )
         }
 
@@ -131,6 +154,11 @@ internal fun FeaturedHeroCard(
     item: MediaMetadata,
     inLibrary: Boolean,
     onClick: () -> Unit,
+    isDownloaded: Boolean = false,
+    isPinned: Boolean = false,
+    primaryLabel: String = ItemStateText.SEARCH_VERSION,
+    primaryClickLabel: String = ItemStateText.SEARCH_VERSION,
+    onPrimary: () -> Unit = onClick,
 ) {
     Surface(
         modifier = Modifier
@@ -185,9 +213,37 @@ internal fun FeaturedHeroCard(
                         color = CinemaColors.Secondary.copy(alpha = 0.92f),
                     ) {
                         Text(
-                            text = "EN BIBLIOTECA",
+                            text = stringResource(R.string.badge_my_list).uppercase(),
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFF042214),
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+                if (isDownloaded) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color(0xCC090A0F),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.badge_downloaded).uppercase(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CinemaColors.Secondary,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+                if (isPinned) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color(0xCC090A0F),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.badge_pinned).uppercase(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CinemaColors.PrimarySoft,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                         )
@@ -244,18 +300,29 @@ internal fun FeaturedHeroCard(
                 }
                 Spacer(Modifier.height(2.dp))
                 Button(
-                    onClick = onClick,
+                    onClick = onPrimary,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = CinemaColors.Primary,
-                        contentColor = Color.White,
+                        contentColor = CinemaColors.OnPrimary,
                     ),
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    modifier = Modifier.heightIn(min = 42.dp),
+                    modifier = Modifier
+                        .heightIn(min = CinemaSizes.touchMin)
+                        .semantics { onClick(label = primaryClickLabel, action = null) },
                 ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(
+                        imageVector = if (primaryLabel == ItemStateText.SEARCH_VERSION) Icons.Default.Search else Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
                     Spacer(Modifier.width(5.dp))
-                    Text("Explorar fuentes", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold))
+                    Text(
+                        text = primaryLabel,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -312,6 +379,8 @@ internal fun CatalogPosterRail(
                 CatalogPosterCard(
                     item = meta,
                     inLibrary = inLib,
+                    isDownloaded = libraryIndex.isDownloaded(meta),
+                    isPinned = libraryIndex.isPinned(meta),
                     showTypeTag = showTypeTag,
                     modifier = Modifier.width(114.dp),
                     onClick = { onOpenMedia(meta) },
@@ -327,6 +396,8 @@ internal fun CatalogPosterCard(
     inLibrary: Boolean,
     showTypeTag: Boolean,
     modifier: Modifier = Modifier,
+    isDownloaded: Boolean = false,
+    isPinned: Boolean = false,
     onClick: () -> Unit,
 ) {
     Surface(
@@ -361,19 +432,21 @@ internal fun CatalogPosterCard(
                     )
                 }
 
-                if (inLibrary) {
-                    Surface(
+                // Three independent badges, each from its own source: Mi lista · descargado · versión fijada.
+                if (inLibrary || isDownloaded || isPinned) {
+                    Row(
                         modifier = Modifier.align(Alignment.TopStart).padding(6.dp),
-                        shape = CircleShape,
-                        color = Color(0xCC090A0F),
-                        border = BorderStroke(1.dp, CinemaColors.Secondary.copy(alpha = 0.8f)),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Bookmark,
-                            contentDescription = stringResource(R.string.release_badge_in_my_list),
-                            tint = CinemaColors.Secondary,
-                            modifier = Modifier.padding(3.dp).size(13.dp),
-                        )
+                        if (inLibrary) {
+                            PosterStateBadge(Icons.Default.Bookmark, stringResource(R.string.badge_my_list), CinemaColors.Secondary)
+                        }
+                        if (isDownloaded) {
+                            PosterStateBadge(Icons.Default.Download, stringResource(R.string.badge_downloaded), CinemaColors.Secondary)
+                        }
+                        if (isPinned) {
+                            PosterStateBadge(Icons.Default.PushPin, stringResource(R.string.badge_pinned), CinemaColors.PrimarySoft)
+                        }
                     }
                 }
             }
@@ -537,5 +610,22 @@ internal fun DiscoverSkeletonGrid() {
                     .background(CinemaColors.SurfaceElevated.copy(alpha = alpha)),
             )
         }
+    }
+}
+
+/** Round poster badge: icon + accessible name (state is never colour alone). */
+@Composable
+private fun PosterStateBadge(icon: androidx.compose.ui.graphics.vector.ImageVector, description: String, tint: Color) {
+    Surface(
+        shape = CircleShape,
+        color = Color(0xCC090A0F),
+        border = BorderStroke(1.dp, tint.copy(alpha = 0.8f)),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = description,
+            tint = tint,
+            modifier = Modifier.padding(3.dp).size(13.dp),
+        )
     }
 }

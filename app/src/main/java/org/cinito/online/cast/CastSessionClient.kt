@@ -54,7 +54,8 @@ interface CastSessionClient {
     suspend fun setNativeSubtitlesEnabled(enabled: Boolean): Boolean = false
     suspend fun updateSubtitleStyle(style: SubtitleStyleConfig) = Unit
     suspend fun selectAudioTrack(index: Int) = Unit
-    suspend fun sendTvRemoteKey(key: WebOsRemoteKey): Boolean = false
+    suspend fun sendTvRemoteKey(key: TvRemoteKey): Boolean = false
+    fun setPreferredTransportMode(mode: CastTransportMode) = Unit
     suspend fun stop()
     fun close()
 }

@@ -26,6 +26,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -36,11 +40,48 @@ import webtor.core.EngineClient
 import webtor.core.EngineException
 import webtor.core.TorrentStatus
 import org.cinito.online.BuildConfig
+import webtor.app.local.AddRootResult
+import webtor.app.local.LocalController
+import webtor.app.local.LocalDeleteBlock
+import webtor.app.local.LocalDeleteCopy
+import webtor.app.local.LocalDeletePlan
+import webtor.app.local.LocalDeleteResult
+import webtor.app.local.LocalFolderScanner
+import webtor.app.local.LocalItem
+import webtor.app.local.LocalLookupAnswer
+import webtor.app.local.LocalLookupPlanner
+import webtor.app.local.LocalLookupRunner
+import webtor.app.local.LocalNotice
+import webtor.app.local.LocalPickCopy
+import webtor.app.local.LocalRoot
+import webtor.app.local.LocalRootsStore
+import webtor.app.local.LocalSnapshot
+import webtor.app.local.LocalUse
+import webtor.app.local.LocalVideoStateStore
+import webtor.app.local.PickedFile
+import webtor.app.local.SafByteSampler
+import webtor.app.local.SafLocalFileDeleter
+import webtor.app.local.SafPickedProbe
+import webtor.app.local.SafTreeLister
+import webtor.app.local.addExtraRoot
+import webtor.app.local.buildLocalRoots
+import webtor.app.local.describeExtraRoots
+import webtor.app.local.isGrantReferenced
+import webtor.app.local.parseDocRef
+import webtor.app.local.removeExtraRoot
+import webtor.app.local.isLocalKey
+import webtor.app.local.localClaimsFromLibrary
+import webtor.app.local.localKeyFromPlaybackUri
+import webtor.app.local.localSizeMatches
+import webtor.app.local.nextLocalEpisode
 
 class LibrarySession(
     private val app: Application,
     private val client: EngineClient,
     private val engineHost: EngineHost,
+    private val pinStore: PinnedSourceStore = PinnedSourceStore(app),
+    private val localStateStore: LocalVideoStateStore = LocalVideoStateStore(app),
+    private val localRootsStore: LocalRootsStore = LocalRootsStore(app),
 ) {
     private val storage = DownloadStorage(app)
     private val savedTitleStore = SavedTitleStore(app)
@@ -97,11 +138,54 @@ class LibrarySession(
     private var playNextLatchedUri: String? = null
     private var activeFileOnlyPlayback: Pair<String, String>? = null
 
-    private val _ui = MutableStateFlow(UiState(networkPolicy = savedNetworkPolicy(), networkAllowed = false))
+    private val _ui = MutableStateFlow(
+        UiState(
+            networkPolicy = savedNetworkPolicy(),
+            networkAllowed = false,
+            localExtraRoots = describeExtraRoots(localRootsStore.extraUris(), localRootsStore.acknowledgedIds()),
+            pinModeDefault = PinMode.fromWire(settings.getString(PIN_MODE_DEFAULT_KEY, null)),
+        ),
+    )
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
     private val _events = Channel<UiEvent>(Channel.BUFFERED)
     val events = _events.receiveAsFlow()
+
+    private val _notices = Channel<LibraryNotice>(Channel.BUFFERED)
+
+    /** Snackbars of the library (folder scan result, Deshacer). Collect it next to [events]. */
+    val notices = _notices.receiveAsFlow()
+
+    // ---- Biblioteca v2 state. All pins (also orphans); `ui.pins` only exposes the effective ones. ----
+    private var allPins: List<PinnedSource> = emptyList()
+    private val pinStash = PinStash()
+    private val undoActions = LinkedHashMap<Long, suspend () -> Unit>()
+    private var undoSeq = 0L
+
+    /**
+     * Videos found in the user's folder. Own mutex and a CONFLATED trigger: a slow folder scan
+     * never waits for, or blocks, [launchCommand]. Locals never enter `library`.
+     */
+    private val local = LocalController(
+        scope = scope,
+        store = localStateStore,
+        scanner = LocalFolderScanner(SafTreeLister(app.contentResolver)),
+        samplerFor = { roots -> SafByteSampler(app.contentResolver, roots) },
+        folderUri = { storage.folder },
+        volumeAcknowledged = { settings.getBoolean(LOCAL_VOLUME_ACK_KEY, false) },
+        claims = { localClaimsFromLibrary(_ui.value.library) },
+        extraRoots = ::extraLocalRoots,
+        probePicked = { picked -> SafPickedProbe(app.contentResolver).probe(picked) },
+        publish = ::publishLocal,
+        onNotice = ::onLocalNotice,
+    )
+
+    private val localDeleter = SafLocalFileDeleter(app.contentResolver)
+    private val localLookup = LocalLookupRunner(
+        resolve = { req -> resolveLocalTitle(req) },
+        record = { key, title, year -> local.recordLookup(key, title, year) },
+    )
+    private var lookupJob: Job? = null
 
     /**
      * Android stopped the transfer service at its daily background limit. Asking
@@ -220,6 +304,8 @@ class LibrarySession(
                         current
                     }
                 }
+                allPins = withContext(io) { pinStore.load() }
+                val loadedPins = effectivePins(allPins, loadedSavedTitles.mapTo(HashSet()) { it.key })
                 // Unsaved settings follow UiState defaults, so a new install has one source of truth.
                 val defaults = UiState()
                 val pauseOnLowBattery = settings.getBoolean("pauseOnLowBattery", defaults.pauseOnLowBattery)
@@ -227,6 +313,7 @@ class LibrarySession(
                     it.copy(
                         library = loaded,
                         savedTitles = loadedSavedTitles,
+                        pins = loadedPins,
                         loadWarning = storage.loadWarning,
                         maxPeers = settings.getInt("maxPeers", 55).coerceIn(8, 500),
                         ramCacheMiB = settings.getInt("ramCacheMiB", 64).coerceIn(RAM_CACHE_STEPS_MIB.first(), RAM_CACHE_STEPS_MIB.last()),
@@ -259,6 +346,9 @@ class LibrarySession(
                 // Publish the local library before slow metadata and descriptor
                 // recovery so unrelated commands remain responsive.
                 initialized.complete(Unit)
+                // Folder videos: own job, own mutex, scan at +2 s. Never inside `launchCommand`.
+                local.start()
+                startLocalLookupWatcher()
                 settings.edit().also { editor ->
                     editor.remove("playerPackage").remove("playerActivity")
                     editor.remove("downloadRateBytesSec").remove("uploadRateBytesSec")
@@ -483,6 +573,11 @@ class LibrarySession(
 
     /** A player return or failed launch releases the saved torrent's file filter and records the exit reason. */
     fun finishPlayback(uri: String?, reason: ExitReason = ExitReason.USER) {
+        if (localKeyFromPlaybackUri(uri) != null) {
+            // Nothing to release (no engine, no lease); write the position held back by the debounce.
+            scope.launch { local.flush() }
+            return
+        }
         scope.launchCommand {
             if (uri != null) {
                 val entry = _ui.value.library.find { e ->
@@ -606,6 +701,7 @@ class LibrarySession(
 
     fun updateNetworkState(snapshot: NetworkSnapshot) {
         rawNetworkSnapshot = snapshot
+        if (snapshot.connected) lookupTick.update { it + 1 }
         if (snapshot.connected) {
             networkLossGraceJob?.cancel()
             networkLossGraceJob = null
@@ -723,6 +819,329 @@ class LibrarySession(
 
     fun pickFolder() { _events.trySend(UiEvent.PickFolder) }
 
+    // ---- Biblioteca v2: videos found in the user's folder (docs/LIBRARY_FLOW_V2.md §5) ----
+
+    private fun publishLocal(snapshot: LocalSnapshot) {
+        _ui.update {
+            if (it.localItems == snapshot.items && it.hiddenLocals == snapshot.hidden && it.localScan == snapshot.scan) it
+            else it.copy(localItems = snapshot.items, hiddenLocals = snapshot.hidden, localScan = snapshot.scan)
+        }
+    }
+
+    private fun onLocalNotice(notice: LocalNotice) {
+        when (notice) {
+            is LocalNotice.ScanFinished ->
+                _notices.trySend(LibraryNotice.Info(LibraryNotices.scanFinished(notice.newCount, notice.unconfirmed)))
+            is LocalNotice.Hidden -> {
+                val token = registerUndo { local.restore(notice.key) }
+                _notices.trySend(LibraryNotice.Undoable(LibraryNotices.LOCAL_REMOVED, token, UNDO_MIN_DURATION_MS))
+            }
+        }
+    }
+
+    /** ⋮ › «Buscar videos en la carpeta». Runs outside the command mutex; shows a Snackbar when done. */
+    fun scanLocalFolder() = local.scanNow()
+
+    /** Call when the Biblioteca tab becomes visible: rescans only if the last scan is older than 5 minutes. */
+    fun onLibraryVisible() {
+        local.onLibraryVisible()
+        lookupTick.update { it + 1 }
+    }
+
+    /** «N videos aún no están completos · Reconocer»: adopts the doubtful ones the user vouches for. */
+    fun confirmUnconfirmed() = local.confirmUnconfirmed()
+
+    /** Dismisses the «aún no están completos» line until more doubtful videos appear. */
+    fun dismissUnconfirmedLine() = local.dismissUnconfirmedLine()
+
+    /** The user opened «En este teléfono»: clears the «+N nuevos» chip. */
+    fun markLocalsSeen() = local.markNewSeen()
+
+    /**
+     * «Quitar de la biblioteca»: hides the video; the file stays. Notice «El archivo sigue en tu teléfono · Deshacer».
+     * Deliberately NOT guarded by a lease or Cast session: it only hides, it never touches the file (§7).
+     */
+    fun hideLocal(key: String) {
+        if (!isLocalKey(key)) return
+        scope.launch { local.hide(key) }
+    }
+
+    /** Ajustes › «Videos quitados (N) · Restaurar». */
+    fun restoreLocal(key: String) {
+        if (!isLocalKey(key)) return
+        scope.launch { local.restore(key) }
+    }
+
+    /** The user accepted scanning a whole storage volume (it may include camera and messaging media). */
+    fun acknowledgeLocalVolumeRoot() {
+        settings.edit().putBoolean(LOCAL_VOLUME_ACK_KEY, true).apply()
+        local.onFolderChanged()
+    }
+
+    /** Synthetic read-only entry of a folder video (for the UI's playback and Cast helpers). */
+    fun localEntry(key: String): DownloadEntry? = local.entry(key)
+
+    /**
+     * Folder videos whose title/year may be looked up on the network. Empty unless the user turned
+     * on `AppPreferences.localMetadataLookupEnabled` (default off): file names are private (R-SEC-9).
+     * Feed the result to the metadata repository and answer with [applyLocalMetadata].
+     */
+    fun localMetadataCandidates(): List<LocalItem> {
+        val allowed = (app as? WebtorApp)?.appSettings?.preferences?.value?.localMetadataLookupEnabled == true
+        if (!allowed) return emptyList()
+        return _ui.value.localItems.filter { it.entry.title.isNotBlank() }
+    }
+
+    fun applyLocalMetadata(key: String, title: String?, year: Int?) {
+        if (!isLocalKey(key)) return
+        scope.launch { local.setMetadata(key, title, year) }
+    }
+
+    // ---- Biblioteca v2 · fase 2: carpetas extra, archivos sueltos, «Borrar archivo», metadatos por red ----
+
+    /** Extra read-only folders as scan roots (main folder is added by the controller). */
+    private fun extraLocalRoots(): List<LocalRoot> =
+        buildLocalRoots(null, false, localRootsStore.extraUris(), localRootsStore.acknowledgedIds())
+
+    private fun publishExtraRoots() {
+        val described = describeExtraRoots(localRootsStore.extraUris(), localRootsStore.acknowledgedIds())
+        _ui.update { if (it.localExtraRoots == described) it else it.copy(localExtraRoots = described) }
+    }
+
+    private fun info(text: String) {
+        _notices.trySend(LibraryNotice.Info(text))
+    }
+
+    /** Persists READ only, never WRITE: what survives a restart is read-only whatever the picker granted for the session. */
+    private fun takeReadGrant(uri: Uri): Boolean =
+        runCatching {
+            app.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }.isSuccess
+
+    /** Releases the persisted grant of [uri] unless the main folder, an extra folder or a picked file still needs it. */
+    private fun releaseGrantIfUnused(uri: String, extras: List<String>) {
+        if (isGrantReferenced(uri, storage.folder, extras, local.pickedUris())) return
+        runCatching {
+            app.contentResolver.releasePersistableUriPermission(Uri.parse(uri), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    /**
+     * Ajustes › «Agregar carpeta de videos»: one more folder scanned read-only. NO VERIFICADO: whether DocumentsUI
+     * withholds write access when the intent has no WRITE flag; the app persists READ only either way.
+     */
+    fun addExtraFolder(uri: Uri) {
+        scope.launch {
+            val text = uri.toString()
+            when (val result = addExtraRoot(storage.folder, localRootsStore.extraUris(), text)) {
+                is AddRootResult.Added -> {
+                    if (!takeReadGrant(uri)) {
+                        info("No se pudo guardar el acceso a esa carpeta.")
+                        return@launch
+                    }
+                    withContext(io) { localRootsStore.saveExtraUris(result.uris) }
+                    publishExtraRoots()
+                    local.onRootsChanged()
+                    info(
+                        if (result.root.isVolumeRoot) "Carpeta agregada. Falta tu confirmación para buscar en todo el almacenamiento."
+                        else "Carpeta agregada. CiniTo solo la lee: no mueve ni borra nada ahí.",
+                    )
+                }
+                AddRootResult.Duplicate -> info("Esa carpeta ya está en tu biblioteca.")
+                AddRootResult.Invalid -> info("No se pudo usar esa carpeta.")
+                AddRootResult.TooMany -> info("Ya agregaste el máximo de carpetas.")
+                AddRootResult.UnsupportedProvider ->
+                    info("Esa carpeta es de un servicio en la nube y no se puede reproducir ni transmitir. Elige una del teléfono.")
+            }
+        }
+    }
+
+    /** Ajustes › quitar una carpeta extra. The videos stay on the phone; the grant is released when nothing else uses it. */
+    fun removeExtraFolder(rootId: String) {
+        scope.launch {
+            val current = localRootsStore.extraUris()
+            val removed = current.filter { webtor.app.local.localExtraRootFromTreeUri(it, false)?.id == rootId }
+            if (removed.isEmpty()) return@launch
+            val next = removeExtraRoot(current, rootId)
+            withContext(io) {
+                localRootsStore.saveExtraUris(next)
+                localRootsStore.forgetAck(rootId)
+            }
+            removed.forEach { releaseGrantIfUnused(it, next) }
+            publishExtraRoots()
+            local.onRootsChanged()
+            info("Carpeta quitada. Tus videos no se tocaron.")
+        }
+    }
+
+    /** The user accepted scanning a whole volume as an extra folder (it may include camera and messaging media). */
+    fun acknowledgeExtraVolumeRoot(rootId: String) {
+        scope.launch {
+            withContext(io) { localRootsStore.acknowledge(rootId) }
+            publishExtraRoots()
+            local.onRootsChanged()
+        }
+    }
+
+    /**
+     * «Elegir archivos»: videos picked one by one with `OPEN_DOCUMENT`, one persisted READ grant each. They are
+     * never rescanned, so a moved or renamed file must be picked again (the result notice says so).
+     */
+    fun addPickedFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        scope.launch {
+            val picked = ArrayList<PickedFile>()
+            val granted = ArrayList<String>()
+            var withoutGrant = 0
+            withContext(io) {
+                for (u in uris) {
+                    val text = u.toString()
+                    val ref = parseDocRef(text) ?: continue
+                    if (!takeReadGrant(u)) { withoutGrant++; continue }
+                    granted += text
+                    var name: String? = null
+                    var size = 0L
+                    var mime: String? = null
+                    try {
+                        app.contentResolver.query(
+                            u,
+                            arrayOf(
+                                android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                                android.provider.DocumentsContract.Document.COLUMN_SIZE,
+                                android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE,
+                            ),
+                            null, null, null,
+                        )?.use { c ->
+                            if (c.moveToFirst()) {
+                                name = c.getString(0)
+                                size = if (c.isNull(1)) 0L else c.getLong(1)
+                                mime = c.getString(2)
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Unreadable file: reported as «vacío» by the classifier.
+                    }
+                    picked += PickedFile(text, ref.authority, ref.docId, name.orEmpty(), size, mime)
+                }
+            }
+            val result = local.addPicked(picked)
+            val kept = result.keptUris
+            granted.filter { it !in kept }.forEach { releaseGrantIfUnused(it, localRootsStore.extraUris()) }
+            val summary = LocalPickCopy.summary(result.outcomes)
+            info(if (withoutGrant > 0) "$summary No se pudo guardar el acceso a $withoutGrant." else summary)
+        }
+    }
+
+    /** Which player/Cast is using this folder video right now (a delete or lease check at this instant). */
+    private fun localUse(key: String): LocalUse {
+        val webtorApp = app as? WebtorApp
+        val entry = local.entry(key)
+        if (entry != null && isEntryUsedByCastSession(entry, webtorApp?.castManager?.session?.value)) return LocalUse.Cast
+        if (isKeyLeased(key)) return LocalUse.Player
+        return LocalUse.None
+    }
+
+    /**
+     * «Borrar archivo», step 1: only from Detalle, never from a card menu or an accessibility action, never in
+     * bulk. A blocked delete announces its cause (Snackbar); otherwise the confirmation dialog opens.
+     */
+    fun requestDeleteLocal(key: String) {
+        if (!isLocalKey(key)) return
+        scope.launch {
+            when (val plan = local.planDelete(key, localUse(key))) {
+                is LocalDeletePlan.Blocked -> _ui.update { it.copy(message = LocalDeleteCopy.blocked(plan.reason)) }
+                is LocalDeletePlan.Allowed ->
+                    _ui.update { it.copy(localDeleteRequest = LocalDeleteRequest(key, LocalDeleteCopy.dialog(plan.target))) }
+            }
+        }
+    }
+
+    fun dismissDeleteLocal() = _ui.update { it.copy(localDeleteRequest = null) }
+
+    /**
+     * Step 2. The guard is evaluated again with the use at this instant; on success the state is gone (clean,
+     * not hidden, not stale) and a Snackbar says so. There is no Deshacer: the file is deleted from storage.
+     */
+    fun confirmDeleteLocal() {
+        val req = _ui.value.localDeleteRequest ?: return
+        _ui.update { it.copy(localDeleteRequest = null) }
+        scope.launch {
+            val message = when (val r = local.deleteFile(req.key, { localUse(req.key) }, localDeleter)) {
+                is LocalDeleteResult.Blocked -> LocalDeleteCopy.blocked(r.reason)
+                is LocalDeleteResult.Done -> {
+                    if (r.wasPicked && LocalDeleteCopy.deletedOk(r.outcome)) {
+                        releaseGrantIfUnused(r.uri, localRootsStore.extraUris())
+                    }
+                    LocalDeleteCopy.result(r.outcome, r.name)
+                }
+            }
+            _ui.update { it.copy(message = message) }
+        }
+    }
+
+    /** Default of «Fijar versión»: this exact release, or its quality and language. */
+    fun setDefaultPinMode(mode: PinMode) {
+        settings.edit().putString(PIN_MODE_DEFAULT_KEY, mode.wire).apply()
+        _ui.update { it.copy(pinModeDefault = mode) }
+    }
+
+    /** Switches one pin between «Esta versión» and «Calidad e idioma similares». Deshacer restores it. */
+    fun setPinMode(pinScope: PinScope, mode: PinMode) {
+        scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            val pin = allPins.firstOrNull { it.scope == pinScope } ?: return@launchCommand
+            val title = _ui.value.savedTitles.firstOrNull { it.key == pinScope.titleKey } ?: return@launchCommand
+            val next = withPinMode(pin, mode)
+            if (mode == PinMode.PREFERENCE && next.mode != PinMode.PREFERENCE) {
+                info(PinModeCopy.NOT_USABLE)
+                return@launchCommand
+            }
+            if (next == pin) return@launchCommand
+            commitIntent(
+                IntentChange(
+                    savedTitles = _ui.value.savedTitles,
+                    pins = allPins.map { if (it.scope == pinScope) next else it },
+                    notice = PinModeCopy.changed(mode),
+                    titleKey = title.key,
+                    previousTitle = title,
+                    pinScope = pinScope,
+                    previousPin = pin,
+                ),
+            )
+        }
+    }
+
+    private val lookupTick = MutableStateFlow(0)
+
+    /** Network lookups of folder videos: only with `localMetadataLookupEnabled` on and a connection (R-SEC-9/10). */
+    @OptIn(kotlinx.coroutines.FlowPreview::class)
+    private fun startLocalLookupWatcher() {
+        if (lookupJob?.isActive == true) return
+        val webtorApp = app as? WebtorApp ?: return
+        lookupJob = scope.launch {
+            kotlinx.coroutines.flow.combine(
+                _ui.map { it.localItems }.distinctUntilChanged(),
+                webtorApp.appSettings.preferences.map { it.localMetadataLookupEnabled }.distinctUntilChanged(),
+                lookupTick,
+            ) { items, enabled, _ -> items to enabled }
+                .debounce(1_500)
+                .collectLatest { (items, enabled) ->
+                    if (!enabled || !networkSnapshot.connected) return@collectLatest
+                    val requests = LocalLookupPlanner.candidates(items, enabled, System.currentTimeMillis())
+                    if (requests.isNotEmpty()) localLookup.run(requests)
+                }
+        }
+    }
+
+    /** Only the parsed title/year of [req] reaches the provider (see [LocalLookupRequest.toParsed]). */
+    private suspend fun resolveLocalTitle(req: webtor.app.local.LocalLookupRequest): LocalLookupAnswer? {
+        val repo = (app as? WebtorApp)?.metadataRepository ?: return null
+        val meta = repo.resolveForParsedTitle(req.toParsed()) ?: return null
+        return LocalLookupAnswer(meta.title, meta.year)
+    }
+
     fun persistFolder(uri: android.net.Uri) {
         runCatching {
             val displayName = android.provider.DocumentsContract.getTreeDocumentId(uri)
@@ -730,6 +1149,7 @@ class LibrarySession(
             storage.persistFolder(uri, displayName)
         }.onSuccess {
             refreshStorageStats()
+            local.onFolderChanged()
             _ui.update { it.copy(message = "Carpeta de descargas actualizada") }
         }.onFailure {
             showError("No se puede acceder a la carpeta")
@@ -739,6 +1159,7 @@ class LibrarySession(
     fun clearFolder() {
         storage.clearFolder()
         refreshStorageStats()
+        local.onFolderChanged()
         _ui.update { it.copy(message = "Se restauró la carpeta predeterminada Downloads/Webtor") }
     }
 
@@ -753,11 +1174,16 @@ class LibrarySession(
             if (entry.isDeleting || entry.directPlay) return@launchCommand
             val file = entry.files.find { it.index == fileIndex } ?: return@launchCommand
             try {
+                // Write access is requested only when the engine must still write into the file
+                // (incomplete data); a verified-complete file is only read (R-SEC: least privilege).
+                val needsWrite = repairNeedsWrite(file)
                 withContext(io) {
-                    app.contentResolver.takePersistableUriPermission(newUri,
-                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-                    val size = app.contentResolver.openFileDescriptor(newUri, "rw")?.use { it.statSize }
-                        ?: error("No se puede acceder a este archivo. Elige un documento con permiso de escritura.")
+                    app.contentResolver.takePersistableUriPermission(newUri, repairGrantFlags(needsWrite))
+                    val size = app.contentResolver.openFileDescriptor(newUri, repairOpenMode(needsWrite))?.use { it.statSize }
+                        ?: error(
+                            if (needsWrite) "No se puede acceder a este archivo. Elige un documento con permiso de escritura."
+                            else "No se puede acceder a este archivo.",
+                        )
                     check(size < 0L || size == file.length) { "Elige el archivo original (${formatBytes(file.length)}). Tamaño seleccionado: ${formatBytes(size)}." }
                     entry.engineId?.let { client.remove(it, false) }
                 }
@@ -906,7 +1332,17 @@ class LibrarySession(
             }
         }
     }
-    fun requestDelete(entry: DownloadEntry) = _ui.update { it.copy(deleteRequest = DeleteRequest(entry.key, entry.title)) }
+    fun requestDelete(entry: DownloadEntry) {
+        // Folder videos are not ours to erase (MVP: only «Quitar», which hides). See hideLocal.
+        if (isLocalKey(entry.key)) return
+        // The guard lives here, not in the UI: a lease or Cast session may start after the menu was drawn.
+        val current = _ui.value.library.find { it.key == entry.key } ?: entry
+        if (isInUse(current)) {
+            _ui.update { it.copy(message = inUseNotDeletedMessage(1)) }
+            return
+        }
+        _ui.update { it.copy(deleteRequest = DeleteRequest(current.key, current.title)) }
+    }
     fun dismissDelete() = _ui.update { it.copy(deleteRequest = null) }
     fun requestClearAll() = _ui.update { it.copy(clearAllConfirm = true) }
     fun dismissClearAll() = _ui.update { it.copy(clearAllConfirm = false) }
@@ -1377,7 +1813,9 @@ class LibrarySession(
                             return@withLock
                         }
                         val key = infoHashFromMagnet(source) ?: draft.engineId
-                        if (_ui.value.library.any { it.key.equals(key, true) || it.engineId == draft.engineId }) {
+                        val duplicate = _ui.value.library.firstOrNull { it.key.equals(key, true) || it.engineId == draft.engineId }
+                        if (duplicate != null) {
+                            if (!directPlay && promoteHiddenSampleFromDraft(duplicate, draft)) return@withLock
                             setPrepareError("Este torrent ya está en tu biblioteca.")
                             return@withLock
                         }
@@ -1400,11 +1838,10 @@ class LibrarySession(
                             lifecycleState = EntryLifecycleState.DOWNLOADING,
                             metadataReady = false,
                             autoSelect = true,
-                            lastPlayedAt = now,
                             media = targetMedia,
                         )
                         watchAccumulators.remove(pending.key)
-                        val updatedTitles = upsertSavedTitle(_ui.value.savedTitles, savedTitleFromEntry(pending, now))
+                        val updatedTitles = markForDownload(pending, now)
                         withContext(io) { savedTitleStore.save(updatedTitles) }
                         _ui.update {
                             it.copy(
@@ -1432,7 +1869,9 @@ class LibrarySession(
                         setPrepareError("Selecciona al menos un archivo para descargar.")
                         return@withLock
                     }
-                    if (_ui.value.library.any { it.key.equals(torrent.infoHash, true) || it.engineId == draft.engineId }) {
+                    val duplicate = _ui.value.library.firstOrNull { it.key.equals(torrent.infoHash, true) || it.engineId == draft.engineId }
+                    if (duplicate != null) {
+                        if (!directPlay && promoteHiddenSampleFromDraft(duplicate, draft)) return@withLock
                         setPrepareError("Este torrent ya está en tu biblioteca.")
                         return@withLock
                     }
@@ -1505,7 +1944,6 @@ class LibrarySession(
                             files = created,
                             downloadGroupUri = createdResult.groupUri,
                             lifecycleState = EntryLifecycleState.DOWNLOADING,
-                            lastPlayedAt = if (directPlay) skeleton.lastPlayedAt else (skeleton.lastPlayedAt ?: now),
                         )
                         serviceSuppressed = false
                         settings.edit().putBoolean("serviceSuppressed", false).apply()
@@ -1522,7 +1960,7 @@ class LibrarySession(
                             }
                         } else {
                             watchAccumulators.remove(entry.key)
-                            val updatedTitles = upsertSavedTitle(_ui.value.savedTitles, savedTitleFromEntry(entry, now))
+                            val updatedTitles = markForDownload(entry, now)
                             withContext(io) { savedTitleStore.save(updatedTitles) }
                             _ui.update {
                                 it.copy(
@@ -1607,6 +2045,44 @@ class LibrarySession(
     }
 
     /**
+     * "Ya está en tu biblioteca" must not trap the user when the match is a hidden sample
+     * (Direct Play not yet in History): a download request promotes it instead. Returns false
+     * when [existing] is a real library entry, so the caller keeps the duplicate error.
+     */
+    private fun promoteHiddenSampleFromDraft(existing: DownloadEntry, draft: PrepareDraft): Boolean {
+        if (!isHiddenSample(existing)) return false
+        prefetchJob?.cancel()
+        _ui.update {
+            it.copy(
+                library = it.library.map { e ->
+                    if (e.key == existing.key && draft.selected.isNotEmpty() && draft.selected.all { i -> e.files.any { f -> f.index == i } }) {
+                        e.copy(selected = draft.selected)
+                    } else e
+                },
+                prepare = null,
+                prepareMode = PrepareMode.AddSheet,
+                quickStreamTarget = null,
+                screen = Screen.Library,
+                addSheetOpen = false,
+                magnetDraft = "",
+                sourceStatus = null,
+                error = null,
+            )
+        }
+        val draftId = draft.engineId
+        if (draftId != existing.engineId) {
+            // The draft opened its own engine record for the same torrent: release it.
+            scope.launch(NonCancellable) {
+                if (_ui.value.library.none { it.engineId == draftId }) {
+                    runCatching { withContext(io) { client.remove(draftId, true) } }
+                }
+            }
+        }
+        promoteDirectPlayToDownload(existing)
+        return true
+    }
+
+    /**
      * Promotes an active or paused Direct Play entry into a persistent Library download
      * without interrupting active video playback or dropping connected peers.
      */
@@ -1627,7 +2103,6 @@ class LibrarySession(
                     return@launchCommand
                 }
                 _events.trySend(UiEvent.RequestNotifications)
-                val qualified = current.lastPlayedAt == null
                 val id = current.engineId
                 if (id != null) {
                     val fetchedMeta = if (current.metadata.isNotBlank()) {
@@ -1671,10 +2146,9 @@ class LibrarySession(
                             paused = false,
                             lifecycleState = EntryLifecycleState.DOWNLOADING,
                             error = null,
-                            lastPlayedAt = it.lastPlayedAt ?: now,
                         )
                     }
-                    val updatedTitles = upsertSavedTitle(_ui.value.savedTitles, savedTitleFromEntry(current, now))
+                    val updatedTitles = markForDownload(current, now)
                     withContext(io) { savedTitleStore.save(updatedTitles) }
                     _ui.update { it.copy(savedTitles = updatedTitles) }
                     _events.trySend(UiEvent.DownloadStarted(current.key, current.title))
@@ -1682,24 +2156,21 @@ class LibrarySession(
                     refreshStorageStats()
                     syncService(force = true)
                     reconcileTransferState()
-                    if (qualified) evictOverflowHistoryIfNeeded()
                 } else {
                     val now = System.currentTimeMillis()
                     val promoted = current.copy(
                         directPlay = false,
                         destination = "Downloads/Webtor",
                         paused = false,
-                        lastPlayedAt = current.lastPlayedAt ?: now,
                     )
                     watchAccumulators.remove(current.key)
                     patch(current.key) { promoted }
-                    val updatedTitles = upsertSavedTitle(_ui.value.savedTitles, savedTitleFromEntry(promoted, now))
+                    val updatedTitles = markForDownload(promoted, now)
                     withContext(io) { savedTitleStore.save(updatedTitles) }
                     _ui.update { it.copy(savedTitles = updatedTitles) }
                     _events.trySend(UiEvent.DownloadStarted(promoted.key, promoted.title))
                     persist()
                     restoreEntry(promoted, startPaused = false)
-                    if (qualified) evictOverflowHistoryIfNeeded()
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -1709,31 +2180,17 @@ class LibrarySession(
     }
 
     fun saveTitle(title: SavedTitle) {
+        // Marking is not watching: it never touches History. A sample stays a sample and is
+        // discarded on exit unless 60 s of playback qualify it (§3 of LIBRARY_FLOW_V2).
         scope.launchCommand {
             if (isShuttingDown.get()) return@launchCommand
-            val now = System.currentTimeMillis()
             val updatedTitles = upsertSavedTitle(_ui.value.savedTitles, title)
             withContext(io) { savedTitleStore.save(updatedTitles) }
-            var libraryChanged = false
-            val updatedLibrary = _ui.value.library.map { entry ->
-                if (titleKey(entry) == title.key && entry.lastPlayedAt == null) {
-                    watchAccumulators.remove(entry.key)
-                    libraryChanged = true
-                    entry.copy(lastPlayedAt = now)
-                } else {
-                    entry
-                }
-            }
-            _ui.update {
-                it.copy(
-                    savedTitles = updatedTitles,
-                    library = if (libraryChanged) updatedLibrary else it.library,
-                )
-            }
-            if (libraryChanged) {
-                persist()
-                evictOverflowHistoryIfNeeded()
-            }
+            // Deshacer of "Quitar de Mi lista" calls saveTitle again: the pins removed with the title come back.
+            val stashed = pinStash.take(title.key, System.currentTimeMillis())
+            if (stashed.isNotEmpty()) savePins(restorePins(allPins, stashed))
+            _ui.update { it.copy(savedTitles = updatedTitles) }
+            publishPins(updatedTitles)
         }
     }
 
@@ -1742,8 +2199,144 @@ class LibrarySession(
             if (isShuttingDown.get()) return@launchCommand
             val updatedTitles = removeSavedTitle(_ui.value.savedTitles, key)
             withContext(io) { savedTitleStore.save(updatedTitles) }
+            // The title's pins go with it; saveTitle (Deshacer) restores them from the stash.
+            val (kept, removed) = removePinsForTitle(allPins, key)
+            if (removed.isNotEmpty()) {
+                pinStash.hold(key, removed, System.currentTimeMillis())
+                savePins(kept)
+            }
             _ui.update { it.copy(savedTitles = updatedTitles) }
+            publishPins(updatedTitles)
         }
+    }
+
+    // ---- Biblioteca v2: Mi lista / Fijar versión / Descargar (docs/LIBRARY_FLOW_V2.md §3) ----
+
+    private fun publishPins(titles: List<SavedTitle> = _ui.value.savedTitles) {
+        val effective = effectivePins(allPins, titles.mapTo(HashSet()) { it.key })
+        _ui.update { if (it.pins == effective) it else it.copy(pins = effective) }
+    }
+
+    private suspend fun savePins(next: List<PinnedSource>) {
+        allPins = next
+        try {
+            withContext(io) { pinStore.save(next) }
+        } catch (t: Exception) {
+            if (t is CancellationException) throw t
+            _ui.update { it.copy(loadWarning = "No se pudieron guardar las versiones fijadas.") }
+        }
+    }
+
+    /** Descargar ⇒ Mi lista + versión fijada de esa release. It never creates History. */
+    private suspend fun markForDownload(entry: DownloadEntry, now: Long): List<SavedTitle> {
+        val titles = upsertSavedTitle(_ui.value.savedTitles, savedTitleFromEntry(entry, now))
+        pinFromEntry(entry, now)?.let { pin -> savePins(pinSource(allPins, pin).pins) }
+        publishPins(titles)
+        return titles
+    }
+
+    private fun registerUndo(action: suspend () -> Unit): Long {
+        val token = ++undoSeq
+        undoActions[token] = action
+        while (undoActions.size > MAX_UNDO_ACTIONS) undoActions.remove(undoActions.keys.first())
+        return token
+    }
+
+    /** Persists [change] atomically (titles + pins) and offers Deshacer through [notices]. */
+    private suspend fun commitIntent(change: IntentChange) {
+        withContext(io) { savedTitleStore.save(change.savedTitles) }
+        savePins(change.pins)
+        _ui.update { it.copy(savedTitles = change.savedTitles) }
+        publishPins(change.savedTitles)
+        val token = registerUndo {
+            val (titles, pins) = revertIntent(_ui.value.savedTitles, allPins, change)
+            withContext(io) { savedTitleStore.save(titles) }
+            savePins(pins)
+            _ui.update { it.copy(savedTitles = titles) }
+            publishPins(titles)
+        }
+        _notices.trySend(LibraryNotice.Undoable(change.notice, token))
+    }
+
+    /**
+     * «Fijar versión»: pins the exact release for its scope. It implies Mi lista and replaces any
+     * previous pin of the scope. Notice: «Agregado a Mi lista con esta versión · Deshacer».
+     * It never downloads and never creates a `DownloadEntry`.
+     */
+    fun pinVersion(title: SavedTitle, pin: PinnedSource) {
+        scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            val base = normalizePin(pin) ?: return@launchCommand
+            val clean = if (_ui.value.pinModeDefault == PinMode.PREFERENCE && base.mode == PinMode.EXACT) {
+                withPinMode(base, PinMode.PREFERENCE)
+            } else base
+            val change = applyPinVersion(_ui.value.savedTitles, allPins, title, clean)
+            commitIntent(PinModeCopy.suffix(clean)?.let { change.copy(notice = change.notice + it) } ?: change)
+        }
+    }
+
+    /** Quita la versión fijada de [scope]; Mi lista no cambia. Offers Deshacer. */
+    fun unpinVersion(scope: PinScope) {
+        this.scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            if (allPins.none { it.scope == scope }) return@launchCommand
+            commitIntent(applyUnpinVersion(_ui.value.savedTitles, allPins, scope))
+        }
+    }
+
+    /**
+     * ＋ while a sample plays: keeps the title in Mi lista and pins the release in use. The sample
+     * is still discarded on exit before 60 s (History is untouched).
+     */
+    fun markWithCurrentVersion(entryKey: String) {
+        scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            val entry = _ui.value.library.find { it.key == entryKey && !it.isDeleting } ?: return@launchCommand
+            val now = System.currentTimeMillis()
+            val pin = pinFromEntry(entry, now)
+            val title = savedTitleFromEntry(entry, now)
+            if (pin == null) {
+                saveTitleNow(title)
+                return@launchCommand
+            }
+            commitIntent(applyPinVersion(_ui.value.savedTitles, allPins, title, pin))
+        }
+    }
+
+    private suspend fun saveTitleNow(title: SavedTitle) {
+        val updatedTitles = upsertSavedTitle(_ui.value.savedTitles, title)
+        withContext(io) { savedTitleStore.save(updatedTitles) }
+        _ui.update { it.copy(savedTitles = updatedTitles) }
+        publishPins(updatedTitles)
+    }
+
+    /** Deshacer of a [LibraryNotice.Undoable]. Unknown or expired tokens do nothing. */
+    fun undo(token: Long) {
+        scope.launchCommand {
+            val action = undoActions.remove(token) ?: return@launchCommand
+            action()
+        }
+    }
+
+    /**
+     * Destination of the primary «Reproducir» button of a title (copy on the phone > pinned version >
+     * last version > search; copies: progress > pin > most recent). Pure over the current state.
+     */
+    fun resolvePlay(
+        titleKey: String,
+        titleName: String?,
+        year: Int?,
+        season: Int? = null,
+        episode: Int? = null,
+        pinDead: Boolean = false,
+        castActive: Boolean = false,
+    ): TitlePlayResolution {
+        val state = _ui.value
+        return resolveTitlePlay(
+            wantedKey = titleKey, titleName = titleName, year = year,
+            library = state.library, locals = state.localItems, pins = state.pins,
+            season = season, episode = episode, pinDead = pinDead, castActive = castActive,
+        )
     }
 
     /**
@@ -1751,6 +2344,11 @@ class LibrarySession(
      * entry in [SavedTitleStore] to `media.id` so it merges with catalog-saved titles.
      */
     fun attachMedia(entryKey: String, media: LibraryMediaRef) {
+        if (isLocalKey(entryKey)) {
+            // Folder videos keep their own metadata store and never rekey Mi lista.
+            scope.launch { local.setMetadata(entryKey, media.title, media.year) }
+            return
+        }
         scope.launchCommand {
             if (isShuttingDown.get()) return@launchCommand
             val entry = _ui.value.library.find { it.key == entryKey } ?: return@launchCommand
@@ -1762,6 +2360,10 @@ class LibrarySession(
             val mediaId = media.id?.takeIf { it.isNotBlank() } ?: return@launchCommand
             val oldKey = SAVED_TITLE_BT_PREFIX + entry.key
             val currentTitles = _ui.value.savedTitles
+            // Pins follow the title key (copy, change, delete) so they survive the move to `media.id`.
+            if (allPins.any { it.titleKey == oldKey }) {
+                savePins(rekeyPins(allPins, oldKey, mediaId))
+            }
             if (currentTitles.any { it.key == oldKey }) {
                 val rekeyed = rekeySavedTitle(
                     list = currentTitles,
@@ -1774,10 +2376,15 @@ class LibrarySession(
                     _ui.update { it.copy(savedTitles = rekeyed) }
                 }
             }
+            publishPins()
         }
     }
 
     fun markWatched(key: String, fileIndex: Int, watched: Boolean) {
+        if (isLocalKey(key)) {
+            scope.launch { local.setWatched(key, watched) }
+            return
+        }
         scope.launchCommand {
             if (isShuttingDown.get()) return@launchCommand
             val current = _ui.value.library.find { it.key == key } ?: return@launchCommand
@@ -1795,6 +2402,10 @@ class LibrarySession(
     }
 
     fun removeFromContinue(key: String, fileIndex: Int) {
+        if (isLocalKey(key)) {
+            scope.launch { local.clearPosition(key) }
+            return
+        }
         scope.launchCommand {
             if (isShuttingDown.get()) return@launchCommand
             val current = _ui.value.library.find { it.key == key } ?: return@launchCommand
@@ -1959,7 +2570,9 @@ class LibrarySession(
 
     fun deleteBatch(keys: Set<String>, eraseFiles: Boolean) {
         if (isShuttingDown.get()) return
-        val targets = _ui.value.library.filter { it.key in keys }
+        val guarded = guardDeletion(_ui.value.library.filter { it.key in keys }, ::isInUse)
+        inUseNotDeletedMessage(guarded.blocked.size)?.let { msg -> _ui.update { it.copy(message = msg) } }
+        val targets = guarded.allowed
         if (targets.isEmpty()) return
         targets.forEach { cancelRetry(it.key) }
         val nextGens = targets.associate { it.key to (it.generation + 1) }
@@ -2167,6 +2780,11 @@ class LibrarySession(
 
     fun recordPlaybackPosition(uri: String, positionMs: Long, durationMs: Long, allowAutoNext: Boolean = true) {
         if (positionMs < 0) return
+        localKeyFromPlaybackUri(uri)?.let { key ->
+            // Folder videos: own sink (debounced writes), no engine, no History, outside the command mutex.
+            scope.launch { recordLocalPosition(key, uri, positionMs, durationMs, allowAutoNext) }
+            return
+        }
         scope.launchCommand {
             val entry = _ui.value.library.find { e -> e.files.any { PlaybackProvider.uriFor(e, it).toString() == uri } } ?: return@launchCommand
             val ended = entry.files.find { PlaybackProvider.uriFor(entry, it).toString() == uri }
@@ -2202,6 +2820,7 @@ class LibrarySession(
 
     fun qualifyExternalPlayback(uri: String?) {
         if (uri.isNullOrBlank()) return
+        if (localKeyFromPlaybackUri(uri) != null) return // folder videos have no History
         scope.launchCommand {
             val entry = _ui.value.library.find { e ->
                 e.files.any { PlaybackProvider.uriFor(e, it).toString() == uri }
@@ -2216,6 +2835,44 @@ class LibrarySession(
             persist()
             evictOverflowHistoryIfNeeded()
         }
+    }
+
+    private suspend fun recordLocalPosition(key: String, uri: String, positionMs: Long, durationMs: Long, allowAutoNext: Boolean) {
+        val before = local.item(key)
+        local.recordPosition(key, positionMs, durationMs) ?: return
+        val atEnd = durationMs > 0L && positionMs >= durationMs - 3_000L
+        if (!atEnd) {
+            if (playNextLatchedUri == uri) playNextLatchedUri = null
+            return
+        }
+        if (!allowAutoNext || !_ui.value.playNext || playNextLatchedUri == uri || before == null) return
+        val next = nextLocalEpisode(before, local.currentItems()) ?: return
+        playNextLatchedUri = uri
+        val content = runPrepareLocalPlay(next.key, fromStart = false) ?: return
+        _events.send(content)
+    }
+
+    /** Builds the player event of a folder video, checking that the file still has the recorded size. */
+    private suspend fun runPrepareLocalPlay(key: String, fromStart: Boolean): UiEvent.OpenContent? {
+        if (shutdownInProgress()) return null
+        val entry = local.entry(key)
+        val file = entry?.files?.firstOrNull()
+        val fileUri = file?.uri
+        if (entry == null || file == null || fileUri == null) {
+            _ui.update { it.copy(error = "Este video ya no está en tu carpeta.") }
+            return null
+        }
+        val actual = try {
+            withContext(io) { app.contentResolver.openFileDescriptor(Uri.parse(fileUri), "r")?.use { it.statSize } }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            null
+        }
+        if (actual == null || !localSizeMatches(actual, file.length)) {
+            _ui.update { it.copy(error = "El archivo cambió o ya no se puede abrir. Revisa tu carpeta.") }
+            return null
+        }
+        return playbackEvent(entry, file, if (fromStart) 0L else file.playbackPositionMs)
     }
 
     private fun maybePlayNext(uri: String, entryKey: String, ended: SavedFile?, positionMs: Long, durationMs: Long) {
@@ -2259,6 +2916,7 @@ class LibrarySession(
         fileIndex: Int?,
         fromStart: Boolean,
     ): UiEvent.OpenContent? {
+        if (isLocalKey(entry.key)) return runPrepareLocalPlay(entry.key, fromStart)
         if (!beginUserWork()) return null
         return try {
             var current = _ui.value.library.find { it.key == entry.key } ?: return null
@@ -2421,82 +3079,15 @@ class LibrarySession(
         }
     }
 
-    fun deleteKeep() {
+    fun deleteErase() {
         if (isShuttingDown.get()) return
         val req = _ui.value.deleteRequest ?: return
         val target = _ui.value.library.find { it.key == req.key } ?: run {
             _ui.update { it.copy(deleteRequest = null) }
             return
         }
-        cancelRetry(target.key)
-        val nextGen = target.generation + 1
-        // Immediately dismiss dialog and render Removing... state synchronously
-        _ui.update { state ->
-            state.copy(
-                deleteRequest = null,
-                library = state.library.map {
-                    if (it.key == req.key) {
-                        it.copy(
-                            isDeleting = true,
-                            lifecycleState = EntryLifecycleState.DELETING,
-                            generation = nextGen,
-                        )
-                    } else it
-                },
-            )
-        }
-        syncService()
-
-        scope.launchCommand {
-            var engineRemoved = target.engineId == null
-            try {
-                val id = target.engineId
-                if (id != null) {
-                    recentlyInvalidatedIds.add(id)
-                    // Stream cache has nothing useful to keep in Downloads; always wipe it.
-                    withContext(io) { client.remove(id, false) }
-                    engineRemoved = true
-                }
-                // Drop keeps peer addresses for the next Play. Delete forgets
-                // them even when that drop already cleared the engine id.
-                torrentInfoHash(target)?.let { hash ->
-                    withContext(io) { runCatching { client.forgetPeerHints(hash) } }
-                }
-                withContext(io) { (app as? WebtorApp)?.thumbnails?.invalidate(target) }
-                // Before the entry leaves the list: a re-add from then on takes a newer
-                // generation, which a later tombstone would wrongly erase on restart.
-                withContext(io) { storage.retireTorrent(target.key, nextGen) }
-                _ui.update { state ->
-                    state.copy(library = state.library.filter { it.key != target.key },
-                        screen = if (state.openTorrentKey == target.key) Screen.Library else state.screen,
-                        openTorrentKey = state.openTorrentKey.takeUnless { it == target.key })
-                }
-                persist()
-                refreshStorageStats()
-                syncService()
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                if (!engineRemoved) target.engineId?.let { recentlyInvalidatedIds.remove(it) }
-                patch(target.key) {
-                    it.copy(
-                        isDeleting = false,
-                        lifecycleState = EntryLifecycleState.ERROR,
-                        engineId = if (engineRemoved) null else target.engineId,
-                        paused = if (engineRemoved) true else target.paused,
-                        status = if (engineRemoved) null else target.status,
-                        error = readableError(t),
-                    )
-                }
-                syncService()
-            }
-        }
-    }
-
-    fun deleteErase() {
-        if (isShuttingDown.get()) return
-        val req = _ui.value.deleteRequest ?: return
-        val target = _ui.value.library.find { it.key == req.key } ?: run {
-            _ui.update { it.copy(deleteRequest = null) }
+        if (isInUse(target)) {
+            _ui.update { it.copy(deleteRequest = null, message = inUseNotDeletedMessage(1)) }
             return
         }
         cancelRetry(target.key)
@@ -2563,31 +3154,49 @@ class LibrarySession(
     }
 
     fun confirmClearAll() {
-        scope.launch {
-            val next = _ui.value.library.map { entry ->
-                if (entry.directPlay) return@map entry
+        scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            val plan = planClearAll(_ui.value.library, ::isInUse)
+            // "Borrar todo" also forgets the pinned versions (magnets); folder videos are untouched by construction.
+            runCatching { withContext(io) { pinStore.clearAll() } }.onFailure { if (it is CancellationException) throw it }
+            allPins = emptyList()
+            pinStash.clear()
+            undoActions.clear()
+            publishPins()
+            val ghostKeys = plan.wipeKeepGhost.mapTo(mutableSetOf()) { it.key }
+            // Entries that never downloaded anything have nothing to show as "Sin archivos": drop them.
+            val removeKeys = plan.remove.mapTo(mutableSetOf()) { it.key }
+            // The dialog closes now and the in-use notice replaces the success text: it must not lie.
+            val inUseNote = inUseNotDeletedMessage(plan.blocked.size)
+            _ui.update {
+                it.copy(
+                    clearAllConfirm = false,
+                    message = listOfNotNull("Se borraron los archivos descargados.", inUseNote).joinToString(" "),
+                )
+            }
+            if (removeKeys.isNotEmpty()) deleteBatch(removeKeys, eraseFiles = true)
+            val outcomes = HashMap<String, DownloadEntry>()
+            plan.wipeKeepGhost.forEach { entry ->
                 try {
                     entry.engineId?.let { id ->
                         recentlyInvalidatedIds.add(id)
                         withContext(io) { client.remove(id, false) }
                     }
-                    patch(entry.key) { it.copy(engineId = null, paused = true, status = null) }
                     withContext(io) { storage.deleteFiles(entry.files) }
                     withContext(io) { (app as? WebtorApp)?.thumbnails?.invalidate(entry) }
-                    entry.copy(
-                        files = entry.files.map { it.copy(uri = null, progress = 0.0) },
-                        engineId = null,
-                        paused = true,
-                        status = null,
-                        error = "Se borraron los archivos descargados.",
-                    )
-                } catch (_: Throwable) {
-                    entry.copy(
+                    outcomes[entry.key] = ghostAfterClearAll(entry)
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    outcomes[entry.key] = entry.copy(
                         error = "No se pudieron borrar algunos archivos. Revisa el acceso a la carpeta o bórralos desde tu gestor de archivos.",
                     )
                 }
             }
-            _ui.update { it.copy(library = next, clearAllConfirm = false, message = "Se borraron los archivos descargados.") }
+            if (ghostKeys.isNotEmpty()) {
+                _ui.update { state ->
+                    state.copy(library = state.library.map { outcomes[it.key] ?: it })
+                }
+            }
             persist()
             refreshStorageStats()
             syncService()
@@ -3877,6 +4486,9 @@ class LibrarySession(
         }
     }
 
+    /** Leased by a player or served to a Cast session: never deleted, wiped or discarded. */
+    private fun isInUse(entry: DownloadEntry): Boolean = isKeyLeased(entry.key) || isEntryUsedByCast(entry)
+
     private fun isEntryUsedByCast(entry: DownloadEntry): Boolean {
         val webtorApp = app as? WebtorApp ?: return false
         if (entry.key in webtorApp.playbackLeases.activeKeys()) return true
@@ -4032,6 +4644,9 @@ internal fun nextEpisodeToWarm(entry: DownloadEntry, playing: SavedFile, playNex
 }
 
 /** The engine signals readiness only after a rest with no player open; the app still checks its own state. */
+private const val LOCAL_VOLUME_ACK_KEY = "localVolumeRootAck"
+private const val PIN_MODE_DEFAULT_KEY = "pinModeDefault"
+private const val MAX_UNDO_ACTIONS = 8
 private const val TRANSFER_LOCK_GRACE_MS = 180_000L
 private const val SERVICE_REFRESH_MS = 60_000L
 private const val NETWORK_LOSS_GRACE_MS = 3_000L
@@ -4063,3 +4678,60 @@ internal fun shouldDropIdleDirectPlay(
 ): Boolean =
     !protectedByCast && idleMinutes > 0 && entry.directPlay && status.idleDropReady &&
         status.playbackReaders == 0 && entry.engineId == status.id && !entry.paused && !entry.controlsBusy()
+
+/** Result of [guardDeletion]: [blocked] entries are leased by a player or served to Cast. */
+internal data class DeletionGuard(val allowed: List<DownloadEntry>, val blocked: List<DownloadEntry>)
+
+/** Splits [entries] into deletable and in-use. The session applies it to every delete path. */
+internal fun guardDeletion(entries: List<DownloadEntry>, inUse: (DownloadEntry) -> Boolean): DeletionGuard {
+    val (blocked, allowed) = entries.partition(inUse)
+    return DeletionGuard(allowed = allowed, blocked = blocked)
+}
+
+/** «N en uso no se borraron»; null when nothing was blocked. */
+internal fun inUseNotDeletedMessage(count: Int): String? = when {
+    count <= 0 -> null
+    count == 1 -> "1 en uso no se borró"
+    else -> "$count en uso no se borraron"
+}
+
+/** What "Borrar todas las descargas" does with each entry. */
+internal data class ClearAllPlan(
+    /** Had progress or History: files go, the row stays as «Sin archivos». */
+    val wipeKeepGhost: List<DownloadEntry>,
+    /** Nothing downloaded and not in History: the row is removed, no ghost. */
+    val remove: List<DownloadEntry>,
+    /** Leased or served to Cast: untouched. */
+    val blocked: List<DownloadEntry>,
+)
+
+internal fun planClearAll(library: List<DownloadEntry>, inUse: (DownloadEntry) -> Boolean): ClearAllPlan {
+    val candidates = library.filter { !it.directPlay && !it.isDeleting }
+    val guarded = guardDeletion(candidates, inUse)
+    val (keep, remove) = guarded.allowed.partition(::hasDownloadProgressOrHistory)
+    return ClearAllPlan(wipeKeepGhost = keep, remove = remove, blocked = guarded.blocked)
+}
+
+/** Progress worth showing after the files are gone: bytes received, or a place in History. */
+internal fun hasDownloadProgressOrHistory(entry: DownloadEntry): Boolean =
+    entry.lastPlayedAt != null || entry.files.any { it.progress > 0.0 || it.verifiedBytes > 0L }
+
+/** The row left behind by "Borrar todo": no files, no error, reads «Sin archivos». */
+internal fun ghostAfterClearAll(entry: DownloadEntry): DownloadEntry = entry.copy(
+    files = entry.files.map { it.copy(uri = null, progress = 0.0, verifiedBytes = 0L) },
+    downloadGroupUri = null,
+    engineId = null,
+    paused = true,
+    status = null,
+    error = null,
+    lifecycleState = EntryLifecycleState.PAUSED,
+)
+
+/** A repaired file needs write access only while the engine still has to write into it. */
+internal fun repairNeedsWrite(file: SavedFile): Boolean = !file.isVerifiedComplete
+
+internal fun repairOpenMode(needsWrite: Boolean): String = if (needsWrite) "rw" else "r"
+
+internal fun repairGrantFlags(needsWrite: Boolean): Int =
+    if (needsWrite) Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+    else Intent.FLAG_GRANT_READ_URI_PERMISSION

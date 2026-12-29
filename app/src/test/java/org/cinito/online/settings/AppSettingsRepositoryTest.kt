@@ -3,7 +3,7 @@ package org.cinito.online.settings
 import org.cinito.online.metadata.CatalogRegion
 import org.cinito.online.network.DohProvider
 import org.cinito.online.search.SearchLanguageFilter
-import org.cinito.online.search.SecretStorage
+import org.cinito.online.security.SecretStorage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -125,5 +125,15 @@ class AppSettingsRepositoryTest {
 
         reloaded.clearRecentSearchQueries()
         assertTrue(reloaded.preferences.value.recentSearchQueries.isEmpty())
+    }
+
+    @Test
+    fun localMetadataLookupIsOffByDefaultAndPersists() {
+        val storage = InMemoryStorage()
+        val secrets = InMemorySecretStorage()
+        val repo = AppSettingsRepository(storage, secrets)
+        assertFalse(repo.preferences.value.localMetadataLookupEnabled)
+        repo.setLocalMetadataLookupEnabled(true)
+        assertTrue(AppSettingsRepository(storage, secrets).preferences.value.localMetadataLookupEnabled)
     }
 }

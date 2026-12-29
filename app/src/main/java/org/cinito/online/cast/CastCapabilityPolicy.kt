@@ -61,4 +61,37 @@ object CastCapabilityPolicy {
     fun supportsNativeSubtitleToggle(capability: CastSubtitleControlCapability): Boolean =
         capability == CastSubtitleControlCapability.DlnaNativeToggle ||
             capability == CastSubtitleControlCapability.MixedExternalAndNative
+
+    fun fallbackTransportMode(
+        device: CastDevice?,
+        activeMode: CastTransportMode,
+    ): CastTransportMode? {
+        if (device == null || device.protocol != CastProtocol.WebOs) return null
+        return if (activeMode == CastTransportMode.Browser && device.hasDlna) {
+            CastTransportMode.Dlna
+        } else {
+            CastTransportMode.Browser
+        }
+    }
+
+    fun sessionCapabilities(state: CastSessionState): CastSessionCapabilities {
+        val device = state.connectedDevice
+        val canSwitch = state.canSwitchWebOsMode && device?.protocol == CastProtocol.WebOs
+        val availableModes = if (canSwitch) {
+            CastTransportMode.entries.filter { mode ->
+                mode != CastTransportMode.ReceiverApp ||
+                    state.hasCiniToTvApp ||
+                    state.activeWebOsMode == CastTransportMode.ReceiverApp
+            }
+        } else {
+            emptyList()
+        }
+        return CastSessionCapabilities(
+            supportsRemoteDpad = state.hasSsapControl,
+            canSwitchTransportMode = canSwitch,
+            availableTransportModes = availableModes,
+            fallbackTransportMode = if (canSwitch) fallbackTransportMode(device, state.activeWebOsMode) else null,
+            hasDedicatedReceiverApp = state.hasCiniToTvApp,
+        )
+    }
 }

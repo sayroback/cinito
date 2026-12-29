@@ -1,5 +1,9 @@
 package webtor.app
 
+import webtor.app.local.ExtraRootInfo
+import webtor.app.local.LocalDeleteDialogModel
+import webtor.app.local.LocalItem
+import webtor.app.local.LocalScanUi
 import webtor.core.TorrentStatus
 
 enum class Screen { Library, Prepare, Settings, Files }
@@ -31,6 +35,12 @@ data class PrepareDraft(
 data class DeleteRequest(
     val key: String,
     val title: String,
+)
+
+/** Open «Borrar archivo» dialog of a video the user already had (fase 2). Only from Detalle. */
+data class LocalDeleteRequest(
+    val key: String,
+    val model: LocalDeleteDialogModel,
 )
 
 enum class AppTheme { AERO, ANTIQUITY, RETRO, WADA }
@@ -111,7 +121,38 @@ data class UiState(
     val preloadStart: Boolean = false,
     val listenPort: Int = 0,
     val savedTitles: List<SavedTitle> = emptyList(),
-)
+    /**
+     * Videos recognised in the user's folder (read-only adapter, §4). They are NEVER in [library]:
+     * `deleteBatch`, `confirmClearAll` and the startup sweep cannot reach them by construction.
+     * Hidden ones are in [hiddenLocals]. Sorted newest first.
+     */
+    val localItems: List<LocalItem> = emptyList(),
+    /** «Videos quitados (N) · Restaurar» in Ajustes. */
+    val hiddenLocals: List<LocalItem> = emptyList(),
+    /** Folder scan status: spinner, «+N nuevos», «N videos aún no están completos · Reconocer». */
+    val localScan: LocalScanUi = LocalScanUi(),
+    /**
+     * Effective pinned versions (pins whose title is in [savedTitles]). Orphan pins stay stored
+     * but are not exposed. Use `pinFor(pins, titleKey, season, episode)` to look one up.
+     */
+    val pins: List<PinnedSource> = emptyList(),
+    /** Extra read-only folders (Ajustes › añadir/quitar). The main downloads folder is not in this list. */
+    val localExtraRoots: List<ExtraRootInfo> = emptyList(),
+    /** Pending «Borrar archivo» confirmation of a folder video; null when no dialog is open. */
+    val localDeleteRequest: LocalDeleteRequest? = null,
+    /** How «Fijar versión» stores new pins: this exact release, or its quality and language. */
+    val pinModeDefault: PinMode = PinMode.EXACT,
+) {
+    /** Doubtful videos waiting for «Reconocer». 0 hides the line. */
+    val unconfirmed: Int get() = localScan.unconfirmed
+
+    /**
+     * `library` plus the synthetic entries of the visible local videos. Use it ONLY for lookups
+     * that must understand a playback URI (`findMatchingEntry`, Cast); never to list downloads.
+     */
+    fun libraryWithLocals(): List<DownloadEntry> =
+        if (localItems.isEmpty()) library else library + localItems.map { it.entry }
+}
 
 /** User-facing library ordering. Kept pure so it is deterministic across restore/recomposition. */
 enum class LibrarySort { RECENT, NAME, PROGRESS, STATUS }
@@ -127,6 +168,26 @@ fun transferAllowed(policy: TransferNetworkPolicy, connected: Boolean, wifi: Boo
     TransferNetworkPolicy.ANY -> true
     TransferNetworkPolicy.WIFI_ONLY -> wifi
     TransferNetworkPolicy.UNMETERED -> !metered
+}
+
+/**
+ * Snackbar requests of the library (separate from [UiEvent] so existing exhaustive `when (event)`
+ * blocks keep compiling). Collect `LibrarySession.notices` next to `events`.
+ */
+sealed interface LibraryNotice {
+    /** Plain Snackbar without action (e.g. result of a manual folder scan). */
+    data class Info(val text: String) : LibraryNotice
+
+    /**
+     * Snackbar with «Deshacer» (§3, §7). Show [text] with action label `LibraryNotices.UNDO` for at
+     * least [durationMs] (`UNDO_ACCESSIBLE_DURATION_MS` with touch exploration). On the action call
+     * `session.undo(token)`; on dismissal/timeout call nothing (tokens expire by themselves).
+     */
+    data class Undoable(
+        val text: String,
+        val token: Long,
+        val durationMs: Long = UNDO_MIN_DURATION_MS,
+    ) : LibraryNotice
 }
 
 sealed class UiEvent {

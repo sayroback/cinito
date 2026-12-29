@@ -13,6 +13,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.view.accessibility.AccessibilityManager
 import android.graphics.drawable.Icon as AndroidIcon
 import android.net.Uri
 import android.os.Build
@@ -77,6 +78,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -100,6 +102,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -107,12 +110,15 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
+import androidx.compose.runtime.rememberUpdatedState
+import org.cinito.online.search.TvCodecProfile
 import org.cinito.online.cast.CastDevice
+import org.cinito.online.cast.CastLog
+import org.cinito.online.cast.CastMediaBuildRequest
 import org.cinito.online.cast.CastMediaSource
 import org.cinito.online.cast.CastRoutingHelper
 import org.cinito.online.cast.CastSessionState
 import org.cinito.online.cast.TrackCatalog
-import org.cinito.online.cast.WebOsCastMode
 import org.cinito.online.metadata.AudioTrackProbeRepository
 import org.cinito.online.metadata.EnginePreviewByteSource
 import org.cinito.online.metadata.MediaContainerProbe
@@ -139,12 +145,19 @@ import org.cinito.online.ui.explore.QuickStreamSheet
 import org.cinito.online.ui.library.GalleryLibraryScreen
 import org.cinito.online.ui.library.LibraryGalleryBuilder
 import org.cinito.online.ui.library.LibrarySection
+import org.cinito.online.ui.library.LocalItemCallbacks
+import org.cinito.online.ui.library.LocalShelfState
 import org.cinito.online.ui.library.LibrarySeeAllScreen
 import org.cinito.online.ui.library.MediaDetailsScreen
+import org.cinito.online.player.EpisodeFileResolver
+import org.cinito.online.player.PlaybackSessionHelpers
 import org.cinito.online.ui.player.CastDeviceSheetContent
 import org.cinito.online.ui.player.CastMiniControlBar
 import org.cinito.online.ui.player.CastRemoteOverlay
 import org.cinito.online.ui.player.CinemaPlayerScreen
+import org.cinito.online.ui.player.remote.CastDiscoveryEffect
+import org.cinito.online.ui.player.remote.CastMediaOverlayState
+import org.cinito.online.ui.player.remote.CastUiActions
 import org.cinito.online.ui.search.SearchScreen
 import org.cinito.online.ui.settings.CineSettingsScreen
 import org.cinito.online.ui.theme.CinemaColors
@@ -152,14 +165,25 @@ import org.cinito.online.ui.theme.CiniToTheme
 import webtor.app.AddSheet
 import webtor.app.ClearAllDialog
 import webtor.app.DeleteDialog
+import webtor.app.CopyChoice
 import webtor.app.DownloadEntry
 import webtor.app.ExitReason
 import webtor.app.LibraryFilter
+import webtor.app.LibraryNotice
+import webtor.app.LibraryNotices
+import webtor.app.UNDO_ACCESSIBLE_DURATION_MS
+import webtor.app.PrimaryKind
+import webtor.app.local.LocalItem
+import webtor.app.local.metadataEligibleEntries
+import webtor.app.repairGrantFlags
+import webtor.app.repairNeedsWrite
 import webtor.app.LibraryMediaRef
 import webtor.app.LibrarySession
 import webtor.app.LibrarySort
 import webtor.app.PlaybackItem
 import webtor.app.PlaybackProvider
+import webtor.app.PinScope
+import webtor.app.PinnedSource
 import webtor.app.PrepareMode
 import webtor.app.PrepareScreen
 import webtor.app.SavedTitle
@@ -169,11 +193,17 @@ import webtor.app.SettingsScreen
 import webtor.app.TorrentFilesScreen
 import webtor.app.UiEvent
 import webtor.app.UiState
+import webtor.app.pinFor
 import webtor.app.WebtorApp
+import org.cinito.online.ui.explore.pinFromResult
+import org.cinito.online.ui.explore.releaseInfoHash
+import org.cinito.online.ui.explore.releaseTitleKey
 import webtor.app.applyFilter
 import webtor.app.downloadRows
 import webtor.app.externalPlaybackQualifies
+import webtor.app.extractQuality
 import webtor.app.extractTorrentLink
+import webtor.app.normalizePin
 import webtor.app.filterLibrary
 import webtor.app.findMatchingEpisodeFileIndex
 import webtor.app.formatBytes
@@ -212,6 +242,56 @@ class CineViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _libraryMetadata = MutableStateFlow<Map<String, MediaMetadata>>(emptyMap())
     val libraryMetadata: StateFlow<Map<String, MediaMetadata>> = _libraryMetadata.asStateFlow()
+    /** «Transmitir a TV» tapped with no TV connected: play it as soon as one connects (≤ 60 s). */
+    data class PendingCast(val entry: DownloadEntry, val fileIndex: Int?, val requestedAt: Long)
+
+    private val _pendingCast = MutableStateFlow<PendingCast?>(null)
+    val pendingCast: StateFlow<PendingCast?> = _pendingCast.asStateFlow()
+
+    fun requestPendingCast(entry: DownloadEntry, fileIndex: Int?) {
+        _pendingCast.value = PendingCast(entry, fileIndex, System.currentTimeMillis())
+    }
+
+    fun clearPendingCast() {
+        _pendingCast.value = null
+    }
+
+    private val _infoMessages = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val infoMessages: SharedFlow<String> = _infoMessages.asSharedFlow()
+
+    /** Plain Snackbar line (no action) from outside composition. */
+    fun postInfo(text: String) {
+        _infoMessages.tryEmit(text)
+    }
+
+    /**
+     * «Buscar datos» of a folder video. Explicit user action, so its name may be looked up
+     * (the automatic enrichment never sends folder names: R-SEC-9). Stores title/year only.
+     */
+    fun searchLocalData(item: LocalItem) {
+        if (!app.appSettings.preferences.value.metadataLookupEnabled) {
+            _infoMessages.tryEmit(app.getString(R.string.library_find_data_disabled))
+            return
+        }
+        viewModelScope.launch {
+            _infoMessages.tryEmit(app.getString(R.string.library_find_data_searching))
+            val parsed = MediaTitleParser.parse(item.name)
+            val resolved = app.metadataRepository.resolveForParsedTitle(parsed)
+            if (resolved == null) {
+                _infoMessages.tryEmit(app.getString(R.string.library_find_data_none))
+            } else {
+                session.attachMedia(
+                    item.key,
+                    resolved.toLibraryMediaRef(
+                        season = parsed.season ?: item.season,
+                        episode = parsed.episode ?: item.episode,
+                    ),
+                )
+                _infoMessages.tryEmit(app.getString(R.string.library_find_data_done))
+            }
+        }
+    }
+
     private val _openTvRemoteRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val openTvRemoteRequests: SharedFlow<Unit> = _openTvRemoteRequests.asSharedFlow()
     private var castEpisodeSwitchJob: kotlinx.coroutines.Job? = null
@@ -328,12 +408,18 @@ class CineViewModel(application: Application) : AndroidViewModel(application) {
         explicitDevice: CastDevice? = null,
         openRemote: Boolean = false,
         overridePositionMs: Long? = null,
+        overrideDurationMs: Long? = null,
+        overrideSubtitleStyle: SubtitleStyleConfig? = null,
     ) {
         val castSnapshot = app.castManager.session.value
-        val dev = explicitDevice ?: castSnapshot.connectedDevice ?: return
+        val dev = explicitDevice ?: castSnapshot.connectedDevice ?: run {
+            CastLog.w("CineViewModel", "castEventToConnectedTv ignored: no target TV connected")
+            return
+        }
         castEpisodeSwitchJob?.cancel()
         castEpisodeSwitchJob = null
 
+        playerController.pause()
         _playerMinimized.value = true
         _activeEvent.value?.let { previous ->
             if (previous.uri != event.uri) {
@@ -344,7 +430,7 @@ class CineViewModel(application: Application) : AndroidViewModel(application) {
         _activeEvent.value = event
         event.playbackLeaseKey?.let { app.httpPlaybackLease.begin(event.uri, it) }
 
-        val activeEntry = findMatchingEntry(session.ui.value.library, event)
+        val activeEntry = findMatchingEntry(session.ui.value.libraryWithLocals(), event)
         val playlistIdx = event.playlist.indexOfFirst { it.uri == event.uri }.takeIf { it >= 0 } ?: 0
         val prevPlayerState = playerController.state.value
         playerController.syncCastEpisodeState(
@@ -356,29 +442,50 @@ class CineViewModel(application: Application) : AndroidViewModel(application) {
         )
 
         val prefs = app.appSettings.preferences.value
-        val media = buildCastMediaForPlayback(
-            probeRepo = app.audioProbeRepository,
-            entry = activeEntry,
-            title = event.name,
-            sourceUri = event.uri,
-            mimeType = mimeFor(event.name).ifBlank { event.mime.ifBlank { "video/mp4" } },
-            positionMs = overridePositionMs ?: event.positionMs,
-            durationMs = 0L,
-            sidecarSubtitles = event.subtitles,
-            playerState = prevPlayerState,
-            castSnapshot = castSnapshot,
-            targetDevice = dev,
-            preferredAudioLanguage = prefs.preferredAudioLanguage,
-            prioritizeLatino = prefs.searchLanguageFilter == SearchLanguageFilter.PrioritizeLatino,
-            playlist = event.playlist,
-            currentPlaylistIndex = playlistIdx,
-            subtitleStyle = prefs.subtitleStyle,
-            leaseKey = event.playbackLeaseKey,
-            bookmarkUri = event.bookmarkUris[event.uri] ?: event.uri,
+        val media = CastRoutingHelper.buildMediaSourceForPlayback(
+            CastMediaBuildRequest(
+                probeRepo = app.audioProbeRepository,
+                entry = activeEntry,
+                title = event.name,
+                sourceUri = event.uri,
+                mimeType = mimeFor(event.name).ifBlank { event.mime.ifBlank { "video/mp4" } },
+                positionMs = overridePositionMs ?: event.positionMs,
+                durationMs = overrideDurationMs ?: 0L,
+                sidecarSubtitles = event.subtitles,
+                playerState = prevPlayerState,
+                castSnapshot = castSnapshot,
+                targetDevice = dev,
+                preferredAudioLanguage = prefs.preferredAudioLanguage,
+                prioritizeLatino = prefs.searchLanguageFilter == SearchLanguageFilter.PrioritizeLatino,
+                playlist = event.playlist,
+                currentPlaylistIndex = playlistIdx,
+                subtitleStyle = overrideSubtitleStyle ?: prefs.subtitleStyle,
+                leaseKey = event.playbackLeaseKey,
+                bookmarkUri = event.bookmarkUris[event.uri] ?: event.uri,
+            ),
         )
         app.castManager.castMedia(device = dev, media = media)
         if (openRemote) {
             _openTvRemoteRequests.tryEmit(Unit)
+        }
+    }
+
+    fun updateSubtitleStyle(style: SubtitleStyleConfig) {
+        app.appSettings.updateSubtitleStyle(style)
+        playerController.updateSubtitleStyle(style)
+        app.castManager.updateSubtitleStyle(style)
+    }
+
+    fun attachLocalSubtitle(uri: Uri, name: String) {
+        val item = PlaybackItem(uri = uri.toString(), name = name)
+        _activeEvent.update { current ->
+            if (current == null) current
+            else current.copy(subtitles = PlaybackSessionHelpers.withAttachedSubtitle(current.subtitles, item))
+        }
+        if (app.castManager.session.value.isConnected) {
+            app.castManager.addLocalSubtitle(item)
+        } else {
+            playerController.attachLocalSubtitle(uri, name)
         }
     }
 
@@ -393,8 +500,11 @@ class CineViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun switchActiveCastToPhone(prefs: AppPreferences) {
+        val current = _activeEvent.value ?: run {
+            CastLog.w("CineViewModel", "switchActiveCastToPhone ignored: no active playback event")
+            return
+        }
         val resumePos = app.castManager.disconnectDevice()
-        val current = _activeEvent.value ?: return
         _playerMinimized.value = false
         playerController.load(
             request = CinemaPlaybackRequest(
@@ -419,12 +529,15 @@ class CineViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun switchPlaylistIndex(index: Int, activeEntry: DownloadEntry?) {
-        val currentEvent = _activeEvent.value ?: return
-        val item = currentEvent.playlist.getOrNull(index) ?: return
-        val targetBookmarkUri = currentEvent.bookmarkUris[item.uri] ?: item.uri
-        val matchedFile = activeEntry?.files?.find {
-            PlaybackProvider.uriFor(activeEntry, it).toString() == targetBookmarkUri
-        } ?: activeEntry?.files?.find { it.name == item.name }
+        val currentEvent = _activeEvent.value ?: run {
+            android.util.Log.w("CineViewModel", "switchPlaylistIndex($index) ignored: no active event")
+            return
+        }
+        val item = currentEvent.playlist.getOrNull(index) ?: run {
+            android.util.Log.w("CineViewModel", "switchPlaylistIndex($index) ignored: out of bounds (size=${currentEvent.playlist.size})")
+            return
+        }
+        val matchedFile = EpisodeFileResolver.findFile(activeEntry, item, currentEvent.bookmarkUris)
 
         if (activeEntry != null && matchedFile != null) {
             // Re-enter via LibrarySession.play so engine file_only priority, next-episode prewarm,
@@ -461,19 +574,29 @@ class CineViewModel(application: Application) : AndroidViewModel(application) {
         activeEntry: DownloadEntry?,
         subtitleStyle: SubtitleStyleConfig,
     ) {
-        val dev = app.castManager.session.value.connectedDevice ?: return
+        val dev = app.castManager.session.value.connectedDevice ?: run {
+            CastLog.w("CineViewModel", "castPlaylistIndex($index) ignored: no connected TV")
+            return
+        }
         val currentEvent = _activeEvent.value
         val playlist = currentEvent?.playlist ?: app.castManager.session.value.playlist
-        val item = playlist.getOrNull(index) ?: return
+        val item = playlist.getOrNull(index) ?: run {
+            CastLog.w("CineViewModel", "castPlaylistIndex($index) ignored: out of bounds (size=${playlist.size})")
+            return
+        }
         val targetBookmarkUri = currentEvent?.bookmarkUris?.get(item.uri) ?: item.uri
-        val matchedFile = activeEntry?.files?.find {
-            PlaybackProvider.uriFor(activeEntry, it).toString() == targetBookmarkUri
-        } ?: activeEntry?.files?.find { it.name == item.name }
+        val matchedFile = EpisodeFileResolver.findFile(activeEntry, item, currentEvent?.bookmarkUris.orEmpty())
 
         castEpisodeSwitchJob?.cancel()
         castEpisodeSwitchJob = viewModelScope.launch {
             val resolvedEvent: UiEvent.OpenContent? = if (activeEntry != null && matchedFile != null) {
-                session.prepareEpisodeForCast(activeEntry, matchedFile.index) ?: return@launch
+                session.prepareEpisodeForCast(activeEntry, matchedFile.index) ?: run {
+                    CastLog.w("CineViewModel", "castPlaylistIndex($index) aborted: prepareEpisodeForCast returned null for ${matchedFile.name}")
+                    if (session.ui.value.error == null) {
+                        postInfo("No se pudo preparar el episodio para enviar al TV.")
+                    }
+                    return@launch
+                }
             } else null
 
             val resolvedUri = resolvedEvent?.uri ?: item.uri
@@ -514,25 +637,27 @@ class CineViewModel(application: Application) : AndroidViewModel(application) {
             val castSnapshot = app.castManager.session.value
             app.castManager.castMedia(
                 device = dev,
-                media = buildCastMediaForPlayback(
-                    probeRepo = app.audioProbeRepository,
-                    entry = activeEntry,
-                    title = resolvedTitle,
-                    sourceUri = resolvedUri,
-                    mimeType = resolvedMime,
-                    positionMs = startPosMs,
-                    durationMs = 0L,
-                    sidecarSubtitles = resolvedSubs,
-                    playerState = prevPlayerState,
-                    castSnapshot = castSnapshot,
-                    targetDevice = dev,
-                    preferredAudioLanguage = prefs.preferredAudioLanguage,
-                    prioritizeLatino = prefs.searchLanguageFilter == SearchLanguageFilter.PrioritizeLatino,
-                    playlist = resolvedPlaylist,
-                    currentPlaylistIndex = index,
-                    subtitleStyle = subtitleStyle,
-                    leaseKey = leaseKey,
-                    bookmarkUri = bookmarkUri,
+                media = CastRoutingHelper.buildMediaSourceForPlayback(
+                    CastMediaBuildRequest(
+                        probeRepo = app.audioProbeRepository,
+                        entry = activeEntry,
+                        title = resolvedTitle,
+                        sourceUri = resolvedUri,
+                        mimeType = resolvedMime,
+                        positionMs = startPosMs,
+                        durationMs = 0L,
+                        sidecarSubtitles = resolvedSubs,
+                        playerState = prevPlayerState,
+                        castSnapshot = castSnapshot,
+                        targetDevice = dev,
+                        preferredAudioLanguage = prefs.preferredAudioLanguage,
+                        prioritizeLatino = prefs.searchLanguageFilter == SearchLanguageFilter.PrioritizeLatino,
+                        playlist = resolvedPlaylist,
+                        currentPlaylistIndex = index,
+                        subtitleStyle = subtitleStyle,
+                        leaseKey = leaseKey,
+                        bookmarkUri = bookmarkUri,
+                    ),
                 ),
             )
         }
@@ -625,6 +750,9 @@ class CineViewModel(application: Application) : AndroidViewModel(application) {
 }
 
 class MainActivity : ComponentActivity() {
+    /** Magnet of the release whose «Descargar» is being prepared invisibly; null when none. */
+    private var pendingAutoDownloadSource by mutableStateOf<String?>(null)
+
     private val vm: CineViewModel by viewModels()
     private val app get() = vm.app
     private val session get() = vm.session
@@ -661,11 +789,7 @@ class MainActivity : ComponentActivity() {
     private val subtitlePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             val name = resolveDisplayName(uri) ?: uri.lastPathSegment?.substringAfterLast('/') ?: "subtitulo.srt"
-            if (app.castManager.session.value.isConnected) {
-                app.castManager.addLocalSubtitle(PlaybackItem(uri = uri.toString(), name = name))
-            } else {
-                vm.playerController.attachLocalSubtitle(uri, name)
-            }
+            vm.attachLocalSubtitle(uri, name)
         }
     }
 
@@ -693,7 +817,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private var pendingRepairTarget: Pair<String, Int>? = null
-    private val fileRepairPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+
+    /** A complete file is repaired read-only; write access is requested only while bytes are still missing. */
+    private var pendingRepairNeedsWrite: Boolean = false
+
+    private inner class RepairOpenDocument : ActivityResultContracts.OpenDocument() {
+        override fun createIntent(context: Context, input: Array<String>): Intent =
+            super.createIntent(context, input).addFlags(
+                repairGrantFlags(pendingRepairNeedsWrite) or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+            )
+    }
+
+    private val fileRepairPicker = registerForActivityResult(RepairOpenDocument()) { uri ->
         uri?.let { pickedUri ->
             pendingRepairTarget?.let { (k, idx) -> session.repairFileUri(k, idx, pickedUri) }
         }
@@ -777,6 +912,18 @@ class MainActivity : ComponentActivity() {
             var showGlobalCastRemote by rememberSaveable { mutableStateOf(false) }
 
             val snackbarHostState = remember { SnackbarHostState() }
+            // R-ID-12: every entry to the SAF picker first explains what the folder is for.
+            var showFolderExplainer by remember { mutableStateOf(false) }
+            val requestFolder: () -> Unit = { showFolderExplainer = true }
+            if (showFolderExplainer) {
+                org.cinito.online.ui.library.FolderExplainerDialog(
+                    onConfirm = {
+                        showFolderExplainer = false
+                        session.pickFolder()
+                    },
+                    onDismiss = { showFolderExplainer = false },
+                )
+            }
             val uiScope = rememberCoroutineScope()
 
             val savedTitleKeys = remember(engineState.savedTitles) {
@@ -859,6 +1006,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // ＋ in the player: during a sample it keeps the title in Mi lista AND pins the release in use
+            // (the session notice says so, with Deshacer); otherwise it is the plain Mi lista toggle.
+            val toggleMyListFromPlayer: (DownloadEntry) -> Unit = { entry ->
+                if (entry.directPlay && titleKey(entry) !in savedTitleKeys) {
+                    session.markWithCurrentVersion(entry.key)
+                } else {
+                    toggleMyListForEntry(entry)
+                }
+            }
+
             val toggleWatchedForEntry: (DownloadEntry) -> Unit = { entry ->
                 val videoFiles = entry.files.filter { it.name.isVideoName() || it.path.isVideoName() }
                 val targetWatched = !(videoFiles.isNotEmpty() && videoFiles.all { it.completedAt > 0L })
@@ -866,6 +1023,35 @@ class MainActivity : ComponentActivity() {
                     session.markWatched(entry.key, file.index, targetWatched)
                 }
             }
+
+            // «Transmitir a TV»: with a TV connected it plays there; otherwise the device sheet opens
+            // and the play starts when a TV connects. Tapping a card itself never casts.
+            val castLibraryEntry: (DownloadEntry, Int?) -> Unit = { entry, fileIndex ->
+                if (castState.isConnected) {
+                    session.play(entry, fileIndex)
+                } else {
+                    vm.requestPendingCast(entry, fileIndex)
+                    showGlobalCastDevices = true
+                }
+            }
+            val pinnedScopes = remember(engineState.pins) {
+                engineState.pins.mapTo(HashSet()) { it.scope }
+            }
+            val localCallbacks = LocalItemCallbacks(
+                onPlay = { item -> session.play(item.entry) },
+                onCast = { item -> castLibraryEntry(item.entry, null) },
+                onSearchData = vm::searchLocalData,
+                onToggleMyList = { item -> toggleMyListForEntry(item.entry) },
+                // The «El archivo sigue en tu teléfono · Deshacer» Snackbar arrives through session.notices.
+                onRemove = { item -> session.hideLocal(item.key) },
+                onCastEntry = { entry, file -> castLibraryEntry(entry, file?.index) },
+                onGrantFolderAccess = requestFolder,
+                onAcknowledgeVolume = session::acknowledgeLocalVolumeRoot,
+                onRecognize = session::confirmUnconfirmed,
+                onDismissUnconfirmed = session::dismissUnconfirmedLine,
+                onMarkLocalsSeen = session::markLocalsSeen,
+                onRestoreLocal = { item -> session.restoreLocal(item.key) },
+            )
 
             val openSavedTitle: (SavedTitle) -> Unit = { saved ->
                 val matchingEntry = engineState.library.firstOrNull { titleKey(it) == saved.key }
@@ -891,22 +1077,21 @@ class MainActivity : ComponentActivity() {
                     showGlobalCastRemote = false
                 }
             }
-            var globalDiscoveryStartedAtMs by remember { mutableLongStateOf(0L) }
-            LaunchedEffect(showGlobalCastDevices) {
-                if (showGlobalCastDevices) {
-                    globalDiscoveryStartedAtMs = System.currentTimeMillis()
-                    app.castManager.startDiscovery()
-                } else if (globalDiscoveryStartedAtMs > 0L) {
-                    val elapsed = System.currentTimeMillis() - globalDiscoveryStartedAtMs
-                    val remaining = (2_500L - elapsed).coerceAtLeast(0L)
-                    if (remaining > 0L) delay(remaining)
-                    globalDiscoveryStartedAtMs = 0L
-                    app.castManager.stopDiscovery()
+            LaunchedEffect(castState.errorMessage, showGlobalCastDevices, showGlobalCastRemote) {
+                val err = castState.errorMessage ?: return@LaunchedEffect
+                if (!showGlobalCastDevices && !showGlobalCastRemote && !castState.isConnected) {
+                    snackbarHostState.showSnackbar(err, duration = SnackbarDuration.Long)
+                    app.castManager.clearError()
                 }
             }
+            CastDiscoveryEffect(
+                active = showGlobalCastDevices,
+                onStart = app.castManager::startDiscovery,
+                onStop = app.castManager::stopDiscovery,
+            )
 
             LaunchedEffect(engineState.library, prefs.metadataLookupEnabled) {
-                vm.enrichLibraryMetadata(engineState.library, prefs.metadataLookupEnabled)
+                vm.enrichLibraryMetadata(metadataEligibleEntries(engineState.library), prefs.metadataLookupEnabled)
             }
             LaunchedEffect(currentTab, prefs.metadataLookupEnabled, netSnapshot.wifi, prefs.allowMobileData) {
                 val netReady = netSnapshot.wifi || (netSnapshot.connected && prefs.allowMobileData)
@@ -945,13 +1130,45 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // «Descargar» from a release row: open the prepare flow invisibly, then commit as soon as the
+            // file list is known. Any error, no-video torrent or timeout falls back to the visible selector.
+            val pendingAuto = pendingAutoDownloadSource
+            LaunchedEffect(pendingAuto) {
+                if (pendingAuto == null) return@LaunchedEffect
+                kotlinx.coroutines.delay(AUTO_DOWNLOAD_TIMEOUT_MS)
+                if (pendingAutoDownloadSource == pendingAuto) pendingAutoDownloadSource = null
+            }
+            LaunchedEffect(
+                pendingAuto,
+                engineState.prepare?.engineId,
+                engineState.prepare?.torrent?.files?.size,
+                engineState.prepare?.busy,
+                engineState.error,
+            ) {
+                if (pendingAuto == null) return@LaunchedEffect
+                if (engineState.error != null) {
+                    pendingAutoDownloadSource = null
+                    return@LaunchedEffect
+                }
+                val draft = engineState.prepare ?: return@LaunchedEffect
+                val files = draft.torrent?.files
+                if (draft.busy || files.isNullOrEmpty()) return@LaunchedEffect
+                session.selectVideoFiles()
+                if (session.ui.value.prepare?.selected.isNullOrEmpty()) {
+                    pendingAutoDownloadSource = null
+                    return@LaunchedEffect
+                }
+                pendingAutoDownloadSource = null
+                session.startDownload()
+            }
+
             LaunchedEffect(Unit) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     session.events.collect { event ->
                         when (event) {
                             is UiEvent.DownloadStarted -> launch {
                                 val res = snackbarHostState.showSnackbar(
-                                    message = getString(R.string.snackbar_download_started),
+                                    message = getString(R.string.snackbar_download_started_in_list),
                                     actionLabel = if (currentTab != MainTab.Library) {
                                         getString(R.string.snackbar_action_view)
                                     } else {
@@ -992,10 +1209,61 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+            // Library notices (§7): result of a scan, «Quitar de la biblioteca» and every Deshacer.
+            LaunchedEffect(Unit) {
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    launch {
+                        vm.infoMessages.collect { text -> launch { snackbarHostState.showSnackbar(text) } }
+                    }
+                    session.notices.collect { notice ->
+                        when (notice) {
+                            is LibraryNotice.Info -> launch { snackbarHostState.showSnackbar(notice.text) }
+                            is LibraryNotice.Undoable -> launch {
+                                val touchExploration = getSystemService(AccessibilityManager::class.java)
+                                    ?.isTouchExplorationEnabled == true
+                                val visibleMs = if (touchExploration) {
+                                    maxOf(notice.durationMs, UNDO_ACCESSIBLE_DURATION_MS)
+                                } else {
+                                    notice.durationMs
+                                }
+                                // The clock starts when this Snackbar is on screen, not while it waits in the queue.
+                                val timer = launch {
+                                    snapshotFlow { snackbarHostState.currentSnackbarData }
+                                        .first { it?.visuals?.message == notice.text }
+                                    delay(visibleMs)
+                                    snackbarHostState.currentSnackbarData?.dismiss()
+                                }
+                                val result = snackbarHostState.showSnackbar(
+                                    message = notice.text,
+                                    actionLabel = LibraryNotices.UNDO,
+                                    duration = SnackbarDuration.Indefinite,
+                                )
+                                timer.cancel()
+                                if (result == SnackbarResult.ActionPerformed) session.undo(notice.token)
+                            }
+                        }
+                    }
+                }
+            }
+            // Folder videos are re-checked every time the Library is shown (cheap, throttled by the session).
+            LaunchedEffect(currentTab) {
+                if (currentTab == MainTab.Library) session.onLibraryVisible()
+            }
+            // «Transmitir a TV» before a TV was connected: play it once the TV connects.
+            val pendingCast by vm.pendingCast.collectAsState()
+            LaunchedEffect(pendingCast, castState.isConnected) {
+                val pending = pendingCast ?: return@LaunchedEffect
+                if (System.currentTimeMillis() - pending.requestedAt > 60_000L) {
+                    vm.clearPendingCast()
+                } else if (castState.isConnected) {
+                    vm.clearPendingCast()
+                    session.play(pending.entry, pending.fileIndex)
+                }
+            }
             LaunchedEffect(app.castManager) {
                 app.castManager.autoNextEpisodeRequests.collect { nextIdx ->
                     val playbackNow = vm.activePlaybackEvent.value
-                    val entryNow = playbackNow?.let { findMatchingEntry(session.ui.value.library, it) }
+                    val entryNow = playbackNow?.let { findMatchingEntry(session.ui.value.libraryWithLocals(), it) }
                     vm.castPlaylistIndex(nextIdx, entryNow, app.appSettings.preferences.value.subtitleStyle)
                 }
             }
@@ -1025,7 +1293,7 @@ class MainActivity : ComponentActivity() {
                 }
                 val nextCastEpisodeFn: (() -> Unit)? = if (castState.hasNextEpisode) {
                     {
-                        val entryNow = vm.activePlaybackEvent.value?.let { findMatchingEntry(engineState.library, it) }
+                        val entryNow = vm.activePlaybackEvent.value?.let { findMatchingEntry(engineState.libraryWithLocals(), it) }
                         vm.castPlaylistIndex(castState.currentPlaylistIndex + 1, entryNow, prefs.subtitleStyle)
                     }
                 } else {
@@ -1033,57 +1301,119 @@ class MainActivity : ComponentActivity() {
                 }
                 // Fullscreen integrated Cinema Video Player overlay
                 val playback = activePlayback
-                if (playback != null && !playerMinimized) {
-                    val activeEntry = findMatchingEntry(engineState.library, playback)
-                    fun castCurrentPlaybackTo(device: CastDevice) {
-                        val activeNow = vm.activePlaybackEvent.value ?: playback
-                        val playerState = vm.playerController.state.value
-                        val resolvedTitle = activeNow.name.ifBlank { playerState.title }
-                        val resolvedUri = activeNow.uri
-                        val resolvedPlaylist = activeNow.playlist.ifEmpty { playerState.playlist }
-                        val resolvedIdx = if (castState.isConnected && resolvedPlaylist.isNotEmpty()) {
-                            resolvedPlaylist.indexOfFirst { it.uri == resolvedUri }.takeIf { it >= 0 }
-                                ?: castState.currentPlaylistIndex
+                val playerState by vm.playerController.state.collectAsState()
+                val activePlaybackEntry = playback?.let { findMatchingEntry(engineState.libraryWithLocals(), it) }
+                val latestCastState by rememberUpdatedState(castState)
+                val latestPlayerState by rememberUpdatedState(playerState)
+                val latestPlayback by rememberUpdatedState(playback)
+                val latestActiveEntry by rememberUpdatedState(activePlaybackEntry)
+                val latestPrefs by rememberUpdatedState(prefs)
+                val hasPlayback = playback != null
+                val castUiActions = remember(vm, app.castManager, hasPlayback) {
+                    val connectDeviceForPlayback: (CastDevice) -> Unit = { dev ->
+                        val activeNow = vm.activePlaybackEvent.value ?: latestPlayback
+                        val castNow = latestCastState
+                        val playerNow = latestPlayerState
+                        if (activeNow != null) {
+                            val currentPos = if (castNow.hasActiveMedia) castNow.positionMs else playerNow.positionMs.takeIf { it > 0L }
+                            val currentDur = if (castNow.hasActiveMedia && castNow.durationMs > 0L) castNow.durationMs else playerNow.durationMs
+                            vm.castEventToConnectedTv(
+                                event = activeNow,
+                                explicitDevice = dev,
+                                openRemote = true,
+                                overridePositionMs = currentPos,
+                                overrideDurationMs = currentDur,
+                                overrideSubtitleStyle = playerNow.subtitleStyle,
+                            )
                         } else {
-                            playerState.currentPlaylistIndex
+                            app.castManager.connectDevice(dev)
                         }
-                        val currentPos = if (castState.isConnected) castState.positionMs else playerState.positionMs
-                        val currentDur = if (castState.isConnected && castState.durationMs > 0L) castState.durationMs else playerState.durationMs
-                        val castSnapshot = app.castManager.session.value
-                        val media = buildCastMediaForPlayback(
-                            probeRepo = app.audioProbeRepository,
-                            entry = activeEntry,
-                            title = resolvedTitle,
-                            sourceUri = resolvedUri,
-                            mimeType = mimeFor(resolvedTitle).ifBlank { activeNow.mime.ifBlank { "video/mp4" } },
-                            positionMs = currentPos,
-                            durationMs = currentDur,
-                            sidecarSubtitles = activeNow.subtitles,
-                            playerState = playerState,
-                            castSnapshot = castSnapshot,
-                            targetDevice = device,
-                            preferredAudioLanguage = prefs.preferredAudioLanguage,
-                            prioritizeLatino = prefs.searchLanguageFilter == SearchLanguageFilter.PrioritizeLatino,
-                            playlist = resolvedPlaylist,
-                            currentPlaylistIndex = resolvedIdx,
-                            subtitleStyle = playerState.subtitleStyle,
-                            leaseKey = activeNow.playbackLeaseKey,
-                            bookmarkUri = activeNow.bookmarkUris[resolvedUri] ?: resolvedUri,
-                        )
-                        vm.playerController.pause()
-                        app.castManager.castMedia(device = device, media = media)
                     }
+                    CastUiActions(
+                        onStartDiscovery = app.castManager::startDiscovery,
+                        onRefreshDiscovery = app.castManager::refreshDiscovery,
+                        onStopDiscovery = app.castManager::stopDiscovery,
+                        onSelectDevice = connectDeviceForPlayback,
+                        onConnectByIp = { rawIp, onError, onSuccess ->
+                            app.castManager.connectByIp(
+                                rawIp = rawIp,
+                                onNotFound = onError,
+                                onFound = { found ->
+                                    onSuccess()
+                                    connectDeviceForPlayback(found)
+                                },
+                            )
+                        },
+                        onSelectWebOsMode = app.castManager::switchWebOsMode,
+                        onTogglePlayPause = app.castManager::togglePlayPause,
+                        onSeekTo = app.castManager::seekTo,
+                        onVolumeChange = app.castManager::setVolume,
+                        onToggleMute = app.castManager::setMuted,
+                        onSelectAudio = app.castManager::selectAudioIndex,
+                        onSelectSubtitle = app.castManager::selectSubtitleIndex,
+                        onToggleTvSubtitles = app.castManager::setTvSubtitlesEnabled,
+                        onPickLocalSubtitle = ::launchSubtitlePicker,
+                        onUpdateSubtitleStyle = vm::updateSubtitleStyle,
+                        onSelectPlaylistIndex = { idx ->
+                            vm.castPlaylistIndex(idx, latestActiveEntry, latestPrefs.subtitleStyle)
+                        },
+                        onSendRemoteKey = app.castManager::sendTvRemoteKey,
+                        onRetryCast = app.castManager::retryCast,
+                        onStopPlaybackKeepTv = { vm.stopTvPlaybackOnly() },
+                        onWatchOnPhone = if (hasPlayback) {
+                            {
+                                showGlobalCastRemote = false
+                                vm.switchActiveCastToPhone(latestPrefs)
+                            }
+                        } else {
+                            null
+                        },
+                        onDisconnectTv = {
+                            showGlobalCastRemote = false
+                            vm.disconnectTvAndClearPlayback()
+                        },
+                        onOpenExternalFallback = if (hasPlayback) {
+                            {
+                                val activeNow = latestPlayback
+                                if (activeNow != null) {
+                                    showGlobalCastDevices = false
+                                    showGlobalCastRemote = false
+                                    vm.disconnectTvAndClearPlayback()
+                                    openExternalContent(activeNow)
+                                }
+                            }
+                        } else {
+                            null
+                        },
+                        onOpenDevices = { showGlobalCastDevices = true },
+                        onOpenRemote = { showGlobalCastRemote = true },
+                    )
+                }
+                val castOverlayState = CastMediaOverlayState(
+                    title = castState.mediaTitle.ifBlank { playback?.name.orEmpty() },
+                    subtitleStyle = prefs.subtitleStyle,
+                    isSavedInLibrary = activePlaybackEntry != null && !activePlaybackEntry.directPlay,
+                    onSaveToLibrary = activePlaybackEntry?.takeIf { it.directPlay }?.let { entry ->
+                        { session.promoteDirectPlayToDownload(entry) }
+                    },
+                    isInMyList = activePlaybackEntry != null && titleKey(activePlaybackEntry) in savedTitleKeys,
+                    onToggleMyList = activePlaybackEntry?.let { entry -> { toggleMyListFromPlayer(entry) } },
+                    downloadProgressPercent = activePlaybackEntry
+                        ?.takeIf { !it.directPlay && !it.complete }
+                        ?.let { (it.progress * 100f).toInt().coerceIn(0, 99) },
+                )
+
+                val showFullscreenLocalPlayer = playback != null && !playerMinimized && (!castState.isConnected || playerState.isInPipMode)
+                if (showFullscreenLocalPlayer) {
+                    val activeEntry = activePlaybackEntry
+                    Box(modifier = Modifier.fillMaxSize()) {
                     CinemaPlayerScreen(
                         controller = vm.playerController,
                         activeEntry = activeEntry,
                         castState = castState,
                         bookmarkUris = playback.bookmarkUris,
                         showRawFilenames = prefs.showRawFilenames,
-                        onUpdateSubtitleStyle = { style ->
-                            app.appSettings.updateSubtitleStyle(style)
-                            vm.playerController.updateSubtitleStyle(style)
-                            app.castManager.updateSubtitleStyle(style)
-                        },
+                        onUpdateSubtitleStyle = vm::updateSubtitleStyle,
                         onBack = {
                             if (castState.isConnected) vm.minimizePlayer()
                             else vm.closeIntegratedPlayback()
@@ -1097,39 +1427,10 @@ class MainActivity : ComponentActivity() {
                                 vm.switchPlaylistIndex(idx, activeEntry)
                             }
                         },
-                        onStartCastDiscovery = app.castManager::startDiscovery,
-                        onRefreshCastDiscovery = app.castManager::refreshDiscovery,
-                        onStopCastDiscovery = app.castManager::stopDiscovery,
-                        onSelectCastDevice = ::castCurrentPlaybackTo,
-                        onConnectCastByIp = { rawIp, onError, onSuccess ->
-                            app.castManager.connectByIp(
-                                rawIp = rawIp,
-                                onNotFound = onError,
-                                onFound = { found ->
-                                    onSuccess()
-                                    castCurrentPlaybackTo(found)
-                                },
-                            )
-                        },
-                        onSelectWebOsMode = app.castManager::switchWebOsMode,
-                        onRetryCast = app.castManager::retryCast,
-                        onCastSelectPlaylistIndex = { idx ->
-                            vm.castPlaylistIndex(idx, activeEntry, prefs.subtitleStyle)
-                        },
-                        onCastTogglePlayPause = app.castManager::togglePlayPause,
-                        onCastSeekTo = app.castManager::seekTo,
-                        onCastVolume = app.castManager::setVolume,
-                        onCastToggleMute = app.castManager::setMuted,
-                        onCastSelectSubtitle = app.castManager::selectSubtitleIndex,
-                        onCastToggleTvSubtitles = app.castManager::setTvSubtitlesEnabled,
-                        onCastSelectAudio = app.castManager::selectAudioIndex,
-                        onCastSendRemoteKey = app.castManager::sendTvRemoteKey,
-                        onCastStopPlaybackKeepTv = vm::stopTvPlaybackOnly,
-                        onStopCastingToPhone = { vm.switchActiveCastToPhone(prefs) },
-                        onCastDisconnectTv = vm::disconnectTvAndClearPlayback,
+                        onOpenCastDevices = { showGlobalCastDevices = true },
                         onSaveDirectPlay = session::promoteDirectPlayToDownload,
                         isInMyList = activeEntry != null && titleKey(activeEntry) in savedTitleKeys,
-                        onToggleMyList = activeEntry?.let { entry -> { toggleMyListForEntry(entry) } },
+                        onToggleMyList = activeEntry?.let { entry -> { toggleMyListFromPlayer(entry) } },
                         downloadProgressPercent = activeEntry
                             ?.takeIf { !it.directPlay && !it.complete }
                             ?.let { (it.progress * 100f).toInt().coerceIn(0, 99) },
@@ -1141,8 +1442,13 @@ class MainActivity : ComponentActivity() {
                             openExternalContent(currentPlayback)
                         },
                     )
-                    return@CiniToTheme
-                }
+                    // Notices (Deshacer, scan result) must stay reachable while the player is up.
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    )
+                    }
+                } else {
 
                 // Engine legacy or detail overlays and main 4-tab CiniTo Shell
                 val detailsEntry = selectedDetailsKey?.let { key -> engineState.library.find { it.key == key } }
@@ -1165,7 +1471,7 @@ class MainActivity : ComponentActivity() {
                         onCancel = session::cancelPrepare,
                         onPlayFile = session::playPreparedFile,
                     )
-                } else if (engineState.prepareMode == PrepareMode.ChooseFiles) {
+                } else if (engineState.prepareMode == PrepareMode.ChooseFiles && pendingAutoDownloadSource == null) {
                     // Host secundario: consume el inset inferior de navigationBars (LIBRARY_REDESIGN §6.5).
                     Column(
                         modifier = Modifier
@@ -1193,7 +1499,11 @@ class MainActivity : ComponentActivity() {
                                 onDownload = session::startDownload,
                                 onPlayFile = session::playPreparedFile,
                                 onRetry = session::retryQuickPrepare,
-                                onCancel = session::cancelQuickPrepare,
+                                onCancel = {
+                                    // Closing the selector with a chosen version must not lose it: pin it (Deshacer offered).
+                                    pinPreparedVersionOnClose(engineState)
+                                    session.cancelQuickPrepare()
+                                },
                                 cachedProbe = cachedPrepareProbe,
                                 onMeasureSwarm = {
                                     val d = engineState.prepare
@@ -1269,7 +1579,7 @@ class MainActivity : ComponentActivity() {
                         onStopAll = session::stopAll,
                         onStopAllAndExit = { session.stopAllAndExit() },
                         onClearNativeCategory = { session.clearNativeCache(listOf(it)) },
-                        onPickFolder = session::pickFolder,
+                        onPickFolder = requestFolder,
                         onClearFolder = session::clearFolder,
                         onIdleDropMinutes = session::setIdleDropMinutes,
                         onNetworkPolicy = app::setTransferNetworkPolicySynced,
@@ -1289,6 +1599,22 @@ class MainActivity : ComponentActivity() {
                             .consumeWindowInsets(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)),
                     ) {
                         Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                            val detailsPlay = session.resolvePlay(
+                                titleKey = titleKey(detailsEntry),
+                                titleName = card.displayTitle,
+                                year = detailsEntry.media?.year,
+                                season = detailsEntry.media?.season,
+                                episode = detailsEntry.media?.episode,
+                                castActive = castState.isConnected,
+                            )
+                            // Pinned / last version over the internet; never the file of an entry that has one.
+                            val onlineSource = when (detailsPlay.primary.kind) {
+                                PrimaryKind.PlayPinned -> detailsPlay.pin?.magnet
+                                PrimaryKind.PlayLast -> detailsEntry.source.takeIf {
+                                    it.startsWith("magnet:") && !isTorrentFileSource(it)
+                                }
+                                else -> null
+                            }
                             MediaDetailsScreen(
                                 card = card,
                                 showRawFilenames = prefs.showRawFilenames,
@@ -1310,6 +1636,18 @@ class MainActivity : ComponentActivity() {
                                 },
                                 isInMyList = titleKey(detailsEntry) in savedTitleKeys,
                                 onToggleMyList = { toggleMyListForEntry(detailsEntry) },
+                                primaryAction = detailsPlay.primary,
+                                onPlayOnline = onlineSource?.let { magnet ->
+                                    {
+                                        session.startQuickStream(
+                                            torrentId = magnet,
+                                            displayTitle = card.displayTitle,
+                                            season = detailsPlay.pin?.season ?: detailsEntry.media?.season,
+                                            episode = detailsPlay.pin?.episode ?: detailsEntry.media?.episode,
+                                            media = detailsEntry.media,
+                                        )
+                                    }
+                                },
                                 onFindSource = {
                                     val lib = detailsEntry.media
                                     val parsed = card.parsedTitle
@@ -1356,7 +1694,11 @@ class MainActivity : ComponentActivity() {
                                 detail = activeCatalogDetail,
                                 library = engineState.library,
                                 isCastingToTv = castState.isConnected,
-                                activeWebOsMode = if (castState.isConnected) castState.activeWebOsMode else null,
+                                tvCodecProfile = when {
+                                    castState.isBrowserConstrainedTarget -> TvCodecProfile.BrowserConstrained
+                                    castState.isConnected -> TvCodecProfile.StandardTv
+                                    else -> TvCodecProfile.None
+                                },
                                 castState = castState,
                                 onOpenCast = { showGlobalCastDevices = true },
                                 onBack = vm.explore::closeCatalogMedia,
@@ -1406,6 +1748,48 @@ class MainActivity : ComponentActivity() {
                                     currentTab = MainTab.Search
                                 },
                                 onScrollChanged = vm.explore::saveDetailScroll,
+                                pins = engineState.pins,
+                                onTogglePin = { res, season, ep ->
+                                    toggleReleasePin(
+                                        result = res,
+                                        media = activeCatalogDetail.media,
+                                        season = season,
+                                        episode = ep,
+                                    )
+                                },
+                                onPlayPinned = { pin, titleLabel ->
+                                    val detailMedia = activeCatalogDetail.media
+                                    val isSeries = detailMedia.type == "series"
+                                    val seasonArg = if (isSeries) activeCatalogDetail.selectedSeason else null
+                                    val epArg = if (isSeries) activeCatalogDetail.selectedEpisode else null
+                                    // Streams exactly the pinned release (by its magnet), as a sample: nothing is downloaded.
+                                    val existing = engineState.library.find { !it.isDeleting && it.key.equals(pin.infohash, true) }
+                                    if (existing != null) {
+                                        val epIdx = findMatchingEpisodeFileIndex(existing, seasonArg, epArg)
+                                        if (epIdx != null || !existing.hasMultipleVideos()) session.play(existing, epIdx)
+                                        else selectedDetailsKey = existing.key
+                                    } else {
+                                        session.startQuickStream(
+                                            torrentId = pin.magnet,
+                                            displayTitle = titleLabel,
+                                            season = seasonArg,
+                                            episode = epArg,
+                                            media = detailMedia.toLibraryMediaRef(season = seasonArg, episode = epArg),
+                                        )
+                                    }
+                                },
+                                onDownloadResult = { res, titleLabel ->
+                                    openSearchResult(
+                                        result = res,
+                                        directPlay = false,
+                                        autoDownload = true,
+                                        season = if (activeCatalogDetail.media.type == "series") activeCatalogDetail.selectedSeason else null,
+                                        episode = if (activeCatalogDetail.media.type == "series") activeCatalogDetail.selectedEpisode else null,
+                                        displayTitle = titleLabel,
+                                        media = activeCatalogDetail.media,
+                                        onOpenExistingDetails = { key -> selectedDetailsKey = key },
+                                    )
+                                },
                                 isInMyList = activeCatalogDetail.media.id in savedTitleKeys,
                                 onToggleMyList = {
                                     val m = activeCatalogDetail.media
@@ -1484,6 +1868,7 @@ class MainActivity : ComponentActivity() {
                                 onToggleWatched = toggleWatchedForEntry,
                                 onRemoveFromHistory = { entry -> session.removeFromHistory(entry.key) },
                                 onDeleteDownload = session::requestDelete,
+                                onCastEntry = { entry, file -> castLibraryEntry(entry, file?.index) },
                                 onExplore = {
                                     selectedLibrarySection = null
                                     currentTab = MainTab.Discover
@@ -1639,6 +2024,15 @@ class MainActivity : ComponentActivity() {
                                             onDownloadEntry = session::promoteDirectPlayToDownload,
                                             onRemoveFromHistory = { entry -> session.removeFromHistory(entry.key) },
                                             onDeleteDownload = session::requestDelete,
+                                            localShelf = LocalShelfState(
+                                                items = engineState.localItems,
+                                                hidden = engineState.hiddenLocals,
+                                                scan = engineState.localScan,
+                                            ),
+                                            localCallbacks = localCallbacks,
+                                            pinnedScopes = pinnedScopes,
+                                            onScanLocalFolder = session::scanLocalFolder,
+                                            inUseKey = activePlayback?.playbackLeaseKey,
                                             onPlaySavedTitle = { saved ->
                                                 val matchingEntry = engineState.library.firstOrNull { titleKey(it) == saved.key }
                                                 val playFile = matchingEntry?.let { entry ->
@@ -1657,7 +2051,7 @@ class MainActivity : ComponentActivity() {
                                         state = discoverState,
                                         metadataEnabled = prefs.metadataLookupEnabled,
                                         catalogRegion = prefs.catalogRegion,
-                                        library = engineState.library,
+                                        savedTitles = engineState.savedTitles,
                                         onRefresh = { vm.explore.loadDiscover(force = true) },
                                         onSelectCategoryTab = vm.explore::selectDiscoverTab,
                                         onSelectFeed = vm.explore::selectDiscoverFeed,
@@ -1675,6 +2069,42 @@ class MainActivity : ComponentActivity() {
                                         },
                                         castState = castState,
                                         onOpenCast = { showGlobalCastDevices = true },
+                                        library = engineState.library,
+                                        pins = engineState.pins,
+                                        primaryActionFor = { meta ->
+                                            session.resolvePlay(
+                                                titleKey = meta.id,
+                                                titleName = meta.title,
+                                                year = meta.year,
+                                                castActive = castState.isConnected,
+                                            ).primary
+                                        },
+                                        onPlayPrimary = { meta ->
+                                            val res = session.resolvePlay(
+                                                titleKey = meta.id,
+                                                titleName = meta.title,
+                                                year = meta.year,
+                                                castActive = castState.isConnected,
+                                            )
+                                            val copyKey = (res.copyChoice as? CopyChoice.Winner)?.copy?.key
+                                            val copyEntry = copyKey?.let { k ->
+                                                engineState.library.find { it.key == k && !it.isDeleting }
+                                                    ?: engineState.localItems.find { it.key == k }?.entry
+                                            }
+                                            when {
+                                                res.primary.kind == PrimaryKind.PlayOnPhone && copyEntry != null ->
+                                                    session.play(copyEntry)
+                                                res.primary.kind == PrimaryKind.PlayPinned && res.pin != null ->
+                                                    session.startQuickStream(
+                                                        torrentId = res.pin.magnet,
+                                                        displayTitle = meta.title,
+                                                        season = res.pin.season,
+                                                        episode = res.pin.episode,
+                                                        media = meta.toLibraryMediaRef(res.pin.season, res.pin.episode),
+                                                    )
+                                                else -> vm.explore.openCatalogMedia(meta)
+                                            }
+                                        },
                                     )
 
                                     MainTab.Search -> SearchScreen(
@@ -1690,7 +2120,11 @@ class MainActivity : ComponentActivity() {
                                         onDisableAdultOnlySearch = { app.appSettings.setAdultOnlySearch(false) },
                                         onToggleHideDeadResults = vm.explore::setHideDeadSearchResults,
                                         isCastingToTv = castState.isConnected,
-                                        activeWebOsMode = if (castState.isConnected) castState.activeWebOsMode else null,
+                                        tvCodecProfile = when {
+                                            castState.isBrowserConstrainedTarget -> TvCodecProfile.BrowserConstrained
+                                            castState.isConnected -> TvCodecProfile.StandardTv
+                                            else -> TvCodecProfile.None
+                                        },
                                         castState = castState,
                                         onOpenCast = { showGlobalCastDevices = true },
                                         onQueryChange = vm.explore::onSearchQueryChange,
@@ -1727,6 +2161,25 @@ class MainActivity : ComponentActivity() {
                                                 onOpenExistingDetails = { key -> selectedDetailsKey = key },
                                             )
                                         },
+                                        pins = engineState.pins,
+                                        onTogglePin = { res ->
+                                            toggleReleasePin(
+                                                result = res,
+                                                media = vm.explore.currentSearchMedia(),
+                                                season = null,
+                                                episode = null,
+                                            )
+                                        },
+                                        onDownloadResult = { res ->
+                                            openSearchResult(
+                                                result = res,
+                                                directPlay = false,
+                                                autoDownload = true,
+                                                displayTitle = res.parsed.cleanTitle,
+                                                media = vm.explore.currentSearchMedia(),
+                                                onOpenExistingDetails = { key -> selectedDetailsKey = key },
+                                            )
+                                        },
                                         onRemoveRecentQuery = app.appSettings::removeRecentSearchQuery,
                                         onClearRecentQueries = app.appSettings::clearRecentSearchQueries,
                                         onReturnToCatalog = {
@@ -1746,11 +2199,7 @@ class MainActivity : ComponentActivity() {
                                         onPreferredAudioLang = app.appSettings::setPreferredAudioLanguage,
                                         onPreferredSubtitleLang = app.appSettings::setPreferredSubtitleLanguage,
                                         onSubtitlesDefault = app.appSettings::setSubtitlesEnabledByDefault,
-                                        onSubtitleStyle = { style ->
-                                            app.appSettings.updateSubtitleStyle(style)
-                                            vm.playerController.updateSubtitleStyle(style)
-                                            app.castManager.updateSubtitleStyle(style)
-                                        },
+                                        onSubtitleStyle = vm::updateSubtitleStyle,
                                         onUseExternalPlayer = app.appSettings::setUseExternalPlayer,
                                         onDohProvider = { provider ->
                                             app.appSettings.setDohProvider(provider)
@@ -1785,12 +2234,28 @@ class MainActivity : ComponentActivity() {
                                             app.torznabStore.addOrUpdate(name, url, apiKey, cats)
                                         },
                                         onRemoveTorznab = app.torznabStore::remove,
-                                        onPickFolder = session::pickFolder,
+                                        onPickFolder = requestFolder,
                                         onDirectPlayDefault = session::setDirectPlayDefault,
                                         onAllowMobileData = app::setAllowMobileDataEnabled,
                                         onNetworkPolicy = app::setTransferNetworkPolicySynced,
                                         onCleanupEngineCache = session::cleanupCache,
                                         onOpenAdvancedEngineSettings = { showAdvancedEngineSettings = true },
+                                        onBackupPins = app::setBackupPinsEnabled,
+                                        onLocalMetadataLookup = app.appSettings::setLocalMetadataLookupEnabled,
+                                        onScanLocalFolder = session::scanLocalFolder,
+                                        onAcknowledgeLocalVolume = session::acknowledgeLocalVolumeRoot,
+                                        onRestoreLocal = { item -> session.restoreLocal(item.key) },
+                                        onExportBetaDiagnostics = {
+                                            val report = app.exportBetaDiagnosticsJson()
+                                            val share = Intent(Intent.ACTION_SEND).apply {
+                                                type = "text/plain"
+                                                putExtra(Intent.EXTRA_SUBJECT, "CiniTo diagnóstico beta")
+                                                putExtra(Intent.EXTRA_TEXT, report)
+                                            }
+                                            runCatching {
+                                                this@MainActivity.startActivity(Intent.createChooser(share, "Exportar diagnóstico beta"))
+                                            }
+                                        },
                                     )
                                 }
                             }
@@ -1883,7 +2348,6 @@ class MainActivity : ComponentActivity() {
                     val inMyList = targetEntry != null && titleKey(targetEntry) in savedTitleKeys
                     DeleteDialog(
                         title = req.title,
-                        onKeepFiles = session::deleteKeep,
                         onEraseFiles = session::deleteErase,
                         onDismiss = session::dismissDelete,
                         freedBytes = freedBytes,
@@ -1906,123 +2370,33 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                if (showGlobalCastRemote && castState.isConnected) {
-                    BackHandler { showGlobalCastRemote = false }
-                    val activeEntry = playback?.let { findMatchingEntry(engineState.library, it) }
+                }
+
+                val showCastRemote = castState.isConnected && !playerState.isInPipMode &&
+                    (showGlobalCastRemote || (playback != null && !playerMinimized))
+                if (showCastRemote) {
+                    BackHandler {
+                        showGlobalCastRemote = false
+                        vm.minimizePlayer()
+                    }
                     CastRemoteOverlay(
-                        title = castState.mediaTitle.ifBlank { playback?.name.orEmpty() },
                         castState = castState,
-                        subtitleStyle = prefs.subtitleStyle,
-                        onUpdateSubtitleStyle = { style ->
-                            app.appSettings.updateSubtitleStyle(style)
-                            vm.playerController.updateSubtitleStyle(style)
-                            app.castManager.updateSubtitleStyle(style)
-                        },
-                        onBack = { showGlobalCastRemote = false },
-                        onOpenCastDevices = { showGlobalCastDevices = true },
-                        onTogglePlayPause = app.castManager::togglePlayPause,
-                        onSeekTo = app.castManager::seekTo,
-                        onVolumeChange = app.castManager::setVolume,
-                        onToggleMute = app.castManager::setMuted,
-                        onSelectAudio = app.castManager::selectAudioIndex,
-                        onSelectSubtitle = app.castManager::selectSubtitleIndex,
-                        onToggleTvSubtitles = app.castManager::setTvSubtitlesEnabled,
-                        onPickLocalSubtitle = ::launchSubtitlePicker,
-                        onSelectPlaylistIndex = { idx ->
-                            vm.castPlaylistIndex(idx, activeEntry, prefs.subtitleStyle)
-                        },
-                        onSelectWebOsMode = app.castManager::switchWebOsMode,
-                        onSendRemoteKey = app.castManager::sendTvRemoteKey,
-                        onRetryCast = app.castManager::retryCast,
-                        onStopPlaybackKeepTv = { vm.stopTvPlaybackOnly() },
-                        onStopCastingToPhone = playback?.let {
-                            {
-                                showGlobalCastRemote = false
-                                vm.switchActiveCastToPhone(prefs)
-                            }
-                        },
-                        onDisconnectTv = {
+                        overlayState = castOverlayState,
+                        actions = castUiActions,
+                        onBack = {
                             showGlobalCastRemote = false
-                            vm.disconnectTvAndClearPlayback()
+                            vm.minimizePlayer()
                         },
-                        isSavedInLibrary = activeEntry != null && !activeEntry.directPlay,
-                        onSaveToLibrary = activeEntry?.takeIf { it.directPlay }?.let { entry ->
-                            { session.promoteDirectPlayToDownload(entry) }
-                        },
-                        isInMyList = activeEntry != null && titleKey(activeEntry) in savedTitleKeys,
-                        onToggleMyList = activeEntry?.let { entry -> { toggleMyListForEntry(entry) } },
-                        downloadProgressPercent = activeEntry
-                            ?.takeIf { !it.directPlay && !it.complete }
-                            ?.let { (it.progress * 100f).toInt().coerceIn(0, 99) },
                     )
                 }
 
                 if (showGlobalCastDevices) {
                     GlobalCastDeviceSheet(
                         castState = castState,
+                        actions = castUiActions,
+                        subtitleStyle = prefs.subtitleStyle,
+                        showOpenRemoteButton = !showCastRemote,
                         onDismiss = { showGlobalCastDevices = false },
-                        onRefreshDiscovery = app.castManager::refreshDiscovery,
-                        onSelectDevice = { dev ->
-                            showGlobalCastDevices = false
-                            if (playback != null) {
-                                vm.castEventToConnectedTv(
-                                    event = playback,
-                                    explicitDevice = dev,
-                                    openRemote = true,
-                                    overridePositionMs = if (castState.hasActiveMedia) castState.positionMs else null,
-                                )
-                            } else {
-                                app.castManager.connectDevice(dev)
-                            }
-                        },
-                        onConnectByIp = { rawIp, onError, onSuccess ->
-                            app.castManager.connectByIp(
-                                rawIp = rawIp,
-                                onNotFound = onError,
-                                onFound = { found ->
-                                    onSuccess()
-                                    showGlobalCastDevices = false
-                                    if (playback != null) {
-                                        vm.castEventToConnectedTv(
-                                            event = playback,
-                                            explicitDevice = found,
-                                            openRemote = true,
-                                            overridePositionMs = if (castState.hasActiveMedia) castState.positionMs else null,
-                                        )
-                                    } else {
-                                        app.castManager.connectDevice(found)
-                                    }
-                                },
-                            )
-                        },
-                        onSelectWebOsMode = app.castManager::switchWebOsMode,
-                        onTogglePlayPause = app.castManager::togglePlayPause,
-                        onVolumeChange = app.castManager::setVolume,
-                        onToggleMute = app.castManager::setMuted,
-                        onSelectSubtitle = app.castManager::selectSubtitleIndex,
-                        onToggleTvSubtitles = app.castManager::setTvSubtitlesEnabled,
-                        onSelectAudio = app.castManager::selectAudioIndex,
-                        onStopPlaybackKeepTv = {
-                            showGlobalCastDevices = false
-                            vm.stopTvPlaybackOnly()
-                        },
-                        onOpenRemote = {
-                            showGlobalCastDevices = false
-                            showGlobalCastRemote = true
-                        },
-                        onStopCasting = {
-                            showGlobalCastDevices = false
-                            showGlobalCastRemote = false
-                            vm.disconnectTvAndClearPlayback()
-                        },
-                        onOpenExternalFallback = playback?.let { activeNow ->
-                            {
-                                showGlobalCastDevices = false
-                                showGlobalCastRemote = false
-                                vm.disconnectTvAndClearPlayback()
-                                openExternalContent(activeNow)
-                            }
-                        },
                     )
                 }
             }
@@ -2036,6 +2410,7 @@ class MainActivity : ComponentActivity() {
         episode: Int? = null,
         displayTitle: String? = null,
         media: MediaMetadata? = null,
+        autoDownload: Boolean = false,
         onOpenExistingDetails: (String) -> Unit,
     ) {
         vm.explore.cancelProbeAndClaimOwnership(result)
@@ -2067,6 +2442,10 @@ class MainActivity : ComponentActivity() {
                 media = mediaRef,
             )
         } else {
+            if (autoDownload) {
+                pendingAutoDownloadSource = result.magnetUri
+                vm.postInfo(getString(R.string.snackbar_download_preparing))
+            }
             session.openFileChooserForMagnet(
                 torrentId = result.magnetUri,
                 displayTitle = titleLabel,
@@ -2075,6 +2454,88 @@ class MainActivity : ComponentActivity() {
                 media = mediaRef,
             )
         }
+    }
+
+    /**
+     * «Fijar versión» toggle of a release row: pins this exact release for (title, season, episode),
+     * replacing the previous pin (Deshacer comes from the session notice), or unpins it when it already is
+     * the pinned one. It never downloads. First use explains that nothing is downloaded.
+     */
+    private fun toggleReleasePin(
+        result: TorrentSearchResult,
+        media: MediaMetadata?,
+        season: Int?,
+        episode: Int?,
+    ) {
+        val hash = releaseInfoHash(result) ?: return
+        val key = releaseTitleKey(media?.id, result) ?: return
+        val scopeSeason = if (media?.type == "series") season else null
+        val scopeEpisode = if (media?.type == "series") episode else null
+        val current = pinFor(session.ui.value.pins, key, scopeSeason, scopeEpisode)
+        if (current != null && current.infohash == hash &&
+            current.season == scopeSeason && current.episode == scopeEpisode
+        ) {
+            session.unpinVersion(PinScope(key, scopeSeason, scopeEpisode))
+            return
+        }
+        val now = System.currentTimeMillis()
+        val pin = pinFromResult(result, key, scopeSeason, scopeEpisode, now) ?: return
+        val title = SavedTitle(
+            key = key,
+            mediaId = media?.id?.takeIf { it.isNotBlank() },
+            type = media?.type,
+            title = media?.title?.takeIf { it.isNotBlank() } ?: result.parsed.cleanTitle,
+            year = media?.year,
+            posterUrl = media?.posterUrl,
+            savedAt = now,
+        )
+        session.pinVersion(title, pin)
+        val prefs = getSharedPreferences(UI_HINTS_PREFS, MODE_PRIVATE)
+        if (!prefs.getBoolean(HINT_PIN_FIRST_USE, false)) {
+            prefs.edit().putBoolean(HINT_PIN_FIRST_USE, true).apply()
+            vm.postInfo(getString(R.string.snackbar_pin_first_use))
+        }
+    }
+
+    /**
+     * Closing the file selector of a catalog release with its metadata loaded keeps that choice as the
+     * pinned version of the title (no download). Releases without catalog media are left alone.
+     */
+    private fun pinPreparedVersionOnClose(state: UiState) {
+        val draft = state.prepare ?: return
+        val torrent = draft.torrent ?: return
+        val media = state.quickStreamTarget?.media ?: return
+        val titleKey = media.id?.takeIf { it.isNotBlank() } ?: return
+        val hash = torrent.infoHash ?: return
+        val now = System.currentTimeMillis()
+        val pin = normalizePin(
+            PinnedSource(
+                titleKey = titleKey,
+                season = media.season,
+                episode = media.episode,
+                infohash = hash,
+                magnet = torrent.magnetURI?.takeIf { it.isNotBlank() } ?: draft.source,
+                name = torrent.name ?: media.title,
+                sizeBytes = torrent.length.takeIf { it > 0 },
+                quality = extractQuality(torrent.name.orEmpty()),
+                languages = emptyList(),
+                fileIndices = null,
+                providerId = null,
+                pinnedAt = now,
+            ),
+        ) ?: return
+        session.pinVersion(
+            SavedTitle(
+                key = titleKey,
+                mediaId = titleKey,
+                type = media.type,
+                title = media.title,
+                year = media.year,
+                posterUrl = media.posterUrl,
+                savedAt = now,
+            ),
+            pin,
+        )
     }
 
     private val pipActionReceiver = object : BroadcastReceiver() {
@@ -2201,6 +2662,9 @@ class MainActivity : ComponentActivity() {
         private const val ACTION_PIP_PLAY_PAUSE = "org.cinito.online.action.PIP_PLAY_PAUSE"
         private const val ACTION_PIP_SEEK_BACK = "org.cinito.online.action.PIP_SEEK_BACK"
         private const val ACTION_PIP_SEEK_FORWARD = "org.cinito.online.action.PIP_SEEK_FORWARD"
+        private const val UI_HINTS_PREFS = "cinito_ui_hints"
+        private const val HINT_PIN_FIRST_USE = "pin_first_use_shown"
+        private const val AUTO_DOWNLOAD_TIMEOUT_MS = 45_000L
     }
 
     private fun handleEvent(event: UiEvent) {
@@ -2209,6 +2673,10 @@ class MainActivity : ComponentActivity() {
             UiEvent.PickFolder -> folderPicker.launch(null)
             is UiEvent.PickFileForRepair -> {
                 pendingRepairTarget = Pair(event.entryKey, event.fileIndex)
+                pendingRepairNeedsWrite = session.ui.value.library
+                    .firstOrNull { it.key == event.entryKey }
+                    ?.files?.firstOrNull { it.index == event.fileIndex }
+                    ?.let(::repairNeedsWrite) ?: false
                 fileRepairPicker.launch(arrayOf("*/*"))
             }
             UiEvent.RequestNotifications -> requestNotifications()
@@ -2379,21 +2847,10 @@ private fun ActiveCastMiniBar(
 @Composable
 private fun GlobalCastDeviceSheet(
     castState: CastSessionState,
+    actions: CastUiActions,
+    subtitleStyle: SubtitleStyleConfig,
+    showOpenRemoteButton: Boolean,
     onDismiss: () -> Unit,
-    onRefreshDiscovery: () -> Unit,
-    onSelectDevice: (CastDevice) -> Unit,
-    onConnectByIp: (String, onError: (String) -> Unit, onSuccess: () -> Unit) -> Unit,
-    onSelectWebOsMode: (WebOsCastMode) -> Unit,
-    onTogglePlayPause: () -> Unit,
-    onVolumeChange: (Float) -> Unit,
-    onToggleMute: (Boolean) -> Unit,
-    onSelectSubtitle: (Int?) -> Unit,
-    onToggleTvSubtitles: (Boolean) -> Unit = {},
-    onSelectAudio: (Int) -> Unit,
-    onStopPlaybackKeepTv: (() -> Unit)?,
-    onOpenRemote: () -> Unit,
-    onStopCasting: () -> Unit,
-    onOpenExternalFallback: (() -> Unit)?,
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -2402,161 +2859,12 @@ private fun GlobalCastDeviceSheet(
     ) {
         CastDeviceSheetContent(
             castState = castState,
-            onRefreshDiscovery = onRefreshDiscovery,
-            onSelectDevice = onSelectDevice,
-            onConnectByIp = onConnectByIp,
-            onSelectWebOsMode = onSelectWebOsMode,
-            onTogglePlayPause = onTogglePlayPause,
-            onVolumeChange = onVolumeChange,
-            onToggleMute = onToggleMute,
-            onSelectSubtitle = onSelectSubtitle,
-            onToggleTvSubtitles = onToggleTvSubtitles,
-            onSelectAudio = onSelectAudio,
-            onStopPlaybackKeepTv = onStopPlaybackKeepTv,
-            onOpenRemote = onOpenRemote,
-            onStopCasting = onStopCasting,
-            onOpenExternalFallback = onOpenExternalFallback,
+            actions = actions,
+            subtitleStyle = subtitleStyle,
+            showOpenRemoteButton = showOpenRemoteButton,
+            onDismiss = onDismiss,
         )
     }
-}
-
-private fun buildCastMediaForPlayback(
-    probeRepo: AudioTrackProbeRepository,
-    entry: DownloadEntry?,
-    title: String,
-    sourceUri: String,
-    mimeType: String,
-    positionMs: Long,
-    durationMs: Long,
-    sidecarSubtitles: List<PlaybackItem>,
-    playerState: CinemaPlayerState,
-    castSnapshot: CastSessionState,
-    targetDevice: CastDevice,
-    preferredAudioLanguage: String?,
-    prioritizeLatino: Boolean,
-    playlist: List<PlaybackItem>,
-    currentPlaylistIndex: Int,
-    subtitleStyle: SubtitleStyleConfig,
-    leaseKey: String?,
-    bookmarkUri: String,
-): CastMediaSource {
-    val sameDevice = castSnapshot.connectedDevice?.id == targetDevice.id
-    val sameCastMedia = sameDevice && castSnapshot.hasActiveMedia && castSnapshot.activeSourceUri == sourceUri
-    val samePlayerMedia = playerState.mediaUri == sourceUri
-
-    val localSubs = if (samePlayerMedia) playerState.localSubtitles else emptyList()
-    val combinedSubtitles = (sidecarSubtitles + localSubs).distinctBy { it.uri }
-
-    val parsedSource = runCatching { Uri.parse(sourceUri) }.getOrNull()
-    val isPlaybackProviderStream = parsedSource?.scheme == "content" &&
-        parsedSource.authority == "${BuildConfig.APPLICATION_ID}.playback"
-    val torrentFileIdx = Regex("""/torrent/[^/]+/file/(\d+)(?:\?.*)?$""")
-        .find(sourceUri)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        ?: CastRoutingHelper.extractFileIndexFromStreamUri(sourceUri)
-    val castInfoHash = entry?.let { AudioTrackProbeRepository.extractEntryInfoHash(it) }
-
-    val probedAudio = CastRoutingHelper.resolveAudioTracks(
-        probeRepo = probeRepo,
-        entry = entry,
-        sourceUri = sourceUri,
-        infoHashHint = castInfoHash,
-        fileIndexHint = torrentFileIdx,
-    )
-    val probedEmbeddedLabels = CastRoutingHelper.resolveEmbeddedSubtitleLabels(
-        probeRepo = probeRepo,
-        entry = entry,
-        sourceUri = sourceUri,
-        infoHashHint = castInfoHash,
-        fileIndexHint = torrentFileIdx,
-    )
-    val resolvedTracks = TrackCatalog.resolve(
-        probeAudio = probedAudio,
-        phoneAudio = TrackCatalog.phoneAudioTracks(playerState.audioTracks),
-        phoneSelectedAudioIndex = TrackCatalog.phoneSelectedAudioIndex(playerState.audioTracks),
-        probeEmbeddedSubtitleLabels = probedEmbeddedLabels,
-        phoneEmbeddedSubtitleLabels = TrackCatalog.phoneEmbeddedSubtitleLabels(playerState.subtitleTracks),
-        samePlayerMedia = samePlayerMedia,
-    )
-    val audioTracks = resolvedTracks.audioTracks
-    val explicitAudioIndex = resolvedTracks.preferredAudioIndex
-
-    val (initialSubtitleIndex, preserveInitialSubtitle) = when {
-        sameCastMedia -> castSnapshot.activeSubtitleIndex to true
-        samePlayerMedia && (playerState.subtitleTracks.isNotEmpty() || localSubs.isNotEmpty()) -> {
-            if (playerState.subtitlesDisabled) {
-                null to true
-            } else {
-                val activeTrack = playerState.activeSubtitleTrack
-                val mappedIdx = when (activeTrack?.source) {
-                    SubtitleSource.TorrentSidecar -> {
-                        val sidecarTracks = playerState.subtitleTracks.filter { it.source == SubtitleSource.TorrentSidecar }
-                        val pos = sidecarTracks.indexOfFirst { it.id == activeTrack.id }
-                        sidecarSubtitles.getOrNull(pos)?.let { item ->
-                            combinedSubtitles.indexOfFirst { it.uri == item.uri }.takeIf { it >= 0 }
-                        }
-                    }
-                    SubtitleSource.LocalFile -> {
-                        val localTracks = playerState.subtitleTracks.filter { it.source == SubtitleSource.LocalFile }
-                        val pos = localTracks.indexOfFirst { it.id == activeTrack.id }
-                        localSubs.getOrNull(pos)?.let { item ->
-                            combinedSubtitles.indexOfFirst { it.uri == item.uri }.takeIf { it >= 0 }
-                        }
-                    }
-                    else -> null
-                }
-                if (mappedIdx != null) mappedIdx to true else null to false
-            }
-        }
-        else -> null to false
-    }
-
-    val embeddedSubtitleLabels = resolvedTracks.embeddedSubtitleLabels
-
-    val embeddedSubtitles = CastRoutingHelper.resolveEmbeddedSubtitles(
-        probeRepo = probeRepo,
-        entry = entry,
-        sourceUri = sourceUri,
-        infoHashHint = castInfoHash,
-        fileIndexHint = torrentFileIdx,
-    )
-
-    val matchedFile = entry?.files?.firstOrNull { file ->
-        file.uri == sourceUri ||
-            PlaybackProvider.uriFor(entry, file).toString() == bookmarkUri ||
-            PlaybackProvider.uriFor(entry, file).toString() == sourceUri ||
-            (torrentFileIdx != null && file.index == torrentFileIdx)
-    }
-    val isSourceFileComplete = when {
-        entry == null -> true
-        sourceUri.startsWith("file://") -> true
-        !entry.directPlay && matchedFile != null -> matchedFile.isVerifiedComplete && matchedFile.uri != null
-        sourceUri.startsWith("content://") && !isPlaybackProviderStream -> true
-        else -> false
-    }
-
-    return CastRoutingHelper.buildMediaSource(
-        title = title,
-        sourceUri = sourceUri,
-        mimeType = mimeType,
-        positionMs = positionMs,
-        durationMs = durationMs,
-        subtitles = combinedSubtitles,
-        audioTracks = audioTracks,
-        preferredAudioLanguage = preferredAudioLanguage,
-        prioritizeLatino = prioritizeLatino,
-        explicitAudioIndex = explicitAudioIndex,
-        playlist = playlist,
-        currentPlaylistIndex = currentPlaylistIndex,
-        preferredWebOsMode = if (sameDevice) castSnapshot.activeWebOsMode else WebOsCastMode.Auto,
-        subtitleStyle = subtitleStyle,
-        initialSubtitleIndex = initialSubtitleIndex,
-        preserveInitialSubtitle = preserveInitialSubtitle,
-        embeddedSubtitleLabels = embeddedSubtitleLabels,
-        embeddedSubtitles = embeddedSubtitles,
-        isSourceFileComplete = isSourceFileComplete,
-        leaseKey = leaseKey,
-        bookmarkUri = bookmarkUri,
-    )
 }
 
 private fun MediaMetadata.toLibraryMediaRef(
