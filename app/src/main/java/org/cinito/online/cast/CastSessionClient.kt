@@ -20,6 +20,8 @@ data class CastRemoteUpdate(
     val subtitleCapabilityOverride: CastSubtitleControlCapability? = null,
     val ssapConnected: Boolean? = null,
     val hasCiniToTvApp: Boolean? = null,
+    /** Explicit transport/receiver label (e.g. "Google Cast · CAF (8AE1507D)" vs "Fallback (CC1AD845)"). */
+    val modeLabelOverride: String? = null,
 )
 
 interface CastSessionClient {
@@ -54,7 +56,8 @@ interface CastSessionClient {
     suspend fun setNativeSubtitlesEnabled(enabled: Boolean): Boolean = false
     suspend fun updateSubtitleStyle(style: SubtitleStyleConfig) = Unit
     suspend fun selectAudioTrack(index: Int) = Unit
-    suspend fun sendTvRemoteKey(key: WebOsRemoteKey): Boolean = false
+    suspend fun sendTvRemoteKey(key: TvRemoteKey): Boolean = false
+    fun setPreferredTransportMode(mode: CastTransportMode) = Unit
     suspend fun stop()
     fun close()
 }

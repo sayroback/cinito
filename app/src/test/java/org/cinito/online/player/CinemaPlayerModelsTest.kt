@@ -31,7 +31,8 @@ class CinemaPlayerModelsTest {
         assertEquals("ASS/SSA", TrackLanguageFormatter.formatSubtitleCodec("text/x-ssa", null))
         assertEquals("text/x-ssa", TrackLanguageFormatter.subtitleMimeTypeForFile("Anime.E01.ass"))
         assertEquals("application/x-subrip", TrackLanguageFormatter.subtitleMimeTypeForFile("Movie.es.srt"))
-        assertEquals("es", TrackLanguageFormatter.inferLanguageFromFilename("Dune.Part.Two.2024.Latino.srt"))
+        // "latino" ahora es es-419 (antes "es"), para distinguirlo de "castellano" (es-es).
+        assertEquals("es-419", TrackLanguageFormatter.inferLanguageFromFilename("Dune.Part.Two.2024.Latino.srt"))
     }
 
     @Test
@@ -280,5 +281,27 @@ class CinemaPlayerModelsTest {
         assertNull(retried.errorMessage)
         assertFalse(retried.isEnded)
         assertTrue(retried.isBuffering)
+    }
+
+    @Test
+    fun latinoAndCastellanoPreferencesDoNotAcceptEachOtherButGenericEsDoesBoth() {
+        assertTrue(TrackLanguageFormatter.matchesLanguage("es-419", "lat"))
+        assertFalse(TrackLanguageFormatter.matchesLanguage("es-419", "es-es"))
+        assertFalse(TrackLanguageFormatter.matchesLanguage("castellano", "es-419"))
+        assertTrue(TrackLanguageFormatter.matchesLanguage("es", "es-es"))
+        assertTrue(TrackLanguageFormatter.matchesLanguage("es", "es-419"))
+    }
+
+    @Test
+    fun latinoAndCastellanoFilenamesInferDistinctVariants() {
+        assertEquals("es-419", TrackLanguageFormatter.inferLanguageFromFilename("Movie.Latino.mkv"))
+        assertEquals("es-es", TrackLanguageFormatter.inferLanguageFromFilename("Movie.Castellano.mkv"))
+
+        // Una preferencia genérica "es" acepta cualquier variante española.
+        assertTrue(TrackLanguageFormatter.matchesLanguage("es", "es-419"))
+        assertTrue(TrackLanguageFormatter.matchesLanguage("es", "es-es"))
+        assertTrue(TrackLanguageFormatter.matchesLanguage("es", "es-mx"))
+        assertFalse(TrackLanguageFormatter.matchesLanguage("es-419", "es-es"))
+        assertFalse(TrackLanguageFormatter.matchesLanguage("es-es", "es-419"))
     }
 }

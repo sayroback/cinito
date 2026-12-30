@@ -23,6 +23,8 @@ import java.time.Instant
 
 internal const val PROVIDER_LOG_TAG = "SearchProvider"
 
+private val IMDB_REGEX = Regex("""^tt\d{5,10}$""", RegexOption.IGNORE_CASE)
+
 private fun logUrl(url: String): String = url.substringBefore('?').substringBefore('#')
 
 /** GET de texto con log de host+ruta, código HTTP y bytes. La query (puede contener apikey) no se registra. */
@@ -123,12 +125,13 @@ class YtsProvider(
         supportsNonEnglishQueries = false,
         supportsImdbSearch = true,
         requiresImdbSearch = false,
+        maxResults = SEARCH_LIMIT,
     )
 
     override suspend fun search(query: String, category: SearchCategory): List<TorrentSearchResult> {
         if (category != SearchCategory.All && category != SearchCategory.Movies) return emptyList()
         val encoded = SearchUtils.encodeUrl(query)
-        val json = network.httpJson("$apiBaseUrl/list_movies.json?query_term=$encoded&limit=35") ?: return emptyList()
+        val json = network.httpJson("$apiBaseUrl/list_movies.json?query_term=$encoded&limit=$SEARCH_LIMIT") ?: return emptyList()
         return parseMovies(json.jsonObject)
     }
 
@@ -142,7 +145,7 @@ class YtsProvider(
         if (category != SearchCategory.All && category != SearchCategory.Movies) return emptyList()
         val cleanImdb = imdbId.trim().lowercase()
         if (!IMDB_REGEX.matches(cleanImdb)) return emptyList()
-        val json = network.httpJson("$apiBaseUrl/list_movies.json?query_term=${SearchUtils.encodeUrl(cleanImdb)}&limit=35")
+        val json = network.httpJson("$apiBaseUrl/list_movies.json?query_term=${SearchUtils.encodeUrl(cleanImdb)}&limit=$SEARCH_LIMIT")
             ?: return emptyList()
         return parseMovies(json.jsonObject)
     }
@@ -190,7 +193,8 @@ class YtsProvider(
 
     companion object {
         private const val API_BASE = "https://movies-api.accel.li/api/v2"
-        private val IMDB_REGEX = Regex("""^tt\d{5,10}$""", RegexOption.IGNORE_CASE)
+        /** Parámetro `limit` que se envía en las consultas de YTS. */
+        private const val SEARCH_LIMIT = 35
     }
 }
 
@@ -203,6 +207,7 @@ class KnabenProvider(private val network: HardenedNetworkClient) : TorrentSearch
         enabledByDefault = true,
         supportsAdultContent = true,
         hasStrictAdultCategory = true,
+        maxResults = PAGE_SIZE,
     )
 
     override suspend fun search(query: String, category: SearchCategory): List<TorrentSearchResult> =
@@ -213,12 +218,18 @@ class KnabenProvider(private val network: HardenedNetworkClient) : TorrentSearch
         category: SearchCategory,
         options: SearchRequestOptions,
     ): List<TorrentSearchResult> {
+        // Inconsistencia: buildRequest trata category == Adult como adultOnly, pero parseHits solo mira
+        // options.adultOnly y descarta todo lo adulto si hideAdultContent es true. El resultado sería vacío,
+        // así que no se consulta la red.
+        if (category == SearchCategory.Adult && options.hideAdultContent && !options.adultOnly) return emptyList()
         val payload = buildRequest(query.trim(), category, "seeders", options)
         val json = network.httpPostJson("$API_URL/v1", payload) ?: return emptyList()
         return parseHits(json.jsonObject, options)
     }
 
     override suspend fun latest(category: SearchCategory): List<TorrentSearchResult> {
+        // Mismo caso que en search: opciones por defecto (hideAdultContent = true) y category Adult.
+        if (category == SearchCategory.Adult) return emptyList()
         val options = SearchRequestOptions()
         val payload = buildRequest(null, category, "seeders", options)
         val json = network.httpPostJson("$API_URL/v1", payload) ?: return emptyList()
@@ -233,7 +244,7 @@ class KnabenProvider(private val network: HardenedNetworkClient) : TorrentSearch
     ): JsonObject = buildJsonObject {
         val isAdultOnly = options.adultOnly || category == SearchCategory.Adult
         query?.takeIf { it.isNotBlank() }?.let { put("query", JsonPrimitive(it)) }
-        put("size", JsonPrimitive(100))
+        put("size", JsonPrimitive(PAGE_SIZE))
         put("order_by", JsonPrimitive(orderBy))
         put("order_direction", JsonPrimitive("desc"))
         put("hide_unsafe", JsonPrimitive(true))
@@ -305,6 +316,8 @@ class KnabenProvider(private val network: HardenedNetworkClient) : TorrentSearch
 
     companion object {
         private const val API_URL = "https://api.knaben.org"
+        /** Tamaño de página (`size`) del request; es el máximo de resultados por consulta. */
+        private const val PAGE_SIZE = 100
     }
 }
 
@@ -317,6 +330,8 @@ class TorrentsCsvProvider(private val network: HardenedNetworkClient) : TorrentS
         enabledByDefault = true,
         supportsAdultContent = false,
         hasStrictAdultCategory = false,
+        // Siempre SearchCategory.Other: la categoría no la entrega el proveedor.
+        reportsCategory = false,
     )
 
     override suspend fun search(query: String, category: SearchCategory): List<TorrentSearchResult> {
@@ -324,22 +339,32 @@ class TorrentsCsvProvider(private val network: HardenedNetworkClient) : TorrentS
         val json = network.httpJson("${info.url}/service/search?q=$encoded") ?: return emptyList()
         return withContext(Dispatchers.Default) {
             val arr = json.jsonObject["torrents"]?.jsonArray ?: return@withContext emptyList()
-            arr.mapNotNull { elem ->
+            var outOfRange = 0
+            val results = arr.mapNotNull { elem ->
                 val obj = elem.jsonObject
                 val name = obj["name"]?.jsonPrimitive?.content ?: return@mapNotNull null
                 val hash = obj["infohash"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                val rawSeeders = obj["seeders"]?.jsonPrimitive?.longOrNull
+                val rawPeers = obj["leechers"]?.jsonPrimitive?.longOrNull
+                // Métricas fuera de rango se muestran como 0; se cuentan para el log.
+                if (rawSeeders != null && rawSeeders !in 0L..1_000_000L) outOfRange++
+                if (rawPeers != null && rawPeers !in 0L..100_000L) outOfRange++
                 SearchUtils.makeResult(
                     providerId = info.id,
                     providerName = info.name,
                     title = name,
                     magnetUri = SearchUtils.buildMagnet(hash, name),
                     sizeBytes = obj["size_bytes"]?.jsonPrimitive?.longOrNull,
-                    seeders = obj["seeders"]?.jsonPrimitive?.longOrNull?.takeIf { it in 0L..1_000_000L }?.toInt() ?: 0,
-                    peers = obj["leechers"]?.jsonPrimitive?.longOrNull?.takeIf { it in 0L..100_000L }?.toInt() ?: 0,
+                    seeders = rawSeeders?.takeIf { it in 0L..1_000_000L }?.toInt() ?: 0,
+                    peers = rawPeers?.takeIf { it in 0L..100_000L }?.toInt() ?: 0,
                     uploadDateEpochSec = obj["created_unix"]?.jsonPrimitive?.longOrNull,
                     category = SearchCategory.Other,
                 )
             }
+            if (outOfRange > 0) {
+                Log.w(PROVIDER_LOG_TAG, "torrentscsv: $outOfRange métrica(s) fuera de rango puestas a 0")
+            }
+            results
         }
     }
 }
@@ -399,6 +424,9 @@ class SukebeiProvider(
         if (category != SearchCategory.Adult && !options.adultOnly && category != SearchCategory.All) {
             return emptyList()
         }
+        // Inconsistencia documentada: con category == Adult y hideAdultContent == true NO se devuelve vacío
+        // (esta condición excluye Adult) y la petición sí llega a la red. No se aplica la guarda sin red de
+        // Knaben para no cambiar ese comportamiento.
         if (options.hideAdultContent && !options.adultOnly && category != SearchCategory.Adult) {
             return emptyList()
         }
@@ -432,6 +460,9 @@ class TheRarBgProvider(
         category: SearchCategory,
         options: SearchRequestOptions,
     ): List<TorrentSearchResult> {
+        // Inconsistencia documentada: con category == Adult, isAdultOnly es true y el filtro de abajo no oculta
+        // adulto: devuelve resultados adultos aunque hideAdultContent sea true. No se aplica la guarda sin red
+        // de Knaben para no cambiar ese comportamiento.
         val isAdultOnly = options.adultOnly || category == SearchCategory.Adult
         val cat = if (isAdultOnly) {
             "6000"
@@ -493,14 +524,19 @@ private suspend fun parseNyaaRss(
     }
 }
 
-class InternetArchiveProvider(private val network: HardenedNetworkClient) : TorrentSearchProvider {
+class InternetArchiveProvider(
+    private val network: HardenedNetworkClient,
+    private val baseUrl: String = "https://archive.org",
+) : TorrentSearchProvider {
     override val info = SearchProviderInfo(
         id = "internetarchive",
         name = "Internet Archive",
-        url = "https://archive.org",
+        url = baseUrl,
         categories = setOf(SearchCategory.Movies, SearchCategory.Other),
         enabledByDefault = false,
         supportsNonEnglishQueries = false,
+        // La búsqueda no entrega fuentes/peers reales.
+        reportsPeers = false,
     )
 
     override suspend fun search(query: String, category: SearchCategory): List<TorrentSearchResult> {
@@ -525,8 +561,9 @@ class InternetArchiveProvider(private val network: HardenedNetworkClient) : Torr
                     title = title,
                     magnetUri = SearchUtils.buildMagnet(hash, title),
                     sizeBytes = obj["item_size"]?.jsonPrimitive?.longOrNull,
-                    seeders = 1,
-                    peers = 1,
+                    // Sin datos de fuentes: el resultado queda sin evidencia de vida hasta scrape/probe.
+                    seeders = 0,
+                    peers = 0,
                     uploadDateEpochSec = epoch,
                     category = SearchCategory.Movies,
                     posterUrl = identifier?.let { "https://archive.org/services/img/$it" },
@@ -544,6 +581,8 @@ class SubsPleaseProvider(private val network: HardenedNetworkClient) : TorrentSe
         url = "https://subsplease.org",
         categories = setOf(SearchCategory.Anime),
         enabledByDefault = false,
+        // No se asigna seeders ni peers: quedan en 0 fijo.
+        reportsPeers = false,
     )
 
     override suspend fun search(query: String, category: SearchCategory): List<TorrentSearchResult> {
@@ -650,6 +689,8 @@ class TorznabSearchProvider(
                 SearchCategory.Movies -> "&cat=2000"
                 SearchCategory.Series -> "&cat=5000"
                 SearchCategory.Anime -> "&cat=5070"
+                // All: se acota a las categorías configuradas; sin ninguna mapeable no se envía cat.
+                SearchCategory.All -> configuredCatParam()
                 else -> ""
             }
         }
@@ -667,8 +708,18 @@ class TorznabSearchProvider(
         }
     }
 
-    companion object {
-        private val IMDB_REGEX = Regex("""^tt\d{5,10}$""", RegexOption.IGNORE_CASE)
+    /** Parámetro `&cat=` con las categorías configuradas del indexer (Other no tiene mapeo). */
+    private fun configuredCatParam(): String {
+        val ids = config.categories.mapNotNull { cat ->
+            when (cat) {
+                SearchCategory.Movies -> "2000"
+                SearchCategory.Series -> "5000"
+                SearchCategory.Anime -> "5070"
+                SearchCategory.Adult -> "6000"
+                else -> null
+            }
+        }.distinct().sorted()
+        return if (ids.isEmpty()) "" else "&cat=${ids.joinToString(",")}"
     }
 }
 
@@ -784,6 +835,7 @@ class ThePirateBayProvider(
             imdbId = imdb,
             languageTag = reclassified.tag,
             languageEvidence = reclassified.matchedEvidence ?: result.languageEvidence,
+            languageConfidence = reclassified.confidence,
         )
     }
 
@@ -803,8 +855,11 @@ class BitSearchProvider(
         url = baseUrl,
         categories = setOf(SearchCategory.Movies, SearchCategory.Series, SearchCategory.Anime, SearchCategory.Other),
         enabledByDefault = true,
-        maxQueriesPerSearch = 1,
+        // Con 1, PrioritizeLatino dejaría solo la consulta sin sufijo Latino.
+        maxQueriesPerSearch = 2,
         supportsAdultContent = false,
+        // Sin filtro por categoría (solo Anime va como parámetro); la categoría es la de la búsqueda.
+        reportsCategory = false,
     )
 
     override suspend fun search(query: String, category: SearchCategory): List<TorrentSearchResult> {
@@ -865,7 +920,7 @@ class BitSearchProvider(
 
 /**
  * Stremio/Torrentio open aggregator indexing Cinecalidad, 1337x, TorrentGalaxy, MagnetDL & TPB
- * with explicit `language=latino` prioritization and 🇲🇽 / 🇪🇸 / Dual-Audio markers.
+ * with `language=latino` only when the search options request OnlyLatino and 🇲🇽 / 🇪🇸 / Dual-Audio markers.
  */
 class TorrentioProvider(
     private val network: HardenedNetworkClient,
@@ -879,20 +934,76 @@ class TorrentioProvider(
         enabledByDefault = true,
         supportsNonEnglishQueries = true,
         supportsImdbSearch = true,
+        // peers se fija en 0 en parseStreams.
+        reportsPeers = false,
+        // Límite de streams que se procesan por respuesta (take en parseStreams).
+        maxResults = MAX_RESULTS,
     )
 
-    override suspend fun search(query: String, category: SearchCategory): List<TorrentSearchResult> {
+    override suspend fun search(query: String, category: SearchCategory): List<TorrentSearchResult> =
+        search(query, category, SearchRequestOptions())
+
+    override suspend fun search(
+        query: String,
+        category: SearchCategory,
+        options: SearchRequestOptions,
+    ): List<TorrentSearchResult> {
         val trimmed = query.trim()
         val imdbMatch = IMDB_REGEX.find(trimmed) ?: return emptyList()
-        return searchByImdb(imdbMatch.value.lowercase(), category)
+        return fetchWithLanguageFilter(
+            imdbId = imdbMatch.value.lowercase(),
+            category = category,
+            season = null,
+            episode = null,
+            mediaTypeHint = null,
+            options = options,
+        )
     }
 
+    /** Sin opciones de petición: sin filtro de idioma, Torrentio devuelve todos los idiomas. */
     override suspend fun searchByImdb(
         imdbId: String,
         category: SearchCategory,
         season: Int?,
         episode: Int?,
         mediaTypeHint: String?,
+    ): List<TorrentSearchResult> =
+        fetchByImdb(imdbId, category, season, episode, mediaTypeHint, latinoOnly = false)
+
+    /** Ruta con filtro: `language=latino` solo con OnlyLatino (paridad con la búsqueda por texto). */
+    override suspend fun searchByImdb(
+        imdbId: String,
+        category: SearchCategory,
+        season: Int?,
+        episode: Int?,
+        mediaTypeHint: String?,
+        options: SearchRequestOptions,
+    ): List<TorrentSearchResult> = fetchWithLanguageFilter(imdbId, category, season, episode, mediaTypeHint, options)
+
+    /** `language=latino` solo con OnlyLatino. Nota: Torrentio no filtra por ese parámetro (mismo conjunto de hashes); el filtro real es el clasificador. */
+    private suspend fun fetchWithLanguageFilter(
+        imdbId: String,
+        category: SearchCategory,
+        season: Int?,
+        episode: Int?,
+        mediaTypeHint: String?,
+        options: SearchRequestOptions,
+    ): List<TorrentSearchResult> = fetchByImdb(
+        imdbId,
+        category,
+        season,
+        episode,
+        mediaTypeHint,
+        latinoOnly = options.languageFilter == SearchLanguageFilter.OnlyLatino,
+    )
+
+    private suspend fun fetchByImdb(
+        imdbId: String,
+        category: SearchCategory,
+        season: Int?,
+        episode: Int?,
+        mediaTypeHint: String?,
+        latinoOnly: Boolean,
     ): List<TorrentSearchResult> {
         val cleanImdb = imdbId.trim().lowercase()
         if (!IMDB_REGEX.matches(cleanImdb)) return emptyList()
@@ -913,7 +1024,7 @@ class TorrentioProvider(
 
         val collected = mutableListOf<TorrentSearchResult>()
         for (path in paths) {
-            val url = "$baseUrl/sort=seeders|qualityfilter=scr,cam|language=latino/stream/$path"
+            val url = streamUrl(path, latinoOnly)
             val obj = try {
                 network.httpJson(url)?.jsonObject
             } catch (e: CancellationException) {
@@ -931,13 +1042,19 @@ class TorrentioProvider(
         return collected
     }
 
+    /** `language=latino` solo con [latinoOnly]; sin él Torrentio devuelve todos los idiomas. */
+    internal fun streamUrl(path: String, latinoOnly: Boolean): String {
+        val latinoSegment = if (latinoOnly) "|language=latino" else ""
+        return "$baseUrl/sort=seeders|qualityfilter=scr,cam$latinoSegment/stream/$path"
+    }
+
     private suspend fun parseStreams(
         root: JsonObject,
         imdbId: String,
         category: SearchCategory,
     ): List<TorrentSearchResult> = withContext(Dispatchers.Default) {
         val streams = root["streams"]?.jsonArray ?: return@withContext emptyList()
-        streams.take(60).mapNotNull { elem ->
+        streams.take(MAX_RESULTS).mapNotNull { elem ->
             val obj = elem.jsonObject
             val hash = obj["infoHash"]?.jsonPrimitive?.content?.trim()?.lowercase()
                 ?.takeIf { it.length == 40 || it.length == 32 } ?: return@mapNotNull null
@@ -978,7 +1095,7 @@ class TorrentioProvider(
                 magnetUri = SearchUtils.buildMagnet(hash, releaseName),
                 sizeText = sizeText,
                 seeders = seeders,
-                peers = 0,
+                peers = 0, // Torrentio no entrega peers: 0 fijo (reportsPeers = false).
                 category = category,
                 imdbId = imdbId,
                 description = descParts.joinToString(" · "),
@@ -990,7 +1107,8 @@ class TorrentioProvider(
 
     companion object {
         private const val DEFAULT_BASE_URL = "https://torrentio.strem.fun"
-        private val IMDB_REGEX = Regex("""^tt\d{5,10}$""", RegexOption.IGNORE_CASE)
+        /** Máximo de streams por respuesta de Torrentio; los que sobran se descartan antes del pipeline. */
+        private const val MAX_RESULTS = 60
         private val SEEDER_REGEX = Regex("""👤\s*(\d+)""")
         private val SIZE_REGEX = Regex("""💾\s*([\d.,]+\s*(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB))""", RegexOption.IGNORE_CASE)
         private val UPSTREAM_REGEX = Regex("""⚙️\s*([^\n]+)""")
@@ -1013,6 +1131,8 @@ class SolidTorrentsProvider(
         supportsNonEnglishQueries = true,
         supportsAdultContent = true,
         hasStrictAdultCategory = true,
+        // All se mapea a Movies cuando la categoría del resultado es desconocida.
+        reportsCategory = false,
     )
 
     override suspend fun search(query: String, category: SearchCategory): List<TorrentSearchResult> =
@@ -1073,6 +1193,8 @@ class LimeTorrentsProvider(
         enabledByDefault = true,
         supportsNonEnglishQueries = true,
         supportsAdultContent = false,
+        // La categoría de cada resultado es la de la búsqueda; el sitio no filtra por categoría.
+        reportsCategory = false,
     )
 
     override suspend fun search(query: String, category: SearchCategory): List<TorrentSearchResult> {

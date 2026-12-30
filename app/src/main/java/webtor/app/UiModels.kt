@@ -1,5 +1,9 @@
 package webtor.app
 
+import webtor.app.local.ExtraRootInfo
+import webtor.app.local.LocalDeleteDialogModel
+import webtor.app.local.LocalItem
+import webtor.app.local.LocalScanUi
 import webtor.core.TorrentStatus
 
 enum class Screen { Library, Prepare, Settings, Files }
@@ -12,6 +16,8 @@ data class QuickStreamTarget(
     val episode: Int? = null,
     val reportedSeeders: Int? = null,
     val reportedPeers: Int? = null,
+    /** Catalog identity of what is being streamed; propagated to `DownloadEntry.media` (§2.2.6). */
+    val media: LibraryMediaRef? = null,
 )
 
 data class PrepareDraft(
@@ -31,13 +37,19 @@ data class DeleteRequest(
     val title: String,
 )
 
+/** Open «Borrar archivo» dialog of a video the user already had (fase 2). Only from Detalle. */
+data class LocalDeleteRequest(
+    val key: String,
+    val model: LocalDeleteDialogModel,
+)
+
 enum class AppTheme { AERO, ANTIQUITY, RETRO, WADA }
 
 data class UiState(
     val screen: Screen = Screen.Library,
     val openTorrentKey: String? = null,
     val engineReady: Boolean = false,
-    val statusLine: String = "Starting download engine…",
+    val statusLine: String = "Iniciando motor…",
     val library: List<DownloadEntry> = emptyList(),
     val addSheetOpen: Boolean = false,
     val magnetDraft: String = "",
@@ -70,7 +82,7 @@ data class UiState(
     val appTheme: AppTheme = AppTheme.AERO,
     val dynamicColors: Boolean = true,
     val reducedEffects: Boolean = false,
-    val directPlayDefault: Boolean = false,
+    val directPlayDefault: Boolean = true,
     val playbackMethod: PlaybackMethod = PlaybackMethod.HTTP,
     val diagnosticsPreview: String? = null,
     val networkPolicy: TransferNetworkPolicy = TransferNetworkPolicy.WIFI_ONLY,
@@ -108,7 +120,41 @@ data class UiState(
     val playNext: Boolean = true,
     val preloadStart: Boolean = false,
     val listenPort: Int = 0,
-)
+    val savedTitles: List<SavedTitle> = emptyList(),
+    /** Chronological per-episode/per-file playback history (newest `watchedAt` first). */
+    val history: List<HistoryItem> = emptyList(),
+    /**
+     * Videos recognised in the user's folder (read-only adapter, §4). They are NEVER in [library]:
+     * `deleteBatch`, `confirmClearAll` and the startup sweep cannot reach them by construction.
+     * Hidden ones are in [hiddenLocals]. Sorted newest first.
+     */
+    val localItems: List<LocalItem> = emptyList(),
+    /** «Videos quitados (N) · Restaurar» in Ajustes. */
+    val hiddenLocals: List<LocalItem> = emptyList(),
+    /** Folder scan status: spinner, «+N nuevos», «N videos aún no están completos · Reconocer». */
+    val localScan: LocalScanUi = LocalScanUi(),
+    /**
+     * Effective pinned versions (pins whose title is in [savedTitles]). Orphan pins stay stored
+     * but are not exposed. Use `pinFor(pins, titleKey, season, episode)` to look one up.
+     */
+    val pins: List<PinnedSource> = emptyList(),
+    /** Extra read-only folders (Ajustes › añadir/quitar). The main downloads folder is not in this list. */
+    val localExtraRoots: List<ExtraRootInfo> = emptyList(),
+    /** Pending «Borrar archivo» confirmation of a folder video; null when no dialog is open. */
+    val localDeleteRequest: LocalDeleteRequest? = null,
+    /** How «Fijar versión» stores new pins: this exact release, or its quality and language. */
+    val pinModeDefault: PinMode = PinMode.EXACT,
+) {
+    /** Doubtful videos waiting for «Reconocer». 0 hides the line. */
+    val unconfirmed: Int get() = localScan.unconfirmed
+
+    /**
+     * `library` plus the synthetic entries of the visible local videos. Use it ONLY for lookups
+     * that must understand a playback URI (`findMatchingEntry`, Cast); never to list downloads.
+     */
+    fun libraryWithLocals(): List<DownloadEntry> =
+        if (localItems.isEmpty()) library else library + localItems.map { it.entry }
+}
 
 /** User-facing library ordering. Kept pure so it is deterministic across restore/recomposition. */
 enum class LibrarySort { RECENT, NAME, PROGRESS, STATUS }
@@ -126,6 +172,26 @@ fun transferAllowed(policy: TransferNetworkPolicy, connected: Boolean, wifi: Boo
     TransferNetworkPolicy.UNMETERED -> !metered
 }
 
+/**
+ * Snackbar requests of the library (separate from [UiEvent] so existing exhaustive `when (event)`
+ * blocks keep compiling). Collect `LibrarySession.notices` next to `events`.
+ */
+sealed interface LibraryNotice {
+    /** Plain Snackbar without action (e.g. result of a manual folder scan). */
+    data class Info(val text: String) : LibraryNotice
+
+    /**
+     * Snackbar with «Deshacer» (§3, §7). Show [text] with action label `LibraryNotices.UNDO` for at
+     * least [durationMs] (`UNDO_ACCESSIBLE_DURATION_MS` with touch exploration). On the action call
+     * `session.undo(token)`; on dismissal/timeout call nothing (tokens expire by themselves).
+     */
+    data class Undoable(
+        val text: String,
+        val token: Long,
+        val durationMs: Long = UNDO_MIN_DURATION_MS,
+    ) : LibraryNotice
+}
+
 sealed class UiEvent {
     data object PickTorrent : UiEvent()
     data object PickFolder : UiEvent()
@@ -138,6 +204,12 @@ sealed class UiEvent {
         val playbackLeaseKey: String? = null) : UiEvent()
     data object ExitApp : UiEvent()
     data class ShareText(val text: String) : UiEvent()
+
+    // Contract frozen for docs/LIBRARY_REDESIGN.md §2.2.7.
+    /** A transfer became a real download (replaces the string match in MainActivity). */
+    data class DownloadStarted(val key: String, val title: String) : UiEvent()
+    /** Entries hidden from Historial; feeds the "Deshacer" Snackbar. */
+    data class HistoryRemoved(val keys: Set<String>) : UiEvent()
 }
 
 fun UiState.visibleLibrary(sort: LibrarySort = LibrarySort.RECENT): List<DownloadEntry> =
@@ -181,11 +253,6 @@ fun DownloadEntry.matchesFilter(filter: LibraryFilter): Boolean = when (filter) 
 fun List<DownloadEntry>.applyFilter(filter: LibraryFilter): List<DownloadEntry> =
     if (filter == LibraryFilter.ALL) this else filter { it.matchesFilter(filter) }
 
-data class ContinueWatchingTarget(
-    val entry: DownloadEntry,
-    val file: SavedFile,
-)
-
 private val continueWatchingOrder = compareByDescending<ContinueWatchingTarget> { it.file.bookmarkUpdatedAt }
     .thenByDescending { it.entry.addedAt }
     .thenByDescending { it.entry.key }
@@ -194,9 +261,9 @@ private val continueWatchingOrder = compareByDescending<ContinueWatchingTarget> 
 fun List<DownloadEntry>.continueWatchingTargets(limit: Int = 8): List<ContinueWatchingTarget> {
     if (limit <= 0) return emptyList()
     return flatMap { entry ->
-        if (entry.controlsBusy() || !entry.metadataReady) emptyList()
+        if (entry.controlsBusy() || !entry.metadataReady || (entry.directPlay && entry.lastPlayedAt == null)) emptyList()
         else entry.files.mapNotNull { file ->
-            if (!file.isContinueCandidate(entry)) null else ContinueWatchingTarget(entry, file)
+            if (!file.isContinueCandidate(entry)) null else ContinueWatchingTarget.Resume(entry, file)
         }
     }.sortedWith(continueWatchingOrder).take(limit)
 }

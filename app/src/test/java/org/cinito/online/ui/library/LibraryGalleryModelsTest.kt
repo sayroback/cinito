@@ -85,6 +85,7 @@ class LibraryGalleryModelsTest {
             files = listOf(f1, f2, f3),
             selected = setOf(0, 1, 2),
             directPlay = true,
+            lastPlayedAt = 1_000L,
         )
 
         val card = LibraryGalleryBuilder.buildCardModel(entry, metadata = null)

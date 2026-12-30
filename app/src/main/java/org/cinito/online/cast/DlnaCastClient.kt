@@ -1,27 +1,35 @@
 package org.cinito.online.cast
 
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.cinito.online.network.NetworkSafety
-import org.cinito.online.settings.SubtitleStyleConfig
-import org.jsoup.Jsoup
-import org.jsoup.parser.Parser
+import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.cinito.online.network.NetworkSafety
+import org.cinito.online.settings.SubtitleStyleConfig
+import org.jsoup.Jsoup
+import org.jsoup.parser.Parser
 
 /**
  * Open-source pure-Kotlin UPnP/DLNA AVTransport + RenderingControl SOAP client
@@ -29,20 +37,23 @@ import kotlin.math.roundToInt
  */
 class DlnaCastClient(
     private val allowLoopbackForTest: Boolean = false,
+    private val pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
+    private val profileOverride: DlnaRendererProfile? = null,
 ) : CastSessionClient {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val http = OkHttpClient.Builder()
+    private val http = CastHttpClients.sharedBase.newBuilder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
         .build()
     private val longSoapHttp = http.newBuilder()
-        .readTimeout(25, TimeUnit.SECONDS)
+        .readTimeout((profileOverride ?: DlnaRendererProfile.GenericCompat).longSoapReadTimeoutSec, TimeUnit.SECONDS)
         .build()
 
     private var pollJob: Job? = null
     private var device: CastDevice? = null
+    @Volatile private var rendererProfile: DlnaRendererProfile = profileOverride ?: DlnaRendererProfile.GenericCompat
     private var currentMediaUrl: String = ""
     private var currentMimeType: String = "video/mp4"
     private var currentTitle: String = ""
@@ -65,7 +76,8 @@ class DlnaCastClient(
         validateLanUrl(avUrl)
         device.renderingControlUrl?.let(::validateLanUrl)
         this@DlnaCastClient.device = device
-        supportsNativeSubtitleToggle = device.renderingControlUrl != null
+        rendererProfile = profileOverride ?: DlnaRendererProfile.forDevice(device)
+        supportsNativeSubtitleToggle = device.renderingControlUrl != null && rendererProfile.supportsLgXSubtitleActions
         return true
     }
 
@@ -88,6 +100,7 @@ class DlnaCastClient(
         device.renderingControlUrl?.let(::validateLanUrl)
 
         this@DlnaCastClient.device = device
+        rendererProfile = profileOverride ?: DlnaRendererProfile.forDevice(device)
         currentMediaUrl = mediaUrl
         currentMimeType = mimeType
         currentTitle = title
@@ -96,10 +109,10 @@ class DlnaCastClient(
         lastKnownDurationMs = 0L
         previousTransportState = null
         pendingResumeSeekMs = if (positionMs > 4_000L) positionMs else 0L
-        supportsNativeSubtitleToggle = device.renderingControlUrl != null
+        supportsNativeSubtitleToggle = device.renderingControlUrl != null && rendererProfile.supportsLgXSubtitleActions
         pendingInitialNativeSub = subtitles.isEmpty() &&
             initialSubtitleIndex != null &&
-            device.renderingControlUrl != null
+            supportsNativeSubtitleToggle
         statusCallback = onUpdate
 
         val initialSub = initialSubtitleIndex?.let { idx ->
@@ -140,12 +153,32 @@ class DlnaCastClient(
         pendingResumeSeekMs = 0L
         val avUrl = device?.avTransportControlUrl ?: return
         val formatted = CastProtocolUtils.formatDlnaTime(positionMs)
-        soapAction(
-            url = avUrl,
-            service = NS_AV_TRANSPORT,
-            action = "Seek",
-            innerXml = "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>$formatted</Target>",
-        )
+        val seekXml = "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>$formatted</Target>"
+        // LG webOS rejects AVTransport Seek with 501 while PAUSED_PLAYBACK (verified on UA7500ZUA).
+        // Seek while playing, then re-pause so the user's state is unchanged.
+        val paused = rendererProfile.seekWhilePausedNeedsPlayFirst &&
+            previousTransportState?.contains("PAUSED", ignoreCase = true) == true
+        if (paused) {
+            CastLog.i("DLNA", "seek while paused: play -> seek($formatted) -> pause")
+            soapAction(url = avUrl, service = NS_AV_TRANSPORT, action = "Play",
+                innerXml = "<InstanceID>0</InstanceID><Speed>1</Speed>", useLongTimeout = true)
+            try {
+                delay(SEEK_WHILE_PAUSED_SETTLE_MS)
+                soapAction(url = avUrl, service = NS_AV_TRANSPORT, action = "Seek", innerXml = seekXml, useLongTimeout = true)
+            } finally {
+                withContext(NonCancellable) {
+                    try {
+                        soapAction(url = avUrl, service = NS_AV_TRANSPORT, action = "Pause", innerXml = "<InstanceID>0</InstanceID>")
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (err: Throwable) {
+                        CastLog.w("DLNA", "re-pause after seek failed", err)
+                    }
+                }
+            }
+        } else {
+            soapAction(url = avUrl, service = NS_AV_TRANSPORT, action = "Seek", innerXml = seekXml, useLongTimeout = true)
+        }
         lastKnownPositionMs = positionMs.coerceAtLeast(0L)
     }
 
@@ -208,7 +241,10 @@ class DlnaCastClient(
             return
         }
 
-        val avUrl = device?.avTransportControlUrl ?: return
+        val avUrl = device?.avTransportControlUrl ?: run {
+            CastLog.w("DLNA", "selectSubtitleIndex($index) ignored: no AVTransport control URL")
+            return
+        }
         if (index == null) {
             if (supportsNativeSubtitleToggle && setNativeSubtitlesEnabled(false)) {
                 return
@@ -224,7 +260,10 @@ class DlnaCastClient(
 
         val subUrl = currentSubtitles.firstOrNull { it.index == index }?.srtUrl
             ?: currentSubtitles.getOrNull(index)?.srtUrl
-            ?: return
+            ?: run {
+                CastLog.w("DLNA", "selectSubtitleIndex($index) ignored: no subtitle URL for that index")
+                return
+            }
         val resumeTarget = lastKnownPositionMs
         pendingResumeSeekMs = 0L
         sendSetUriAndPlay(avUrl, currentMediaUrl, currentMimeType, currentTitle, resumeTarget, subUrl)
@@ -245,11 +284,12 @@ class DlnaCastClient(
             service = NS_AV_TRANSPORT,
             action = "Stop",
             innerXml = "<InstanceID>0</InstanceID>",
+            useLongTimeout = true,
         )
     }
 
     override fun close() {
-        pollJob?.cancel()
+        scope.coroutineContext.cancelChildren()
         pollJob = null
         statusCallback = null
         device = null
@@ -268,22 +308,28 @@ class DlnaCastClient(
         positionMs: Long,
         subtitleUrl: String?,
     ) {
-        // Clear any stuck LG_TRANSITIONING / previous DMR playback state before SetAVTransportURI
-        runCatching {
-            soapAction(
-                url = avUrl,
-                service = NS_AV_TRANSPORT,
-                action = "Stop",
-                innerXml = "<InstanceID>0</InstanceID>",
-                useLongTimeout = true,
-            )
-            delay(250L)
+        if (rendererProfile.stopBeforeSetUri) {
+            // Clear any stuck LG_TRANSITIONING / previous DMR playback state before SetAVTransportURI
+            try {
+                soapAction(
+                    url = avUrl,
+                    service = NS_AV_TRANSPORT,
+                    action = "Stop",
+                    innerXml = "<InstanceID>0</InstanceID>",
+                    useLongTimeout = true,
+                )
+                delay(250L)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                CastLog.w("DLNA", "pre-SetAVTransportURI Stop failed: ${err.javaClass.simpleName}", err)
+            }
         }
 
         val didl = CastProtocolUtils.dlnaDidlMetadataXml(title, mediaUrl, mimeType, subtitleUrl)
         val escUri = CastProtocolUtils.escapeXml(mediaUrl)
         val escDidl = CastProtocolUtils.escapeXml(didl)
-        CastLog.i("DLNA", "SetAVTransportURI uri=$mediaUrl sub=$subtitleUrl")
+        CastLog.i("DLNA", "SetAVTransportURI uri=${CastSafety.redactTokens(mediaUrl)} sub=${subtitleUrl?.let { CastSafety.redactTokens(it) }}")
         setAvTransportUriWithRetry(avUrl, escUri, escDidl)
 
         delay(300L)
@@ -313,7 +359,7 @@ class DlnaCastClient(
             } catch (err: Throwable) {
                 if (err is CancellationException) throw err
                 val msg = err.message.orEmpty()
-                val shouldFallbackEmptyMeta = !useEmptyMeta && (
+                val shouldFallbackEmptyMeta = rendererProfile.fallbackEmptyDidlOn714Or402 && !useEmptyMeta && (
                     msg.contains("714") ||
                         msg.contains("402") ||
                         msg.contains("Illegal MIME", ignoreCase = true) ||
@@ -324,12 +370,14 @@ class DlnaCastClient(
                     useEmptyMeta = true
                     continue
                 }
-                val isTransition701 = msg.contains("701") ||
-                    msg.contains("Transition not available", ignoreCase = true)
+                val isTransition701 = rendererProfile.retryOnTransition701 && (
+                    msg.contains("701") ||
+                        msg.contains("Transition not available", ignoreCase = true)
+                    )
                 if (!isTransition701 || attempt >= backoffs.size) throw err
                 val waitMs = backoffs[attempt]
                 CastLog.w("DLNA", "SetAVTransportURI 701 ($msg), sending Stop and retrying in ${waitMs}ms")
-                runCatching {
+                try {
                     soapAction(
                         url = avUrl,
                         service = NS_AV_TRANSPORT,
@@ -337,6 +385,10 @@ class DlnaCastClient(
                         innerXml = "<InstanceID>0</InstanceID>",
                         useLongTimeout = true,
                     )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (stopErr: Throwable) {
+                    CastLog.w("DLNA", "Stop before SetAVTransportURI retry failed", stopErr)
                 }
                 delay(waitMs)
             }
@@ -352,14 +404,18 @@ class DlnaCastClient(
             } catch (err: Throwable) {
                 if (err is CancellationException) throw err
                 if (err is SocketTimeoutException) {
-                    val stateXml = runCatching {
+                    val stateXml = try {
                         soapAction(
                             url = avUrl,
                             service = NS_AV_TRANSPORT,
                             action = "GetTransportInfo",
                             innerXml = "<InstanceID>0</InstanceID>",
                         )
-                    }.getOrNull()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (infoErr: Throwable) {
+                        null
+                    }
                     val stateStr = stateXml?.let { Jsoup.parse(it, "", Parser.xmlParser()) }
                         ?.selectFirst("CurrentTransportState")?.ownText().orEmpty()
                     CastLog.w("DLNA", "Play SOAP timed out; TV transport state=$stateStr")
@@ -393,141 +449,160 @@ class DlnaCastClient(
             var prevCycleHadFailure = false
 
             while (isActive) {
-                val posXml = runCatching {
-                    soapAction(
-                        url = avUrl,
-                        service = NS_AV_TRANSPORT,
-                        action = "GetPositionInfo",
-                        innerXml = "<InstanceID>0</InstanceID>",
-                    )
-                }.getOrElse { err ->
-                    if (err is CancellationException) throw err
-                    null
-                }
-
-                val transportXml = runCatching {
-                    soapAction(
-                        url = avUrl,
-                        service = NS_AV_TRANSPORT,
-                        action = "GetTransportInfo",
-                        innerXml = "<InstanceID>0</InstanceID>",
-                    )
-                }.getOrElse { err ->
-                    if (err is CancellationException) throw err
-                    null
-                }
-
-                if (posXml != null || transportXml != null) {
-                    consecutivePollFailures = 0
-                    val posDoc = posXml?.let { Jsoup.parse(it, "", Parser.xmlParser()) }
-                    val relTimeMs = CastProtocolUtils.parseDlnaTimeToMs(posDoc?.selectFirst("RelTime")?.ownText())
-                    val durMs = CastProtocolUtils.parseDlnaTimeToMs(posDoc?.selectFirst("TrackDuration")?.ownText())
-                    if (relTimeMs > 0L) lastKnownPositionMs = relTimeMs
-                    if (durMs > 0L) lastKnownDurationMs = durMs
-
-                    val transportDoc = transportXml?.let { Jsoup.parse(it, "", Parser.xmlParser()) }
-                    val stateStr = transportDoc?.selectFirst("CurrentTransportState")?.ownText().orEmpty()
-                    val transportStatus = transportDoc?.selectFirst("CurrentTransportStatus")?.ownText().orEmpty()
-                    val canDetectEnded = hadSuccessfulPoll && !prevCycleHadFailure && transportXml != null
-                    val ended = canDetectEnded && didReachNaturalEnd(
-                        previousState = previousTransportState,
-                        currentState = stateStr,
-                        lastPosMs = maxOf(relTimeMs, lastKnownPositionMs),
-                        durationMs = maxOf(durMs, lastKnownDurationMs),
-                    )
-                    if (posXml != null && transportXml != null) {
-                        hadSuccessfulPoll = true
-                        prevCycleHadFailure = false
-                    } else {
-                        prevCycleHadFailure = true
-                    }
-                    if (stateStr.isNotBlank()) previousTransportState = stateStr
-                    val status = when {
-                        transportStatus.contains("ERROR", ignoreCase = true) -> CastPlaybackStatus.Error
-                        stateStr.contains("PLAYING", ignoreCase = true) -> CastPlaybackStatus.Playing
-                        stateStr.contains("PAUSED", ignoreCase = true) -> CastPlaybackStatus.Paused
-                        stateStr.contains("TRANSITIONING", ignoreCase = true) -> CastPlaybackStatus.Buffering
-                        stateStr.contains("STOPPED", ignoreCase = true) -> CastPlaybackStatus.Idle
-                        else -> CastPlaybackStatus.Buffering
-                    }
-
-                    if (status == CastPlaybackStatus.Playing && pendingResumeSeekMs > 4_000L) {
-                        val resumeTarget = pendingResumeSeekMs
-                        pendingResumeSeekMs = 0L
-                        runCatching { seekTo(resumeTarget) }
-                    }
-                    if (status == CastPlaybackStatus.Playing && pendingInitialNativeSub) {
-                        pendingInitialNativeSub = false
-                        runCatching { setNativeSubtitlesEnabled(true) }
-                    }
-
-                    statusCallback?.invoke(
-                        CastRemoteUpdate(
-                            status = status,
-                            positionMs = relTimeMs,
-                            durationMs = durMs,
-                            ended = ended,
-                            errorMessage = if (status == CastPlaybackStatus.Error) {
-                                "El TV reportó error reproduciendo el formato DLNA."
-                            } else null,
-                        ),
-                    )
-                } else {
-                    consecutivePollFailures++
-                    prevCycleHadFailure = true
-                    if (consecutivePollFailures >= 4) {
-                        CastLog.w("DLNA", "Consecutive SOAP poll failures=$consecutivePollFailures; reporting connection lost")
-                        statusCallback?.invoke(
-                            CastRemoteUpdate(
-                                status = CastPlaybackStatus.Error,
-                                errorMessage = "Se perdió la conexión DLNA con el televisor.",
-                            ),
-                        )
-                    }
-                }
-
-                if (rcUrl != null && tick % 2 == 0) {
-                    val volXml = runCatching {
+                try {
+                    val posXml = runCatching {
                         soapAction(
-                            url = rcUrl,
-                            service = NS_RENDERING_CONTROL,
-                            action = "GetVolume",
-                            innerXml = "<InstanceID>0</InstanceID><Channel>Master</Channel>",
+                            url = avUrl,
+                            service = NS_AV_TRANSPORT,
+                            action = "GetPositionInfo",
+                            innerXml = "<InstanceID>0</InstanceID>",
                         )
                     }.getOrElse { err ->
                         if (err is CancellationException) throw err
                         null
                     }
-                    val vol = volXml?.let(CastProtocolUtils::parseDlnaVolume)
-                    if (vol != null) {
-                        statusCallback?.invoke(CastRemoteUpdate(status = null, volume = vol))
+
+                    val transportXml = runCatching {
+                        soapAction(
+                            url = avUrl,
+                            service = NS_AV_TRANSPORT,
+                            action = "GetTransportInfo",
+                            innerXml = "<InstanceID>0</InstanceID>",
+                        )
+                    }.getOrElse { err ->
+                        if (err is CancellationException) throw err
+                        null
                     }
 
-                    if (supportsNativeSubtitleToggle) {
-                        val subXml = runCatching {
+                    if (posXml != null || transportXml != null) {
+                        consecutivePollFailures = 0
+                        val posDoc = posXml?.let { Jsoup.parse(it, "", Parser.xmlParser()) }
+                        val relTimeMs = CastProtocolUtils.parseDlnaTimeToMs(posDoc?.selectFirst("RelTime")?.ownText())
+                        val durMs = CastProtocolUtils.parseDlnaTimeToMs(posDoc?.selectFirst("TrackDuration")?.ownText())
+                        if (relTimeMs > 0L) lastKnownPositionMs = relTimeMs
+                        if (durMs > 0L) lastKnownDurationMs = durMs
+
+                        val transportDoc = transportXml?.let { Jsoup.parse(it, "", Parser.xmlParser()) }
+                        val stateStr = transportDoc?.selectFirst("CurrentTransportState")?.ownText().orEmpty()
+                        val transportStatus = transportDoc?.selectFirst("CurrentTransportStatus")?.ownText().orEmpty()
+                        val canDetectEnded = hadSuccessfulPoll && !prevCycleHadFailure && transportXml != null
+                        val ended = canDetectEnded && didReachNaturalEnd(
+                            previousState = previousTransportState,
+                            currentState = stateStr,
+                            lastPosMs = maxOf(relTimeMs, lastKnownPositionMs),
+                            durationMs = maxOf(durMs, lastKnownDurationMs),
+                        )
+                        if (posXml != null && transportXml != null) {
+                            hadSuccessfulPoll = true
+                            prevCycleHadFailure = false
+                        } else {
+                            prevCycleHadFailure = true
+                        }
+                        if (stateStr.isNotBlank()) previousTransportState = stateStr
+                        val status = when {
+                            transportStatus.contains("ERROR", ignoreCase = true) -> CastPlaybackStatus.Error
+                            stateStr.contains("PLAYING", ignoreCase = true) -> CastPlaybackStatus.Playing
+                            stateStr.contains("PAUSED", ignoreCase = true) -> CastPlaybackStatus.Paused
+                            stateStr.contains("TRANSITIONING", ignoreCase = true) -> CastPlaybackStatus.Buffering
+                            stateStr.contains("STOPPED", ignoreCase = true) -> CastPlaybackStatus.Idle
+                            else -> CastPlaybackStatus.Buffering
+                        }
+
+                        if (status == CastPlaybackStatus.Playing && pendingResumeSeekMs > 4_000L) {
+                            val resumeTarget = pendingResumeSeekMs
+                            pendingResumeSeekMs = 0L
+                            try {
+                                seekTo(resumeTarget)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (seekErr: Throwable) {
+                                CastLog.w("DLNA", "deferred resume seek failed", seekErr)
+                            }
+                        }
+                        if (status == CastPlaybackStatus.Playing && pendingInitialNativeSub) {
+                            pendingInitialNativeSub = false
+                            try {
+                                setNativeSubtitlesEnabled(true)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (subErr: Throwable) {
+                                CastLog.w("DLNA", "deferred native subtitle enable failed", subErr)
+                            }
+                        }
+
+                        statusCallback?.invoke(
+                            CastRemoteUpdate(
+                                status = status,
+                                // GetPositionInfo failed this cycle: keep the last known position instead of reporting 0.
+                                positionMs = if (posXml != null) relTimeMs else lastKnownPositionMs,
+                                durationMs = durMs,
+                                ended = ended,
+                                errorMessage = if (status == CastPlaybackStatus.Error) {
+                                    "El TV reportó error reproduciendo el formato DLNA."
+                                } else null,
+                            ),
+                        )
+                    } else {
+                        consecutivePollFailures++
+                        prevCycleHadFailure = true
+                        if (consecutivePollFailures >= 4) {
+                            CastLog.w("DLNA", "Consecutive SOAP poll failures=$consecutivePollFailures; reporting connection lost")
+                            statusCallback?.invoke(
+                                CastRemoteUpdate(
+                                    status = CastPlaybackStatus.Error,
+                                    errorMessage = "Se perdió la conexión DLNA con el televisor.",
+                                ),
+                            )
+                        }
+                    }
+
+                    if (rcUrl != null && tick % 2 == 0) {
+                        val volXml = runCatching {
                             soapAction(
                                 url = rcUrl,
                                 service = NS_RENDERING_CONTROL,
-                                action = "X_GetSubtitle",
-                                innerXml = "<InstanceID>0</InstanceID>",
+                                action = "GetVolume",
+                                innerXml = "<InstanceID>0</InstanceID><Channel>Master</Channel>",
                             )
                         }.getOrElse { err ->
                             if (err is CancellationException) throw err
-                            val msg = err.message.orEmpty()
-                            if (isUnsupportedUpnpAction(msg)) {
-                                CastLog.i("DLNA", "X_GetSubtitle unsupported ($msg); disabling native subtitle toggle")
-                                disableNativeSubtitleToggle()
-                            }
                             null
                         }
-                        val subEnabled = subXml?.let(::parseDlnaCurrentSubtitle)
-                        if (subEnabled != null) {
-                            statusCallback?.invoke(CastRemoteUpdate(subtitleEnabledOnTv = subEnabled))
+                        val vol = volXml?.let(CastProtocolUtils::parseDlnaVolume)
+                        if (vol != null) {
+                            statusCallback?.invoke(CastRemoteUpdate(status = null, volume = vol))
+                        }
+
+                        if (supportsNativeSubtitleToggle) {
+                            val subXml = runCatching {
+                                soapAction(
+                                    url = rcUrl,
+                                    service = NS_RENDERING_CONTROL,
+                                    action = "X_GetSubtitle",
+                                    innerXml = "<InstanceID>0</InstanceID>",
+                                )
+                            }.getOrElse { err ->
+                                if (err is CancellationException) throw err
+                                val msg = err.message.orEmpty()
+                                if (isUnsupportedUpnpAction(msg)) {
+                                    CastLog.i("DLNA", "X_GetSubtitle unsupported ($msg); disabling native subtitle toggle")
+                                    disableNativeSubtitleToggle()
+                                }
+                                null
+                            }
+                            val subEnabled = subXml?.let(::parseDlnaCurrentSubtitle)
+                            if (subEnabled != null) {
+                                statusCallback?.invoke(CastRemoteUpdate(subtitleEnabledOnTv = subEnabled))
+                            }
                         }
                     }
+                } catch (err: Throwable) {
+                    if (err is CancellationException) throw err
+                    // One bad cycle (listener bug, odd TV payload) must not silence the poll for the rest of the session.
+                    CastLog.w("DLNA", "poll cycle failed; continuing", err)
                 }
                 tick++
-                delay(1_500L)
+                delay(pollIntervalMs)
             }
         }
     }
@@ -538,7 +613,7 @@ class DlnaCastClient(
         action: String,
         innerXml: String,
         useLongTimeout: Boolean = false,
-    ): String = withContext(Dispatchers.IO) {
+    ): String {
         validateLanUrl(url)
         val envelope = """
             <?xml version="1.0" encoding="utf-8"?>
@@ -558,14 +633,36 @@ class DlnaCastClient(
             .build()
 
         val client = if (useLongTimeout) longSoapHttp else http
-        client.newCall(req).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                val upnpErr = CastProtocolUtils.parseUpnpFaultMessage(body)
-                error(if (upnpErr != null) "DLNA HTTP ${resp.code} ($action): $upnpErr" else "DLNA HTTP ${resp.code} ($action)")
-            }
-            body
-        }
+        return client.newCall(req).awaitSoapBody(action)
+    }
+
+    /**
+     * Async OkHttp call whose coroutine cancellation cancels the HTTP call itself, so a caller that gives up
+     * (timeout, stop, disconnect) is not held hostage by an unresponsive TV for the full read timeout.
+     */
+    private suspend fun Call.awaitSoapBody(action: String): String = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { runCatching { cancel() } }
+        enqueue(
+            object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = runCatching {
+                        response.use { resp ->
+                            val body = resp.body?.string().orEmpty()
+                            if (!resp.isSuccessful) {
+                                val upnpErr = CastProtocolUtils.parseUpnpFaultMessage(body)
+                                error(if (upnpErr != null) "DLNA HTTP ${resp.code} ($action): $upnpErr" else "DLNA HTTP ${resp.code} ($action)")
+                            }
+                            body
+                        }
+                    }
+                    if (cont.isActive) cont.resumeWith(result)
+                }
+            },
+        )
     }
 
     private fun disableNativeSubtitleToggle() {
@@ -607,6 +704,9 @@ class DlnaCastClient(
     }
 
     companion object {
+        private const val DEFAULT_POLL_INTERVAL_MS = 1_500L
+        /** Time for the TV to leave PAUSED before Seek is sent in the play->seek->pause workaround. */
+        private const val SEEK_WHILE_PAUSED_SETTLE_MS = 400L
         private const val NS_AV_TRANSPORT = "urn:schemas-upnp-org:service:AVTransport:1"
         private const val NS_RENDERING_CONTROL = "urn:schemas-upnp-org:service:RenderingControl:1"
         private val SOAP_MEDIA_TYPE = "text/xml; charset=utf-8".toMediaType()

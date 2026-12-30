@@ -33,7 +33,7 @@ data class EpisodeUiItem(
     val file: SavedFile,
 ) {
     val isWatched: Boolean
-        get() = playbackDurationMs > 0L && playbackPositionMs >= (playbackDurationMs * 0.90f).toLong()
+        get() = file.completedAt > 0L || (playbackDurationMs > 0L && playbackPositionMs >= (playbackDurationMs * 0.90f).toLong())
 }
 
 data class SwarmHealth(
@@ -94,9 +94,10 @@ object LibraryGalleryBuilder {
             } else {
                 null
             }
-            val playable = !entry.controlsBusy() && entry.metadataReady &&
-                (file.index in entry.selected || (!entry.directPlay && file.isVerifiedComplete)) &&
-                (entry.directPlay || !file.uri.isNullOrBlank())
+            // Any video file in a ready entry is directly playable on tap; unselected files are
+            // auto-selected on demand by LibrarySession.runPreparePlay so the user never has to
+            // detour through the raw file-picker screen first.
+            val playable = !entry.controlsBusy() && entry.metadataReady
 
             val parsedEpisodeTitle = MediaTitleParser.extractEpisodeTitle(file.name)
             EpisodeUiItem(

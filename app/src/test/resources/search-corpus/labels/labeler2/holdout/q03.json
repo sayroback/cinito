@@ -1,0 +1,21 @@
+{
+  "queryId": "q03",
+  "labeler": "labeler2",
+  "labels": {
+    "q03-01": {"audioLanguage": "Latino", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q03-02": {"audioLanguage": "Unknown", "season": null, "episode": null, "isCam": true, "isAlive": false, "isSeasonPack": false},
+    "q03-03": {"audioLanguage": "Latino", "season": null, "episode": null, "isCam": true, "isAlive": true, "isSeasonPack": false},
+    "q03-04": {"audioLanguage": "Latino", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q03-05": {"audioLanguage": "Castellano", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q03-06": {"audioLanguage": "SpanishGeneric", "season": null, "episode": null, "isCam": true, "isAlive": true, "isSeasonPack": false},
+    "q03-07": {"audioLanguage": "Latino", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q03-08": {"audioLanguage": "SubtitleOnly", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q03-09": {"audioLanguage": "SubtitleOnly", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q03-10": {"audioLanguage": "Other", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q03-11": {"audioLanguage": "Other", "season": null, "episode": null, "isCam": false, "isAlive": false, "isSeasonPack": false},
+    "q03-12": {"audioLanguage": "Other", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q03-13": {"audioLanguage": "Unknown", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q03-14": {"audioLanguage": "Latino", "season": null, "episode": null, "isCam": true, "isAlive": true, "isSeasonPack": false},
+    "q03-15": {"audioLanguage": "Unknown", "season": null, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": false}
+  }
+}

@@ -1,33 +1,50 @@
 package webtor.app
 
-import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.res.stringResource
+import org.cinito.online.R
 
 @Composable
 fun DeleteDialog(
     title: String,
-    onKeepFiles: () -> Unit,
     onEraseFiles: () -> Unit,
     onDismiss: () -> Unit,
+    freedBytes: Long = 0L,
+    inMyList: Boolean = true,
 ) {
+    val sizeText = formatBytes(freedBytes.coerceAtLeast(0L))
+    val bodyRes = if (inMyList) {
+        R.string.dialog_delete_body
+    } else {
+        R.string.dialog_delete_body_not_in_list
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surface,
-        title = { Text("Remove this download?", style = MaterialTheme.typography.titleLarge) },
+        title = {
+            Text(
+                text = stringResource(R.string.dialog_delete_title, title),
+                style = MaterialTheme.typography.titleLarge,
+            )
+        },
         text = {
-            Text("“${if (title.length > 80) title.take(80) + "…" else title}” leaves the library. Keep its files on the phone, or delete them too.")
+            Text(text = stringResource(bodyRes, sizeText))
         },
         confirmButton = {
-            TextButton(onClick = onEraseFiles) { Text("Delete files", color = MaterialTheme.colorScheme.error) }
+            TextButton(onClick = onEraseFiles) {
+                Text(
+                    text = stringResource(R.string.dialog_delete_confirm),
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
         },
         dismissButton = {
-            Row {
-                TextButton(onClick = onDismiss) { Text("Cancel") }
-                TextButton(onClick = onKeepFiles) { Text("Keep files") }
+            TextButton(onClick = onDismiss) {
+                Text(text = stringResource(R.string.dialog_delete_cancel))
             }
         },
     )
@@ -41,13 +58,27 @@ fun ClearAllDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surface,
-        title = { Text("Delete downloaded files?", style = MaterialTheme.typography.titleLarge) },
-        text = { Text("Removes files Torrent Player saved in Downloads/Webtor. Library rows stay.") },
+        title = {
+            Text(
+                text = stringResource(R.string.dialog_delete_all_title),
+                style = MaterialTheme.typography.titleLarge,
+            )
+        },
+        text = {
+            Text(text = stringResource(R.string.dialog_delete_all_body))
+        },
         confirmButton = {
-            TextButton(onClick = onConfirm) { Text("Delete") }
+            TextButton(onClick = onConfirm) {
+                Text(
+                    text = stringResource(R.string.dialog_delete_confirm),
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(onClick = onDismiss) {
+                Text(text = stringResource(R.string.dialog_delete_cancel))
+            }
         },
     )
 }

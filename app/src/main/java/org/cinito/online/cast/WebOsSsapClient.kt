@@ -1,12 +1,13 @@
 package org.cinito.online.cast
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -37,7 +38,7 @@ interface SsapKeyStore {
 }
 
 class SharedPrefsSsapKeyStore(context: Context) : SsapKeyStore {
-    private val secretStorage = org.cinito.online.search.KeystoreSecretStorage(context.applicationContext)
+    private val secretStorage = org.cinito.online.security.KeystoreSecretStorage(context.applicationContext)
     private val legacyPrefs = context.applicationContext.getSharedPreferences("cinito_webos_ssap", Context.MODE_PRIVATE)
 
     override fun getKey(deviceKey: String): String? {
@@ -65,6 +66,7 @@ class SharedPrefsSsapKeyStore(context: Context) : SsapKeyStore {
 class WebOsSsapClient(
     private val keyStore: SsapKeyStore,
     var onDisconnected: (() -> Unit)? = null,
+    private val allowLoopbackForTest: Boolean = false,
 ) {
     private enum class EndpointAttemptResult {
         Connected,
@@ -95,7 +97,7 @@ class WebOsSsapClient(
         val sslCtx = SSLContext.getInstance("TLS").apply {
             init(null, arrayOf(trustLocalTv), SecureRandom())
         }
-        OkHttpClient.Builder()
+        CastHttpClients.sharedBase.newBuilder()
             .connectTimeout(4, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS)
             .pingInterval(25, TimeUnit.SECONDS)
@@ -109,7 +111,7 @@ class WebOsSsapClient(
         preferredPort: Int = 3000,
         onPairingPrompt: () -> Unit = {},
     ): Boolean = withContext(Dispatchers.IO) {
-        require(NetworkSafety.isPrivateLanHost(host)) {
+        require(allowLoopbackForTest || NetworkSafety.isPrivateLanHost(host)) {
             "Bloqueada conexión LG SSAP fuera de la red local ($host)"
         }
         close()
@@ -204,6 +206,12 @@ class WebOsSsapClient(
                 }
             }
 
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                // The TV sent a close frame: complete the handshake, otherwise onClosed never fires and the
+                // session keeps looking connected while every request waits for its full timeout.
+                webSocket.close(code, reason)
+            }
+
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (connectionGeneration.get() != gen) return
                 val wasConnected = connectedFlag.compareAndSet(true, false)
@@ -219,15 +227,13 @@ class WebOsSsapClient(
         })
         webSocket = ws
 
-        val opened = runCatching { withTimeout(3_500L) { openSignal.await() } }.getOrDefault(false)
+        val opened = withTimeoutOrNull(3_500L) { openSignal.await() } ?: false
         if (!opened) return EndpointAttemptResult.Failed
 
-        val registered = runCatching {
-            withTimeout(2_500L) { regDeferred.await() }
-        }.recoverCatching {
-            val remainingTimeoutMs = if (savedKey != null && !promptNotified) 8_000L else 30_000L
-            withTimeout(remainingTimeoutMs) { regDeferred.await() }
-        }.getOrDefault(false)
+        // Only a client-side timeout moves to the longer second window; caller cancellation must propagate.
+        val registered = withTimeoutOrNull(2_500L) { regDeferred.await() }
+            ?: withTimeoutOrNull(if (savedKey != null && !promptNotified) 8_000L else 30_000L) { regDeferred.await() }
+            ?: false
 
         return when {
             registered -> EndpointAttemptResult.Connected
@@ -246,11 +252,16 @@ class WebOsSsapClient(
             pending.remove(id)
             return null
         }
-        return runCatching {
-            withTimeout(timeoutMs) { deferred.await() }
-        }.also {
+        return try {
+            withTimeoutOrNull(timeoutMs) { deferred.await() }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // Socket dropped or closed while waiting: the TV did not answer.
+            null
+        } finally {
             pending.remove(id)
-        }.getOrNull()
+        }
     }
 
     suspend fun listLaunchPoints(): Set<String> {
@@ -286,10 +297,11 @@ class WebOsSsapClient(
     suspend fun getVolumeAndMute(): Pair<Float?, Boolean?> {
         val env = request("ssap://audio/getVolume") ?: request("ssap://audio/getStatus") ?: return null to null
         val p = env.payload ?: return null to null
-        val volInt = p["volume"]?.jsonPrimitive?.intOrNull
-            ?: p["volumeStatus"]?.jsonObject?.get("volume")?.jsonPrimitive?.intOrNull
-        val muted = p["muted"]?.jsonPrimitive?.booleanOrNull
-            ?: p["volumeStatus"]?.jsonObject?.get("muteStatus")?.jsonPrimitive?.booleanOrNull
+        val volStatus = p["volumeStatus"] as? JsonObject
+        val volInt = (p["volume"] as? JsonPrimitive)?.intOrNull
+            ?: (volStatus?.get("volume") as? JsonPrimitive)?.intOrNull
+        val muted = (p["muted"] as? JsonPrimitive)?.booleanOrNull
+            ?: (volStatus?.get("muteStatus") as? JsonPrimitive)?.booleanOrNull
         return volInt?.let { (it / 100f).coerceIn(0f, 1f) } to muted
     }
 
@@ -331,12 +343,16 @@ class WebOsSsapClient(
                         if (pointerSocket === webSocket) pointerSocket = null
                     }
 
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(code, reason)
+                    }
+
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                         if (pointerSocket === webSocket) pointerSocket = null
                     }
                 },
             )
-            val ok = runCatching { withTimeout(3_000L) { opened.await() } }.getOrDefault(false)
+            val ok = withTimeoutOrNull(3_000L) { opened.await() } ?: false
             if (!ok || !isConnected || connectionGeneration.get() != gen) {
                 runCatching { ptrWs.close(1000, if (ok) "stale" else "failed") }
                 return@withContext false

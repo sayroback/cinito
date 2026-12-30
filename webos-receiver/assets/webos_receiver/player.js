@@ -162,7 +162,8 @@
     if (pollInFlight && (now - pollStartedAt) < 4000) return;
     pollInFlight = true;
     pollStartedAt = now;
-    fetch(serverBase + "/tv/session.json", { cache: "no-store" })
+    var sessionUrl = serverBase + "/tv/session.json" + (lastCmdSeq > 0 ? ("?afterSeq=" + lastCmdSeq) : "");
+    fetch(sessionUrl, { cache: "no-store" })
       .then(function (r) {
         if (!r.ok) {
           handleConnectionFailure();
@@ -299,10 +300,20 @@
       subtitleText.style.fontSize = px + "px";
       var alpha = session.subtitleStyle.backgroundOpacity != null ? session.subtitleStyle.backgroundOpacity : 0.45;
       subtitleText.style.backgroundColor = "rgba(8, 10, 14, " + alpha + ")";
+      var edge = session.subtitleStyle.edgeStyle || "NONE";
+      if (edge === "OUTLINE") {
+        subtitleText.style.textShadow = "-1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000";
+      } else if (edge === "DROP_SHADOW") {
+        subtitleText.style.textShadow = "0 2px 6px rgba(0, 0, 0, 0.9)";
+      } else {
+        subtitleText.style.textShadow = "none";
+      }
     }
 
     if (session.mediaId !== currentMediaId) {
       loadNewMedia(session);
+    } else if (Array.isArray(session.subtitles) && session.subtitles.length > currentSubtitles.length) {
+      appendNewSubtitles(session.subtitles, session.activeSubtitleIndex);
     }
 
     if (session.activeSubtitleIndex !== lastServerSubIndex && Date.now() >= localSubOverrideUntil) {
@@ -392,28 +403,7 @@
 
     var initialSubIdx = session.activeSubtitleIndex != null ? Number(session.activeSubtitleIndex) : null;
     currentSubtitles.forEach(function (sub, i) {
-      if (!sub || !isAllowedSessionUrl(sub.vttUrl)) {
-        managedTrackElements[i] = null;
-        return;
-      }
-      var trackEl = document.createElement("track");
-      trackEl.kind = "subtitles";
-      trackEl.label = sub.name || ("Subtítulo " + (i + 1));
-      trackEl.srclang = sub.language || "und";
-      trackEl.src = sub.vttUrl;
-      trackEl.default = (initialSubIdx !== null && i === initialSubIdx);
-      trackEl.addEventListener("load", function () {
-        if (activeSubIndex === i) {
-          applySubtitleSelection(activeSubIndex);
-        }
-      });
-      trackEl.addEventListener("error", function () {
-        if (activeSubIndex === i) {
-          subStatusLabel.textContent = "Subtítulos: Error al cargar";
-        }
-      });
-      managedTrackElements[i] = trackEl;
-      video.appendChild(trackEl);
+      attachSubtitleTrack(sub, i, initialSubIdx);
     });
 
     if (!isAllowedSessionUrl(session.mediaUrl)) return;
@@ -422,6 +412,40 @@
     applySubtitleSelection(initialSubIdx);
     showHud(true);
     tryPlayVideo();
+  }
+
+  function attachSubtitleTrack(sub, i, initialSubIdx) {
+    if (!sub || !isAllowedSessionUrl(sub.vttUrl)) {
+      managedTrackElements[i] = null;
+      return;
+    }
+    var trackEl = document.createElement("track");
+    trackEl.kind = "subtitles";
+    trackEl.label = sub.name || ("Subtítulo " + (i + 1));
+    trackEl.srclang = sub.language || "und";
+    trackEl.src = sub.vttUrl;
+    trackEl.default = (initialSubIdx !== null && i === initialSubIdx);
+    trackEl.addEventListener("load", function () {
+      if (activeSubIndex === i) {
+        applySubtitleSelection(activeSubIndex);
+      }
+    });
+    trackEl.addEventListener("error", function () {
+      if (activeSubIndex === i) {
+        subStatusLabel.textContent = "Subtítulos: Error al cargar";
+      }
+    });
+    managedTrackElements[i] = trackEl;
+    video.appendChild(trackEl);
+  }
+
+  function appendNewSubtitles(nextSubtitles, activeIdx) {
+    var start = currentSubtitles.length;
+    var activeNum = activeIdx != null ? Number(activeIdx) : null;
+    for (var i = start; i < nextSubtitles.length; i++) {
+      currentSubtitles.push(nextSubtitles[i]);
+      attachSubtitleTrack(nextSubtitles[i], i, activeNum);
+    }
   }
 
   function applySubtitleSelection(index) {
@@ -497,7 +521,6 @@
           video.currentTime = Math.max(0, Math.min(maxTarget, (cmd.positionMs || 0) / 1000));
           pendingSeekMs = null;
           updateProgressUi();
-          postReport(true);
         } else {
           pendingSeekMs = Math.max(0, cmd.positionMs || 0);
         }

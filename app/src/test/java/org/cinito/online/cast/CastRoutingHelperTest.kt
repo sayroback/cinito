@@ -7,11 +7,19 @@ import org.cinito.online.metadata.ContainerProbeResult
 import org.cinito.online.metadata.ProbeByteSource
 import org.cinito.online.metadata.ProbeTrackKind
 import org.cinito.online.metadata.ProbedTrack
+import org.cinito.online.player.CinemaPlayerState
+import org.cinito.online.player.SubtitleSource
+import org.cinito.online.player.SubtitleTrackOption
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import webtor.app.DownloadEntry
+import webtor.app.PlaybackItem
+import webtor.app.SavedFile
 
 class CastRoutingHelperTest {
     @get:Rule
@@ -81,6 +89,37 @@ class CastRoutingHelperTest {
     }
 
     @Test
+    fun extractFileIndexFromStreamUriParsesTorrentFilePath() {
+        assertEquals(
+            4,
+            CastRoutingHelper.extractFileIndexFromStreamUri("http://127.0.0.1:41234/torrent/abcd1234/file/4"),
+        )
+        assertEquals(
+            7,
+            CastRoutingHelper.extractFileIndexFromStreamUri("http://127.0.0.1:41234/torrent/abcd/file/7?token=1"),
+        )
+    }
+
+    @Test
+    fun resolveProbeReturnsNullForUnrecognizedSourceUriWithoutHashPrimaryFallback() {
+        val probe = ContainerProbeResult(
+            containerFormat = "matroska",
+            tracks = listOf(ProbedTrack(ProbeTrackKind.Audio, "eng", "en", "English", "AC3", AudioLanguageTag.Other)),
+        )
+        val hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val map = mapOf(AudioTrackProbeRepository.hashPrimaryKey(hash) to probe)
+
+        assertNull(
+            CastRoutingHelper.resolveProbe(
+                probes = map,
+                entry = null,
+                sourceUri = "content://media/unknown",
+                infoHashHint = hash,
+            ),
+        )
+    }
+
+    @Test
     fun resolveEmbeddedSubtitleLabelsReadsProbedSubtitlesByHashAndFileIndex() = runTest {
         val probe = ContainerProbeResult(
             containerFormat = "matroska",
@@ -113,13 +152,163 @@ class CastRoutingHelperTest {
             contentUri = "content://media/2",
         )
 
-        val labels = CastRoutingHelper.resolveEmbeddedSubtitleLabels(repo, hash.uppercase(), 2, "Movie.2025.mkv")
+        val labels = CastRoutingHelper.resolveEmbeddedSubtitleLabels(repo, hash.uppercase(), 2)
         assertEquals(2, labels.size)
         assertEquals("Español Latino · Latino · SRT", labels[0])
         assertEquals("Inglés · ASS", labels[1])
         assertEquals(
             emptyList<String>(),
-            CastRoutingHelper.resolveEmbeddedSubtitleLabels(repo, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 0, "Other.mkv"),
+            CastRoutingHelper.resolveEmbeddedSubtitleLabels(repo, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 0),
         )
+    }
+
+    @Test
+    fun resolveInitialSubtitleSelectionPreservesActiveCastSubtitleOnSameCastMedia() {
+        val (idx, preserve) = CastRoutingHelper.resolveInitialSubtitleSelection(
+            sameCastMedia = true,
+            castActiveSubtitleIndex = null,
+            samePlayerMedia = true,
+            playerState = CinemaPlayerState(),
+            sidecarSubtitles = emptyList(),
+            localSubtitles = emptyList(),
+            combinedSubtitles = emptyList(),
+        )
+        assertNull(idx)
+        assertTrue(preserve)
+    }
+
+    @Test
+    fun resolveInitialSubtitleSelectionPreservesDisabledSubtitlesFromPhonePlayer() {
+        val sidecar = PlaybackItem("http://127.0.0.1/es.srt", "es.srt")
+        val state = CinemaPlayerState(
+            mediaUri = "http://127.0.0.1/video.mkv",
+            subtitleTracks = listOf(
+                SubtitleTrackOption(
+                    id = "s0",
+                    source = SubtitleSource.TorrentSidecar,
+                    languageCode = "es",
+                    displayLabel = "Español",
+                    formatLabel = "SRT",
+                    isSelected = false,
+                ),
+            ),
+            subtitlesDisabled = true,
+        )
+        val (idx, preserve) = CastRoutingHelper.resolveInitialSubtitleSelection(
+            sameCastMedia = false,
+            castActiveSubtitleIndex = 0,
+            samePlayerMedia = true,
+            playerState = state,
+            sidecarSubtitles = listOf(sidecar),
+            localSubtitles = emptyList(),
+            combinedSubtitles = listOf(sidecar),
+        )
+        assertNull(idx)
+        assertTrue(preserve)
+    }
+
+    @Test
+    fun resolveInitialSubtitleSelectionMapsActiveSidecarLocalAndEmbeddedTracks() {
+        val sidecar = PlaybackItem("http://127.0.0.1/es.srt", "es.srt")
+        val local = PlaybackItem("content://docs/custom.srt", "custom.srt")
+        val combined = listOf(sidecar, local)
+
+        val localActiveState = CinemaPlayerState(
+            mediaUri = "http://127.0.0.1/video.mkv",
+            subtitleTracks = listOf(
+                SubtitleTrackOption(
+                    id = "s0",
+                    source = SubtitleSource.TorrentSidecar,
+                    languageCode = "es",
+                    displayLabel = "Español",
+                    formatLabel = "SRT",
+                    isSelected = false,
+                ),
+                SubtitleTrackOption(
+                    id = "l0",
+                    source = SubtitleSource.LocalFile,
+                    languageCode = "es",
+                    displayLabel = "Custom",
+                    formatLabel = "SRT",
+                    isSelected = true,
+                ),
+            ),
+            subtitlesDisabled = false,
+        )
+        val (localIdx, localPreserve) = CastRoutingHelper.resolveInitialSubtitleSelection(
+            sameCastMedia = false,
+            castActiveSubtitleIndex = null,
+            samePlayerMedia = true,
+            playerState = localActiveState,
+            sidecarSubtitles = listOf(sidecar),
+            localSubtitles = listOf(local),
+            combinedSubtitles = combined,
+        )
+        assertEquals(1, localIdx)
+        assertTrue(localPreserve)
+
+        val embeddedActiveState = CinemaPlayerState(
+            mediaUri = "http://127.0.0.1/video.mkv",
+            subtitleTracks = listOf(
+                SubtitleTrackOption(
+                    id = "e0",
+                    source = SubtitleSource.Embedded,
+                    languageCode = "es",
+                    displayLabel = "MKV Embedded",
+                    formatLabel = "SRT",
+                    isSelected = true,
+                ),
+            ),
+            subtitlesDisabled = false,
+        )
+        val (embIdx, embPreserve) = CastRoutingHelper.resolveInitialSubtitleSelection(
+            sameCastMedia = false,
+            castActiveSubtitleIndex = null,
+            samePlayerMedia = true,
+            playerState = embeddedActiveState,
+            sidecarSubtitles = listOf(sidecar),
+            localSubtitles = emptyList(),
+            combinedSubtitles = listOf(sidecar),
+        )
+        assertNull(embIdx)
+        assertFalse(embPreserve)
+    }
+
+    @Test
+    fun isSourceFileCompleteEnforcesMkvExtractionSafetyInvariant() {
+        val verifiedFile = SavedFile(
+            index = 0,
+            name = "movie.mkv",
+            path = "movie.mkv",
+            length = 1_000L,
+            uri = "content://tree/movie.mkv",
+            verifiedBytes = 1_000L,
+        )
+        val partialFile = verifiedFile.copy(verifiedBytes = 500L)
+        val savedEntry = DownloadEntry(
+            key = "k1",
+            title = "Movie",
+            source = "magnet:?xt=urn:btih:k1",
+            metadata = "",
+            engineId = null,
+            destination = "",
+            files = listOf(verifiedFile),
+            selected = setOf(0),
+            directPlay = false,
+        )
+        val directPlayEntry = savedEntry.copy(directPlay = true)
+
+        assertTrue(CastRoutingHelper.isSourceFileComplete(null, "http://127.0.0.1/x.mkv", null, false))
+        assertTrue(CastRoutingHelper.isSourceFileComplete(directPlayEntry, "file:///sdcard/movie.mkv", partialFile, false))
+        assertTrue(CastRoutingHelper.isSourceFileComplete(savedEntry, "http://127.0.0.1/stream", verifiedFile, false))
+        assertFalse(CastRoutingHelper.isSourceFileComplete(savedEntry, "http://127.0.0.1/stream", partialFile, false))
+        assertFalse(CastRoutingHelper.isSourceFileComplete(directPlayEntry, "content://org.cinito.online.playback/k1/0", verifiedFile, true))
+        assertTrue(CastRoutingHelper.isSourceFileComplete(directPlayEntry, "content://com.android.externalstorage/doc/1", partialFile, false))
+    }
+
+    @Test
+    fun preferredWebOsModeForKeepsModeOnSameDeviceAndResetsOnDifferentDevice() {
+        assertEquals(WebOsCastMode.Dlna, CastRoutingHelper.preferredWebOsModeFor(true, WebOsCastMode.Dlna))
+        assertEquals(WebOsCastMode.Auto, CastRoutingHelper.preferredWebOsModeFor(false, WebOsCastMode.Dlna))
     }
 }

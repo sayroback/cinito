@@ -36,8 +36,8 @@ class DownloadRestoreTest {
         assertFalse(restored.paused)
         assertFalse(restored.controlsBusy())
         assertEquals(saved.source, restored.source)
-        assertEquals("Waiting for peers", restored.stateLabel())
-        assertEquals("Waiting for peers", downloadSummaryLabel(restored))
+        assertEquals("Esperando pares", restored.stateLabel())
+        assertEquals("Esperando pares", downloadSummaryLabel(restored))
         assertTrue(needsDiscoveryStatusRefresh(restored))
         assertFalse(shouldRestoreAtStartup(restored))
     }
@@ -51,9 +51,9 @@ class DownloadRestoreTest {
         assertNull(restored.status)
         assertTrue(needsDiscoveryStatusRefresh(restored))
         val paused = restoredPendingDiscovery(saved, "new-native-id", null, true)
-        assertEquals("Paused", paused.stateLabel())
+        assertEquals("En pausa", paused.stateLabel())
         assertFalse(needsDiscoveryStatusRefresh(paused))
-        assertEquals("Needs attention", restored.copy(error = "Engine unavailable").stateLabel())
+        assertEquals("Requiere atención", restored.copy(error = "Engine unavailable").stateLabel())
     }
 
     @Test fun pendingValidationRejectsMissingSourceButDoesNotRequireDestinations() {

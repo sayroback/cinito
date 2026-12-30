@@ -2,8 +2,13 @@
 <data-extraction-rules>
     <cloud-backup>
         <include domain="sharedpref" path="settings.xml" />
+        <include domain="sharedpref" path="saved_titles.xml" />
+        <include domain="sharedpref" path="pinned_sources.xml" />
     </cloud-backup>
     <device-transfer>
         <include domain="sharedpref" path="settings.xml" />
+        <include domain="sharedpref" path="saved_titles.xml" />
+        <include domain="sharedpref" path="pinned_sources.xml" />
     </device-transfer>
+    <!-- Not listed on purpose: pinned_sources_local.xml, local-video state, hidden/ignored sets, SAF URIs. -->
 </data-extraction-rules>

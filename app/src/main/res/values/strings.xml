@@ -1,4 +1,602 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<!--
+  Textos de la app. Idioma por defecto: español.
+  Glosario cerrado (docs/LIBRARY_REDESIGN.md §3.5):
+    Mi lista (nunca "Guardados") · Historial · Descargas / Descargar · Reproducir ·
+    Continuar ("Reanudar" solo para descargas en pausa) · Buscar fuente ·
+    Quitar (sacar de una lista) · Borrar (archivos). Ningún otro verbo de borrado (ver §3.5).
+  Los porcentajes y unidades usan espacio de no separación ( ): "42 %", "23 min".
+  Los tamaños (%s) llegan ya formateados por el código, p. ej. "2,3 GB".
+-->
+<resources xmlns:tools="http://schemas.android.com/tools" tools:locale="es">
     <string name="app_name">CiniTo</string>
+
+    <!-- ============ library_* · Biblioteca raíz y Ver todo (§3.1, §3.2) ============ -->
+    <string name="library_title">Biblioteca</string>
+    <string name="library_see_all">Ver todo</string>
+    <string name="library_free_space">Libre: %1$s</string>
+    <!-- Ordenar (⇅) en Ver todo -->
+    <string name="library_sort_added">Añadido</string>
+    <string name="library_sort_recent">Reciente</string>
+    <string name="library_sort_az">A-Z</string>
+    <!-- Chips de Mi lista e Historial -->
+    <string name="library_filter_all">Todo</string>
+    <string name="library_filter_movies">Películas</string>
+    <string name="library_filter_series">Series</string>
+    <string name="library_filter_anime">Anime</string>
+    <!-- Badges y filtro de origen en Mi lista (Catálogo vs Torrent) -->
+    <string name="library_badge_catalog">Catálogo</string>
+    <string name="library_badge_torrent">Torrent</string>
+    <string name="library_filter_origin_all">Todo</string>
+    <string name="library_filter_origin_catalog">Catálogo</string>
+    <string name="library_filter_origin_torrent">Torrents</string>
+    <!-- Chips de Descargas -->
+    <string name="library_filter_active">Activas</string>
+    <string name="library_filter_ready">Listas</string>
+    <string name="library_filter_errors">Con errores</string>
+    <!-- Subtítulo de Historial, bajo la barra y antes de los chips. %1$d = límite (100). -->
+    <string name="library_history_subtitle">Se guarda lo que veas más de 1 min · últimos %1$d</string>
+    <!-- Estados vacíos -->
+    <string name="library_empty_root">Lo que veas más de 1 min aparecerá aquí</string>
+    <string name="library_empty_root_action">Descubrir</string>
+    <string name="library_empty_my_list">Guarda películas y series para verlas después</string>
+    <string name="library_empty_history">Lo que veas más de 1 min aparecerá aquí</string>
+    <string name="library_empty_downloads">Descarga algo para verlo sin conexión</string>
+    <string name="library_empty_explore_action">Explorar</string>
+    <!-- Banner de migración (una sola vez) -->
+    <string name="library_migration_banner">Lo que ya habías visto ahora está en Historial</string>
+    <string name="library_migration_banner_dismiss">Entendido</string>
+    <!-- Línea contextual de tarjeta -->
+    <string name="library_type_movie">Película</string>
+    <string name="library_type_series">Serie</string>
+    <!-- %1$s = año -->
+    <string name="library_card_movie_year">%1$s · Película</string>
+    <!-- %1$d = episodios vistos, %2$d = total -->
+    <string name="library_card_series_progress">Serie · %1$d/%2$d vistos</string>
+    <!-- %1$s = library_season_episode, %2$s = library_remaining_minutes -->
+    <string name="library_card_episode_remaining">%1$s · %2$s</string>
+    <!-- Up Next en Seguir viendo. %1$s = library_season_episode -->
+    <string name="library_card_up_next">%1$s · Siguiente</string>
+    <!-- Formato corto de episodio, común a todas las pantallas: "T2 E5" -->
+    <string name="library_season_episode">T%1$d E%2$d</string>
+    <!-- Visual: "quedan 23 min". Compartido por tarjetas y Detalle. -->
+    <plurals name="library_remaining_minutes">
+        <item quantity="one">queda %d min</item>
+        <item quantity="many">quedan %d min</item>
+        <item quantity="other">quedan %d min</item>
+    </plurals>
+    <!-- Descargas › Ver todo -->
+    <string name="library_download_progress">Descargando %1$d %%</string>
+    <string name="library_download_pause">Pausar</string>
+    <string name="library_download_resume">Reanudar</string>
+    <string name="library_download_error_files_deleted">Se borraron los archivos descargados.</string>
+    <string name="library_download_error_delete_failed">No se pudieron borrar algunos archivos. Revisa el acceso a la carpeta o bórralos desde tu gestor de archivos.</string>
+
+    <!-- ============ library_row_* · Cabeceras de fila de la raíz y títulos de Ver todo ============ -->
+    <string name="library_row_continue_watching">Seguir viendo</string>
+    <string name="library_row_my_list">Mi lista</string>
+    <string name="library_row_history">Historial</string>
+    <string name="library_row_downloads">Descargas</string>
+
+    <!-- ============ library_menu_* · Menú ⋮ de tarjeta (bottom sheet, §3.2) ============ -->
+    <string name="library_menu_remove_continue_watching">Quitar de Seguir viendo</string>
+    <string name="library_menu_add_my_list">Agregar a Mi lista</string>
+    <string name="library_menu_remove_my_list">Quitar de Mi lista</string>
+    <string name="library_menu_mark_watched">Marcar como visto</string>
+    <string name="library_menu_mark_unwatched">Marcar como no visto</string>
+    <string name="library_menu_details">Ver detalles</string>
+    <!-- Destructivas: al final y separadas -->
+    <string name="library_menu_remove_history">Quitar del historial</string>
+    <string name="library_menu_delete_download">Borrar descarga</string>
+
+    <!-- ============ snackbar_* · Snackbars y mensajes de LibrarySession (§3.5) ============ -->
+    <string name="snackbar_action_undo">Deshacer</string>
+    <string name="snackbar_action_view">Ver</string>
+    <string name="snackbar_removed_my_list">Quitado de Mi lista</string>
+    <string name="snackbar_removed_my_list_kept_download">Quitado de Mi lista. Sigue en Descargas</string>
+    <!-- Usar SnackbarDuration.Long -->
+    <string name="snackbar_removed_history">Quitado del historial</string>
+    <string name="snackbar_download_started">Descarga iniciada</string>
+    <!-- %1$s = tamaño liberado, p. ej. "2,3 GB" -->
+    <string name="snackbar_download_deleted">Descarga borrada · %1$s liberados</string>
+    <!-- Sustituyen los mensajes en inglés de LibrarySession.kt:392,433,602,645,1645,2151 -->
+    <string name="snackbar_cache_cleared">%1$s liberados. Se conservan los datos de la reproducción en curso.</string>
+    <!-- %1$s = título -->
+    <string name="snackbar_idle_playback_stopped">Se detuvo la reproducción inactiva: %1$s</string>
+    <string name="snackbar_download_folder_updated">Carpeta de descargas actualizada</string>
+    <string name="snackbar_file_linked">Archivo vinculado. Reanuda para verificar los datos guardados antes de descargar.</string>
+    <plurals name="snackbar_remove_failed">
+        <item quantity="one">No se pudo quitar %d elemento</item>
+        <item quantity="many">No se pudieron quitar %d elementos</item>
+        <item quantity="other">No se pudieron quitar %d elementos</item>
+    </plurals>
+    <plurals name="snackbar_delete_failed">
+        <item quantity="one">No se pudo borrar %d elemento</item>
+        <item quantity="many">No se pudieron borrar %d elementos</item>
+        <item quantity="other">No se pudieron borrar %d elementos</item>
+    </plurals>
+    <string name="snackbar_downloads_deleted">Se borraron los archivos descargados</string>
+
+    <!-- ============ dialog_delete_* · DeleteDialog.kt (§3.5) ============ -->
+    <string name="dialog_delete_title">¿Borrar «%1$s»?</string>
+    <!-- %1$s = tamaño liberado. Variante cuando el título está en Mi lista. -->
+    <string name="dialog_delete_body">Se liberarán %1$s. Seguirá en Mi lista.</string>
+    <!-- Variante cuando el título no está en Mi lista. -->
+    <string name="dialog_delete_body_not_in_list">Se liberarán %1$s.</string>
+    <string name="dialog_delete_confirm">Borrar</string>
+    <string name="dialog_delete_cancel">Cancelar</string>
+    <!-- ClearAllDialog -->
+    <string name="dialog_delete_all_title">¿Borrar todas las descargas?</string>
+    <string name="dialog_delete_all_body">Se borrarán los archivos descargados en el teléfono. Mi lista e Historial no cambian. Lo que se esté reproduciendo o transmitiendo no se borra.</string>
+
+    <!-- ============ detail_* · MediaDetailsScreen y CatalogDetailsScreen (§3.3, §6.2) ============ -->
+    <string name="detail_play">Reproducir</string>
+    <string name="detail_continue">Continuar</string>
+    <!-- %1$s = library_season_episode -->
+    <string name="detail_continue_episode">Continuar %1$s</string>
+    <string name="detail_continue_on_tv">Continuar en TV</string>
+    <!-- %1$s = library_season_episode -->
+    <string name="detail_continue_on_tv_episode">Continuar en TV · %1$s</string>
+    <string name="detail_find_source">Buscar versión</string>
+    <string name="detail_auto_selection">Selección automática</string>
+    <string name="detail_my_list">Mi lista</string>
+    <string name="detail_from_start">Desde el inicio</string>
+    <string name="detail_choose_files">Elegir archivos</string>
+    <!-- Línea de estado de una fila -->
+    <string name="detail_status_downloading">Descargando %1$d %%</string>
+    <string name="detail_status_in_library">En tu biblioteca</string>
+    <!-- %1$s = library_season_episode -->
+    <string name="detail_status_in_library_episode">En tu biblioteca · %1$s</string>
+    <string name="detail_episodes">Episodios</string>
+    <!-- Marca textual del episodio siguiente (no solo color) -->
+    <string name="detail_episode_next">Siguiente</string>
+    <string name="detail_file_quality">Archivo y calidad</string>
+    <string name="detail_sources">Fuentes</string>
+    <string name="detail_pause">Pausar</string>
+    <string name="detail_resume">Reanudar</string>
+    <string name="detail_files">Archivos</string>
+    <string name="detail_delete_download">Borrar descarga</string>
+
+    <!-- ============ release_* · TorrentReleaseCard (§3.4, §6.3) ============ -->
+    <string name="release_play">Reproducir</string>
+    <string name="release_download">Descargar</string>
+    <string name="release_choose_files">Elegir archivos</string>
+    <string name="release_test">Probar</string>
+    <string name="release_retry">Reintentar</string>
+    <string name="release_badge_adult">+18</string>
+    <string name="release_badge_in_my_list">En Mi lista</string>
+    <string name="release_badge_in_downloads">Descargado</string>
+    <!-- Fila B: "◐ 12 sin flujo"; el glifo lo pone la UI -->
+    <string name="release_swarm_stalled">%1$d sin flujo</string>
+
+    <!-- ============ prepare_* · QuickStreamSheet, PrepareScreen (§3.4, §6.3) ============ -->
+    <string name="prepare_play">Reproducir</string>
+    <string name="prepare_download_to_phone">Descargar en el teléfono</string>
+    <!-- %1$s = tamaño, p. ej. "Descargar 4,2 GB" -->
+    <string name="prepare_download_size">Descargar %1$s</string>
+    <string name="prepare_try_another_source">Probar otra fuente</string>
+    <string name="prepare_choose_files">Elegir archivos</string>
+    <string name="prepare_searching_sources">Buscando fuentes…</string>
+    <string name="prepare_free_space">Libre: %1$s</string>
+    <!-- Glosario único de enjambre: "↑42 fuentes · 3 conectadas" (la UI une con " · ") -->
+    <plurals name="prepare_swarm_sources">
+        <item quantity="one">↑%d fuente</item>
+        <item quantity="many">↑%d fuentes</item>
+        <item quantity="other">↑%d fuentes</item>
+    </plurals>
+    <plurals name="prepare_swarm_connected">
+        <item quantity="one">%d conectada</item>
+        <item quantity="many">%d conectadas</item>
+        <item quantity="other">%d conectadas</item>
+    </plurals>
+
+    <!-- ============ player_* · CinemaPlayerHud (§6.4) ============ -->
+    <string name="player_audio">Audio</string>
+    <string name="player_subtitles">Subtítulos</string>
+    <string name="player_episodes">Episodios</string>
+    <string name="player_skip_intro">Omitir intro</string>
+    <!-- Menú ⋮ del HUD. "Descargar" cambia a "Descargando 42 %" o "En Descargas" (con ✓). -->
+    <string name="player_menu_download">Descargar</string>
+    <string name="player_menu_downloading">Descargando %1$d %%</string>
+    <string name="player_menu_in_downloads">En Descargas</string>
+    <!-- Solo en vertical -->
+    <string name="player_menu_pip">Pantalla en pantalla</string>
+    <string name="player_menu_speed">Velocidad</string>
+    <string name="player_menu_screen">Pantalla</string>
+    <string name="player_menu_lock">Bloquear</string>
+
+    <!-- ============ cast_* · CastRemoteOverlay y mini barra (§6.4) ============ -->
+    <string name="cast_menu_download">Descargar</string>
+    <string name="cast_menu_downloading">Descargando %1$d %%</string>
+    <string name="cast_menu_in_downloads">En Descargas</string>
+    <string name="cast_watch_on_phone">Ver en teléfono</string>
+    <string name="cast_stop">Detener video</string>
+    <string name="cast_disconnect">Desconectar TV</string>
+    <!-- Mini barra: "12:34 / 45:00" -->
+    <string name="cast_position">%1$s / %2$s</string>
+    <!-- Control remoto (refactor de componentes): pantalla, panel, dock, Control TV -->
+    <string name="cast_remote_minimize">Minimizar control remoto</string>
+    <string name="cast_remote_change_tv">Cambiar TV o modo</string>
+    <string name="cast_remote_idle_title">TV lista para recibir contenido</string>
+    <string name="cast_remote_idle_body">Vuelve atrás o explora el catálogo: cualquier película, capítulo o enlace que elijas se enviará directo a %1$s.</string>
+    <string name="cast_remote_pairing">Acepta «CiniTo» en la pantalla de tu TV LG (%1$s)</string>
+    <string name="cast_status_connecting">Conectando con %1$s…</string>
+    <string name="cast_status_buffering">Cargando en el televisor…</string>
+    <string name="cast_status_playing">%1$s · Reproduciendo</string>
+    <string name="cast_status_paused">%1$s · En pausa</string>
+    <string name="cast_status_error">Error en el televisor</string>
+    <string name="cast_retry">Reintentar</string>
+    <string name="cast_try_mode">Probar %1$s</string>
+    <string name="cast_chip_audio_tv">Audio TV</string>
+    <string name="cast_chip_audio_value">Audio: %1$s</string>
+    <string name="cast_chip_subs_value">Sub: %1$s</string>
+    <string name="cast_chip_subs_tv_on">Subs TV: ON</string>
+    <string name="cast_chip_subs_tv_off">Subs TV: OFF</string>
+    <string name="cast_chip_subs_off">Subs: Apagados</string>
+    <string name="cast_chip_episodes">Episodios (%1$d/%2$d)</string>
+    <string name="cast_chip_control">Control</string>
+    <string name="cast_dpad_title">Control TV</string>
+    <string name="cast_dpad_hint">Navega los menús nativos del televisor. Útil en DLNA para abrir opciones de audio o imagen.</string>
+    <string name="cast_dpad_up">Arriba</string>
+    <string name="cast_dpad_down">Abajo</string>
+    <string name="cast_dpad_left">Izquierda</string>
+    <string name="cast_dpad_right">Derecha</string>
+    <string name="cast_dpad_ok">Aceptar</string>
+    <string name="cast_dpad_back">Atrás</string>
+    <string name="cast_dpad_info">Info</string>
+    <string name="cast_dpad_home">Inicio</string>
+    <string name="cast_prev_episode">Episodio anterior</string>
+    <string name="cast_next_episode">Siguiente episodio</string>
+    <string name="cast_seek_back">Retroceder 10 segundos</string>
+    <string name="cast_seek_forward">Adelantar 10 segundos</string>
+    <string name="cast_pause">Pausar</string>
+    <string name="cast_play">Reproducir</string>
+    <string name="cast_mute">Silenciar</string>
+    <string name="cast_unmute">Activar sonido</string>
+    <string name="cast_volume_down">Bajar volumen</string>
+    <string name="cast_volume_up">Subir volumen</string>
+    <string name="cast_volume_label">Volumen del televisor</string>
+    <string name="cast_volume_state">%1$d por ciento</string>
+    <string name="cast_timeline_label">Posición de reproducción</string>
+    <!-- Barra de progreso (local y cast): precisión, saltos a tiempo y acciones de accesibilidad -->
+    <string name="timeline_label">Línea de tiempo del video</string>
+    <string name="timeline_state">%1$s de %2$s</string>
+    <string name="timeline_precision_fine">Precisión 1/4</string>
+    <string name="timeline_precision_precise">Precisión 1/16</string>
+    <string name="timeline_precision_hint">Desliza arriba para afinar</string>
+    <string name="timeline_jump_click">Ir a un tiempo exacto</string>
+    <string name="timeline_jump_title">Ir a un tiempo</string>
+    <string name="timeline_jump_hint">Minutos (85), M:SS (1:25) o H:MM:SS (1:25:00)</string>
+    <string name="timeline_jump_error_format">Formato no válido</string>
+    <string name="timeline_jump_error_range">Supera la duración del video</string>
+    <string name="timeline_jump_confirm">Ir</string>
+    <string name="timeline_jump_cancel">Cancelar</string>
+    <string name="timeline_action_back_minute">Retroceder 1 minuto</string>
+    <string name="timeline_action_forward_minute">Avanzar 1 minuto</string>
+    <string name="timeline_action_back_ten">Retroceder 10 minutos</string>
+    <string name="timeline_action_forward_ten">Avanzar 10 minutos</string>
+    <!-- Hojas de control remoto (CastRemoteSheets.kt): audio, subtítulos, episodios -->
+    <string name="cast_sheet_title_audio">Pistas de audio en TV</string>
+    <string name="cast_sheet_title_subtitles">Subtítulos en TV</string>
+    <string name="cast_sheet_title_episodes">Episodios / Lista en TV</string>
+    <string name="cast_sheet_audio_empty">No se detectaron metadatos de múltiples pistas de audio en el contenedor actual.</string>
+    <string name="cast_sheet_audio_track">Pista %1$d · %2$s</string>
+    <string name="cast_sheet_audio_not_supported">Este reproductor/navegador no permite cambiar pistas de audio remotamente.</string>
+    <string name="cast_sheet_audio_dlna_hint">En modo DLNA cambia el audio desde el menú de tu TV (usa el control direccional).</string>
+    <string name="cast_sheet_open_tv_control">Abrir Control TV</string>
+    <string name="cast_sheet_use_tv_app">Usar App CiniTo TV</string>
+    <string name="cast_sheet_use_webos_browser">Usar Navegador webOS</string>
+    <string name="cast_sheet_load_subtitle_file">Cargar archivo (.srt / .vtt / .ass)</string>
+    <string name="cast_sheet_external_tracks">Pistas externas / extraídas</string>
+    <string name="cast_sheet_subtitles_off">Apagados (sin subtítulos)</string>
+    <string name="cast_sheet_origin_embedded_mkv">Embebido MKV</string>
+    <string name="cast_sheet_origin_local_file">Archivo local</string>
+    <string name="cast_sheet_origin_native_tv">Nativo TV</string>
+    <string name="cast_sheet_subtitle_size">Tamaño en TV: %1$d pt</string>
+    <string name="cast_sheet_font_smaller">Más pequeño</string>
+    <string name="cast_sheet_font_larger">Más grande</string>
+    <string name="cast_sheet_embedded_streaming_mkv">Este MKV está en streaming con %1$d pistas embebidas (%2$s) que no se pueden extraer hasta completar la descarga.</string>
+    <string name="cast_sheet_embedded_not_external">Este video incluye %1$d pistas embebidas (%2$s) que no están disponibles como pistas externas aquí. Puedes cargar un archivo .srt/.vtt/.ass arriba.</string>
+    <string name="cast_sheet_switch_to_dlna">Cambiar a DLNA Hardware</string>
+    <string name="cast_sheet_no_external_subtitles">Este video no incluye archivos de subtítulos externos (.srt / .vtt) en el torrent.</string>
+    <string name="cast_sheet_dlna_subs_title">Subtítulos en el televisor (DLNA)</string>
+    <string name="cast_sheet_dlna_subs_on">Encendidos en el reproductor del TV</string>
+    <string name="cast_sheet_dlna_subs_off">Apagados en el reproductor del TV</string>
+    <string name="cast_sheet_dlna_subs_unknown">Controla los subtítulos nativos en tu TV</string>
+    <string name="cast_sheet_embedded_count">%1$d pistas embebidas en el archivo</string>
+    <string name="cast_sheet_embedded_more">(+%1$d)</string>
+    <string name="cast_sheet_open_tv_menu_for_track">Abrir menú TV para cambiar pista</string>
+    <!-- Hoja de dispositivos Cast, barra superior y mini barra -->
+    <string name="cast_connected_to">Conectado a %1$s</string>
+    <string name="cast_connect_to_tv">Conectar a TV</string>
+    <string name="cast_sheet_header_casting">Transmitiendo en TV</string>
+    <string name="cast_sheet_header_standby">TV conectada · En espera</string>
+    <string name="cast_sheet_header_connect">Conectar con TV / LG webOS</string>
+    <string name="cast_sheet_ip_button">IP</string>
+    <string name="cast_sheet_refresh">Volver a buscar</string>
+    <string name="cast_sheet_manual_ip_hint">Conectar directo por IP local (útil si el router bloquea SSDP)</string>
+    <string name="cast_sheet_manual_ip_connect">Conectar</string>
+    <string name="cast_sheet_standby_subtitle">%1$s · Tu celular actúa como control remoto</string>
+    <string name="cast_sheet_standby_hint">Toca «Reproducir» en cualquier película o serie para verla en esta pantalla.</string>
+    <string name="cast_webos_mode_hint_app">Modo webOS (App CiniTo TV detectada en Modo Desarrollador)</string>
+    <string name="cast_webos_mode_hint_stock">Modo de envío en LG webOS (TV stock sin root)</string>
+    <string name="cast_webos_dlna_discovering">Buscando servicios DLNA Hardware de esta TV…</string>
+    <string name="cast_webos_dlna_missing">DLNA Hardware aún no detectado por SSDP en esta TV (toca «Volver a buscar» arriba si lo necesitas).</string>
+    <string name="cast_sheet_audio_label">Pista de audio en TV</string>
+    <string name="cast_sheet_embedded_dlna_hint">%1$d pistas embebidas en el archivo · Cambia la pista desde el menú del TV.</string>
+    <string name="cast_sheet_subtitles_off_short">Sin subs</string>
+    <string name="cast_sheet_embedded_streaming_short">%1$d subtítulos embebidos en el MKV (en streaming; no extraíbles hasta completar la descarga).</string>
+    <string name="cast_sheet_open_full_remote">Abrir control remoto completo</string>
+    <string name="cast_sheet_discovering">Buscando televisores en tu Wi-Fi…</string>
+    <string name="cast_sheet_no_devices">No se detectaron televisores todavía</string>
+    <string name="cast_sheet_no_devices_hint">Compatibles: LG webOS (SSAP + App TV + DLNA + Navegador), Chromecast, Google TV, Samsung Smart TV y DLNA. Si tu router separa redes, usa el botón «IP» arriba.</string>
+    <string name="cast_proto_webos_dlna">LG webOS (SSAP + DLNA)</string>
+    <string name="cast_proto_webos">LG webOS (SSAP)</string>
+    <string name="cast_proto_google_cast">Chromecast / Google TV</string>
+    <string name="cast_proto_vendor_dlna">%1$s · DLNA</string>
+    <string name="cast_proto_generic_dlna">DLNA / Smart TV</string>
+    <string name="cast_device_active">Activa</string>
+    <string name="cast_external_fallback">Enviar a app Cast externa (VLC / Web Video Caster)</string>
+    <string name="cast_mini_connecting">Estableciendo conexión con %1$s…</string>
+    <string name="cast_mini_standby">Modo TV activo · Toca cualquier video para enviar</string>
+    <string name="cast_mini_progress_percent">%1$d por ciento</string>
+
+    <!-- ============ a11y_* · contentDescription, stateDescription, labels (§3.6) ============ -->
+    <string name="a11y_back">Atrás</string>
+    <string name="a11y_more_options">Más opciones</string>
+    <string name="a11y_search">Buscar</string>
+    <string name="a11y_sort">Ordenar</string>
+    <string name="a11y_see_all">Ver todo</string>
+    <string name="a11y_add_torrent">Agregar magnet o archivo</string>
+    <string name="a11y_downloads">Descargas</string>
+    <plurals name="a11y_downloads_badge">
+        <item quantity="one">Descargas, %d activa o con error</item>
+        <item quantity="many">Descargas, %d activas o con error</item>
+        <item quantity="other">Descargas, %d activas o con error</item>
+    </plurals>
+    <!-- Cabecera de fila: "Mi lista, 12 títulos". Args: (count, nombre, count). -->
+    <plurals name="a11y_row_title_count">
+        <item quantity="one">%1$s, %2$d título</item>
+        <item quantity="many">%1$s, %2$d títulos</item>
+        <item quantity="other">%1$s, %2$d títulos</item>
+    </plurals>
+    <!-- stateDescription de tarjetas y barras de progreso. %2$s = a11y_remaining_minutes -->
+    <string name="a11y_state_watched_progress">Visto al %1$d %%, %2$s</string>
+    <string name="a11y_state_watched">Visto</string>
+    <string name="a11y_state_downloaded">Descargado, disponible sin conexión</string>
+    <string name="a11y_state_downloading">Descargando, %1$d %%</string>
+    <string name="a11y_state_paused">Descarga en pausa, %1$d %%</string>
+    <string name="a11y_state_paused_plain">Descarga en pausa</string>
+    <string name="a11y_state_error">Error en la descarga</string>
+    <plurals name="a11y_remaining_minutes">
+        <item quantity="one">queda %d minuto</item>
+        <item quantity="many">quedan %d minutos</item>
+        <item quantity="other">quedan %d minutos</item>
+    </plurals>
+    <string name="a11y_season_episode">temporada %1$d episodio %2$d</string>
+    <!-- Seguir viendo. %1$s = título, %2$s = a11y_season_episode, %3$s = a11y_remaining_minutes -->
+    <string name="a11y_continue_card_episode">Continuar %1$s, %2$s, %3$s</string>
+    <!-- %1$s = título, %2$s = a11y_remaining_minutes -->
+    <string name="a11y_continue_card_movie">Continuar %1$s, %2$s</string>
+    <string name="a11y_continue_click_label">Continuar</string>
+    <!-- Toggle Mi lista: toggleable(role = Role.Switch) -->
+    <string name="a11y_my_list_toggle">Mi lista</string>
+    <string name="a11y_my_list_added">Añadido</string>
+    <string name="a11y_my_list_not_added">No añadido</string>
+    <!-- onClickLabel de "Buscar fuente". %1$s = título -->
+    <string name="a11y_find_sources_for">Buscar versión de %1$s</string>
+    <string name="a11y_release_audio">Pistas de audio</string>
+    <string name="a11y_download_pause">Pausar descarga</string>
+    <string name="a11y_download_resume">Reanudar descarga</string>
+    <!-- Biblioteca v2 (LIBRARY_FLOW_V2 §5-§8): botones que nombran su objeto. %1$s = título -->
+    <string name="a11y_more_options_for">Más opciones de %1$s</string>
+    <string name="a11y_download_pause_for">Pausar descarga de %1$s</string>
+    <string name="a11y_download_resume_for">Reanudar descarga de %1$s</string>
+
+    <!-- ============ library_phone_* · estante «En este teléfono», escaneo de carpeta (§5, §6) ============ -->
+    <string name="library_row_on_phone">En este teléfono</string>
+    <plurals name="library_new_chip">
+        <item quantity="one">+%d nuevo</item>
+        <item quantity="many">+%d nuevos</item>
+        <item quantity="other">+%d nuevos</item>
+    </plurals>
+    <string name="library_new_chip_click">Ver los videos nuevos</string>
+    <string name="library_scan_inline">Buscando videos en tu carpeta… %1$d</string>
+    <plurals name="library_scan_found">
+        <item quantity="one">%d video encontrado en tu carpeta</item>
+        <item quantity="many">%d videos encontrados en tu carpeta</item>
+        <item quantity="other">%d videos encontrados en tu carpeta</item>
+    </plurals>
+    <string name="library_scan_found_none">No encontramos videos en tu carpeta por ahora</string>
+    <string name="library_scan_close">Entendido</string>
+    <string name="library_scan_menu">Buscar videos nuevos</string>
+    <string name="library_unconfirmed_dismiss">Descartar aviso</string>
+    <string name="library_connect_folder">Conectar carpeta</string>
+    <string name="library_choose_folder">Elegir carpeta</string>
+    <string name="library_not_now">Ahora no</string>
+    <string name="library_folder_cta_text">¿Ya tienes videos en el teléfono?</string>
+    <string name="library_folder_explainer_title">Conectar carpeta</string>
+    <string name="library_folder_explainer_body">Aquí guarda CiniTo tus descargas y reconoce tus videos. No mueve tus archivos y solo borra uno si tú lo pides.</string>
+    <string name="library_folder_lost">Perdimos el acceso a tu carpeta. Tus videos siguen en la biblioteca.</string>
+    <string name="library_volume_ack">Elegiste todo el almacenamiento: la búsqueda puede incluir cámara y mensajería.</string>
+    <string name="library_volume_ack_action">Permitir búsqueda</string>
+    <string name="library_unavailable_missing">No disponible · falta el archivo</string>
+    <string name="library_unavailable_no_access">No disponible · sin acceso a la carpeta</string>
+    <string name="library_empty_on_phone">Los videos descargados o de tu carpeta aparecerán aquí</string>
+    <string name="library_hidden_locals">Videos quitados (%1$d)</string>
+    <string name="library_hidden_restore">Restaurar</string>
+    <string name="library_hidden_restore_for">Restaurar %1$s</string>
+    <string name="library_card_cast_click">Reproducir en %1$s</string>
+    <string name="library_card_options_click">Ver opciones</string>
+    <string name="library_phone_settings_hint">El archivo sigue en tu teléfono</string>
+    <string name="library_find_data_searching">Buscando datos…</string>
+    <string name="library_find_data_done">Datos encontrados</string>
+    <string name="library_find_data_none">No se encontraron datos para este video</string>
+    <string name="library_find_data_disabled">La búsqueda de datos está desactivada en Ajustes</string>
+    <!-- ============ Biblioteca v2 · Fijar versión, Descargar, reproductor (§3, §6, §8) ============ -->
+    <string name="release_pin">Fijar versión</string>
+    <string name="release_pin_remove">Quitar versión fijada</string>
+    <string name="release_pin_dead_action">Buscar otra</string>
+    <string name="release_pin_state_pinned">Versión fijada</string>
+    <string name="release_pin_state_none">Sin fijar</string>
+    <string name="release_downloaded">Descargado</string>
+    <string name="release_downloading">Descargando</string>
+    <string name="release_probe_audio">Revisar audio</string>
+    <string name="release_probing_audio">Revisando audio…</string>
+    <string name="release_play_on_tv">Reproducir en TV</string>
+    <string name="release_verified_speed">Verificada · %1$s</string>
+    <string name="release_seeders_a11y">%1$s, %2$d semillas</string>
+    <string name="release_probing_a11y">Probando, %1$d semillas</string>
+    <string name="release_dead_a11y">Sin respuesta, %1$d semillas</string>
+    <string name="release_badge_pinned">Versión fijada</string>
+    <string name="snackbar_download_started_in_list">Descarga iniciada · en Mi lista</string>
+    <string name="snackbar_download_preparing">Preparando descarga…</string>
+    <string name="snackbar_pin_first_use">No descarga nada · queda en Mi lista</string>
+    <string name="detail_pin_dead_hint">Esta versión ya no responde</string>
+    <string name="detail_searching_version">Buscando versión (%1$d/%2$d)…</string>
+    <string name="badge_my_list">En Mi lista</string>
+    <string name="badge_downloaded">Descargado</string>
+    <string name="badge_pinned">Versión fijada</string>
+    <string name="detail_play_pinned_hint">Se reproduce por internet con la versión fijada</string>
+    <!-- ============ Streaming-First & Guardar torrent (0 GB) ============ -->
+    <string name="release_save_torrent">Guardar</string>
+    <string name="release_saved_torrent">Guardado</string>
+    <string name="release_download_offline">Descargar sin conexión</string>
+    <string name="release_badge_saved_torrent">Guardado · 0 GB</string>
+    <string name="add_sheet_stream_now">Ver ahora (en vivo)</string>
+    <string name="add_sheet_save_torrent">Guardar torrent (0 GB)</string>
+    <string name="add_sheet_download_offline">Descargar sin conexión</string>
+    <string name="player_menu_save_torrent">Guardar torrent (0 GB)</string>
+    <string name="player_menu_saved_torrent">Torrent guardado ✓</string>
+    <string name="cast_menu_save_torrent">Guardar torrent (0 GB)</string>
+    <string name="cast_menu_saved_torrent">Torrent guardado ✓</string>
+    <string name="detail_save_torrent">Guardar torrent</string>
+    <string name="detail_saved_torrent">Torrent guardado</string>
+    <string name="detail_remove_saved_torrent">Quitar torrent guardado</string>
+    <string name="detail_download_offline">Descargar sin conexión</string>
+    <string name="detail_streaming_zero_gb">En vivo · 0 GB en teléfono</string>
+    <string name="detail_saved_torrent_status">Torrent guardado · 0 GB</string>
+    <string name="snackbar_torrent_saved">Torrent guardado para ver en vivo · 0 GB</string>
+    <string name="snackbar_torrent_removed">Torrent quitado de Mi lista</string>
+    <string name="library_menu_offline_downloads">Descargas sin conexión</string>
+
+    <!-- ============ Conexiones activas (P2P) ============ -->
+    <string name="library_active_connections_title">Conexiones activas</string>
+    <string name="library_active_connections_stop_all">Detener todas</string>
+    <string name="library_active_connections_summary">%1$d activas · ↓ %2$s · ↑ %3$s · %4$d peers</string>
+    <string name="library_active_connections_origin_live">En vivo · 0 GB</string>
+    <string name="library_active_connections_origin_offline">Sin conexión</string>
+    <string name="library_active_connections_origin_preparing">Preparando</string>
+    <string name="library_active_connections_state_connected">Conectado</string>
+    <string name="library_active_connections_state_connecting">Conectando</string>
+    <string name="library_active_connections_state_paused">En pausa</string>
+    <string name="library_active_connections_state_error">Error</string>
+    <string name="library_active_connections_in_use_cast">En TV</string>
+    <string name="library_active_connections_in_use_player">En reproductor</string>
+    <string name="library_active_connections_empty_title">Sin conexiones P2P activas · 0 B/s · 0 peers</string>
+    <string name="library_active_connections_empty_body">No hay torrents conectados en segundo plano.</string>
+    <string name="library_active_connections_dialog_in_use_title">Conexión en uso</string>
+    <string name="library_active_connections_dialog_in_use_body_cast">«%1$s» se está transmitiendo en el televisor. ¿Quieres detenerla de todos modos?</string>
+    <string name="library_active_connections_dialog_in_use_body_player">«%1$s» se está reproduciendo ahora mismo. ¿Quieres detenerla de todos modos?</string>
+    <string name="library_active_connections_dialog_stop_all_title">¿Detener todas las conexiones?</string>
+    <string name="library_active_connections_dialog_stop_all_body">Hay una reproducción o transmisión en curso. Si detienes todas las conexiones se interrumpirá.</string>
+    <string name="library_active_connections_dialog_confirm">Detener</string>
+    <string name="library_active_connections_dialog_cancel">Cancelar</string>
+    <string name="a11y_active_connections">Conexiones activas</string>
+    <plurals name="a11y_active_connections_badge">
+        <item quantity="one">Conexiones activas, %d activa</item>
+        <item quantity="many">Conexiones activas, %d activas</item>
+        <item quantity="other">Conexiones activas, %d activas</item>
+    </plurals>
+    <plurals name="a11y_active_connections_badge_error">
+        <item quantity="one">Conexiones activas, %d activa, con error</item>
+        <item quantity="many">Conexiones activas, %d activas, con error</item>
+        <item quantity="other">Conexiones activas, %d activas, con error</item>
+    </plurals>
+    <string name="a11y_active_connections_stop_for">Detener %1$s</string>
+    <string name="a11y_active_connections_pause_for">Pausar %1$s</string>
+    <string name="a11y_active_connections_resume_for">Reanudar %1$s</string>
+    <string name="a11y_active_connections_retry_for">Reintentar %1$s</string>
+    <string name="a11y_active_connections_close_for">Cerrar conexión de %1$s</string>
 </resources>
+<!--
+  ÍNDICE DE CLAVES POR ÁREA
+
+  general (1): app_name
+
+  library_* (35):
+    library_title, library_see_all, library_free_space,
+    library_sort_added, library_sort_recent, library_sort_az,
+    library_filter_all, library_filter_movies, library_filter_series, library_filter_anime,
+    library_filter_active, library_filter_ready, library_filter_errors,
+    library_history_subtitle,
+    library_empty_root, library_empty_root_action, library_empty_my_list, library_empty_history,
+    library_empty_downloads, library_empty_explore_action,
+    library_migration_banner, library_migration_banner_dismiss,
+    library_type_movie, library_type_series,
+    library_card_movie_year, library_card_series_progress, library_card_episode_remaining,
+    library_card_up_next, library_season_episode,
+    library_remaining_minutes (plurals),
+    library_download_progress, library_download_pause, library_download_resume,
+    library_download_error_files_deleted, library_download_error_delete_failed
+
+  library_row_* (4):
+    library_row_continue_watching, library_row_my_list, library_row_history, library_row_downloads
+
+  library_menu_* (8):
+    library_menu_remove_continue_watching, library_menu_add_my_list, library_menu_remove_my_list,
+    library_menu_mark_watched, library_menu_mark_unwatched, library_menu_details,
+    library_menu_remove_history, library_menu_delete_download
+
+  snackbar_* (14):
+    snackbar_action_undo, snackbar_action_view,
+    snackbar_removed_my_list, snackbar_removed_my_list_kept_download, snackbar_removed_history,
+    snackbar_download_started, snackbar_download_deleted,
+    snackbar_cache_cleared, snackbar_idle_playback_stopped, snackbar_download_folder_updated,
+    snackbar_file_linked, snackbar_remove_failed (plurals), snackbar_delete_failed (plurals),
+    snackbar_downloads_deleted
+
+  dialog_delete_* (7):
+    dialog_delete_title, dialog_delete_body, dialog_delete_body_not_in_list,
+    dialog_delete_confirm, dialog_delete_cancel,
+    dialog_delete_all_title, dialog_delete_all_body
+
+  detail_* (21):
+    detail_play, detail_continue, detail_continue_episode,
+    detail_continue_on_tv, detail_continue_on_tv_episode,
+    detail_find_source, detail_auto_selection, detail_my_list, detail_from_start, detail_choose_files,
+    detail_status_downloading, detail_status_in_library, detail_status_in_library_episode,
+    detail_episodes, detail_episode_next, detail_file_quality, detail_sources,
+    detail_pause, detail_resume, detail_files, detail_delete_download
+
+  release_* (9):
+    release_play, release_download, release_choose_files, release_test, release_retry,
+    release_badge_adult, release_badge_in_my_list, release_badge_in_downloads,
+    release_swarm_stalled
+
+  prepare_* (9):
+    prepare_play, prepare_download_to_phone, prepare_download_size, prepare_try_another_source,
+    prepare_choose_files, prepare_searching_sources, prepare_free_space,
+    prepare_swarm_sources (plurals), prepare_swarm_connected (plurals)
+
+  player_* (11):
+    player_audio, player_subtitles, player_episodes, player_skip_intro,
+    player_menu_download, player_menu_downloading, player_menu_in_downloads,
+    player_menu_pip, player_menu_speed, player_menu_screen, player_menu_lock
+
+  cast_* (7):
+    cast_menu_download, cast_menu_downloading, cast_menu_in_downloads,
+    cast_watch_on_phone, cast_stop, cast_disconnect, cast_position
+
+  a11y_* (25):
+    a11y_back, a11y_more_options, a11y_search, a11y_sort, a11y_see_all, a11y_add_torrent,
+    a11y_downloads, a11y_downloads_badge (plurals), a11y_row_title_count (plurals),
+    a11y_state_watched_progress, a11y_state_watched, a11y_state_downloaded, a11y_state_downloading,
+    a11y_remaining_minutes (plurals), a11y_season_episode,
+    a11y_continue_card_episode, a11y_continue_card_movie, a11y_continue_click_label,
+    a11y_my_list_toggle, a11y_my_list_added, a11y_my_list_not_added,
+    a11y_find_sources_for, a11y_release_audio, a11y_download_pause, a11y_download_resume
+
+  Plurals: usar pluralStringResource(id, count, args…) en Compose
+  o resources.getQuantityString(id, count, args…) fuera de Compose.
+-->

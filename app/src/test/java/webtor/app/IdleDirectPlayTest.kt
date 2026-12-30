@@ -32,10 +32,10 @@ class IdleDirectPlayTest {
     @Test
     fun labelsShowRestingAndStoppedDirectPlay() {
         val resting = live.copy(status = status(ready = false, readers = 1))
-        assertEquals("Direct Play · resting", resting.stateLabel())
-        assertEquals("Direct Play", live.copy(status = status(ready = false, resting = false)).stateLabel())
+        assertEquals("Por internet · en reposo", resting.stateLabel())
+        assertEquals("Por internet", live.copy(status = status(ready = false, resting = false)).stateLabel())
         val stopped = live.copy(engineId = null, paused = true, status = null, lifecycleState = EntryLifecycleState.STOPPED)
-        assertEquals("Stopped", stopped.stateLabel())
-        assertEquals("Stopped", downloadSummaryLabel(stopped))
+        assertEquals("Detenido", stopped.stateLabel())
+        assertEquals("Detenido", downloadSummaryLabel(stopped))
     }
 }

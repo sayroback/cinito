@@ -1,0 +1,118 @@
+{
+  "queryId": "q22",
+  "labeler": "gold",
+  "labels": {
+    "q22-01": {
+      "audioLanguage": "Latino",
+      "season": null,
+      "episode": null,
+      "isCam": false,
+      "isAlive": true,
+      "isSeasonPack": false
+    },
+    "q22-02": {
+      "audioLanguage": "Castellano",
+      "season": null,
+      "episode": null,
+      "isCam": false,
+      "isAlive": true,
+      "isSeasonPack": false
+    },
+    "q22-03": {
+      "audioLanguage": "SubtitleOnly",
+      "season": null,
+      "episode": null,
+      "isCam": false,
+      "isAlive": true,
+      "isSeasonPack": false
+    },
+    "q22-04": {
+      "audioLanguage": "Latino",
+      "season": null,
+      "episode": null,
+      "isCam": false,
+      "isAlive": true,
+      "isSeasonPack": false
+    },
+    "q22-05": {
+      "audioLanguage": "SubtitleOnly",
+      "season": null,
+      "episode": null,
+      "isCam": false,
+      "isAlive": true,
+      "isSeasonPack": false
+    },
+    "q22-06": {
+      "audioLanguage": "Other",
+      "season": null,
+      "episode": null,
+      "isCam": false,
+      "isAlive": true,
+      "isSeasonPack": false
+    },
+    "q22-07": {
+      "audioLanguage": "Unknown",
+      "season": null,
+      "episode": null,
+      "isCam": false,
+      "isAlive": true,
+      "isSeasonPack": false
+    },
+    "q22-08": {
+      "audioLanguage": "Latino",
+      "season": null,
+      "episode": null,
+      "isCam": true,
+      "isAlive": false,
+      "isSeasonPack": false
+    },
+    "q22-09": {
+      "audioLanguage": "SubtitleOnly",
+      "season": null,
+      "episode": null,
+      "isCam": false,
+      "isAlive": true,
+      "isSeasonPack": false
+    },
+    "q22-10": {
+      "audioLanguage": "Unknown",
+      "season": null,
+      "episode": null,
+      "isCam": false,
+      "isAlive": true,
+      "isSeasonPack": false
+    },
+    "q22-11": {
+      "audioLanguage": "SpanishGeneric",
+      "season": null,
+      "episode": null,
+      "isCam": false,
+      "isAlive": true,
+      "isSeasonPack": false
+    },
+    "q22-12": {
+      "audioLanguage": "Latino",
+      "season": null,
+      "episode": null,
+      "isCam": false,
+      "isAlive": true,
+      "isSeasonPack": false
+    },
+    "q22-13": {
+      "audioLanguage": "Unknown",
+      "season": null,
+      "episode": null,
+      "isCam": false,
+      "isAlive": true,
+      "isSeasonPack": false
+    },
+    "q22-14": {
+      "audioLanguage": "Unknown",
+      "season": null,
+      "episode": null,
+      "isCam": true,
+      "isAlive": true,
+      "isSeasonPack": false
+    }
+  }
+}

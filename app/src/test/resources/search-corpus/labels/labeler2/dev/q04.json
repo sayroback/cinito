@@ -1,0 +1,20 @@
+{
+  "queryId": "q04",
+  "labeler": "labeler2",
+  "labels": {
+    "q04-01": {"audioLanguage": "Other", "season": null, "episode": 75, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q04-02": {"audioLanguage": "Other", "season": null, "episode": 75, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q04-03": {"audioLanguage": "Latino", "season": null, "episode": 75, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q04-04": {"audioLanguage": "Latino", "season": 4, "episode": 12, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q04-05": {"audioLanguage": "SubtitleOnly", "season": null, "episode": 75, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q04-06": {"audioLanguage": "Other", "season": null, "episode": 75, "isCam": false, "isAlive": false, "isSeasonPack": false},
+    "q04-07": {"audioLanguage": "Unknown", "season": null, "episode": 75, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q04-08": {"audioLanguage": "Latino", "season": null, "episode": 75, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q04-09": {"audioLanguage": "Castellano", "season": null, "episode": 75, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q04-10": {"audioLanguage": "SpanishGeneric", "season": null, "episode": 75, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q04-11": {"audioLanguage": "Other", "season": null, "episode": 75, "isCam": true, "isAlive": false, "isSeasonPack": false},
+    "q04-12": {"audioLanguage": "Other", "season": 4, "episode": null, "isCam": false, "isAlive": true, "isSeasonPack": true},
+    "q04-13": {"audioLanguage": "SubtitleOnly", "season": null, "episode": 75, "isCam": false, "isAlive": true, "isSeasonPack": false},
+    "q04-14": {"audioLanguage": "Other", "season": null, "episode": null, "isCam": false, "isAlive": false, "isSeasonPack": false}
+  }
+}

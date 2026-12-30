@@ -18,6 +18,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.OutputStream
 
 class GoogleCastClientTest {
     private val json = Json { ignoreUnknownKeys = true }
@@ -127,6 +129,61 @@ class GoogleCastClientTest {
         assertTrue(readyErr.isCompleted)
         assertTrue(readyErr.isCancelled || readyErr.getCompletionExceptionOrNull() != null)
         assertTrue(readyErr.getCompletionExceptionOrNull()?.message?.contains("NOT_ALLOWED") == true)
+    }
+
+    @Test
+    fun failedConnectDoesNotMarkTransportReady() = runBlocking {
+        val client = GoogleCastClient()
+        val ready = CompletableDeferred<String>()
+        val broken = object : OutputStream() {
+            override fun write(b: Int) {
+                throw IOException("socket gone")
+            }
+        }
+        client.installTestTransportForUnitTest(broken, ready)
+
+        client.handleIncomingMessage(
+            CastWireMessage(
+                sourceId = "receiver-0",
+                destinationId = "sender-0",
+                namespace = "urn:x-cast:com.google.cast.receiver",
+                payloadUtf8 = """
+                    {
+                      "type": "RECEIVER_STATUS",
+                      "status": {
+                        "applications": [
+                          {"appId": "CC1AD845", "transportId": "media-tid-99"}
+                        ]
+                      }
+                    }
+                """.trimIndent(),
+            ),
+        )
+
+        assertTrue(ready.isCompleted)
+        assertNotNull(ready.getCompletionExceptionOrNull())
+        assertNull(client.currentTransportIdForUnitTest())
+    }
+
+    @Test
+    fun launchErrorNotifiesStatusCallback() = runBlocking {
+        val client = GoogleCastClient()
+        val updates = mutableListOf<CastRemoteUpdate>()
+        client.installTestTransportForUnitTest(ByteArrayOutputStream(), CompletableDeferred(), onUpdate = { updates += it })
+
+        client.handleIncomingMessage(
+            CastWireMessage(
+                sourceId = "receiver-0",
+                destinationId = "sender-0",
+                namespace = "urn:x-cast:com.google.cast.receiver",
+                payloadUtf8 = """{"type":"LAUNCH_ERROR","reason":"NOT_ALLOWED"}""",
+            ),
+        )
+
+        val error = updates.singleOrNull()
+        assertNotNull(error)
+        assertEquals(CastPlaybackStatus.Error, error!!.status)
+        assertTrue(error.errorMessage?.contains("NOT_ALLOWED") == true)
     }
 
     @Test
@@ -304,5 +361,99 @@ class GoogleCastClientTest {
         assertEquals(1, last.audioOverrideIndex)
         assertEquals(2, last.audioTracksUpdate?.size)
         assertEquals("Español", last.audioTracksUpdate?.get(1)?.name)
+    }
+
+    @Test
+    fun customCafLaunchErrorFallsBackAutomaticallyToDefaultMediaReceiver() = runBlocking {
+        val client = GoogleCastClient(customReceiverAppId = "A1B2C3D4")
+        val out = ByteArrayOutputStream()
+        val ready = CompletableDeferred<String>()
+        client.installTestTransportForUnitTest(out, readySignal = ready)
+
+        assertEquals("A1B2C3D4", client.currentAppIdForUnitTest())
+        assertTrue(client.isUsingCustomReceiver)
+
+        client.handleIncomingMessage(
+            CastWireMessage(
+                sourceId = "receiver-0",
+                destinationId = "sender-0",
+                namespace = "urn:x-cast:com.google.cast.receiver",
+                payloadUtf8 = """{"type":"LAUNCH_ERROR","reason":"NOT_ALLOWED"}""",
+            ),
+        )
+
+        assertEquals(GoogleCastClient.DEFAULT_MEDIA_RECEIVER_APP_ID, client.currentAppIdForUnitTest())
+        assertFalse(client.isUsingCustomReceiver)
+        assertFalse(ready.isCompleted)
+
+        val frames = decodeFramedMessages(out.toByteArray())
+        assertEquals(1, frames.size)
+        val launchPayload = json.parseToJsonElement(frames[0].payloadUtf8!!) as JsonObject
+        assertEquals("LAUNCH", launchPayload["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(GoogleCastClient.DEFAULT_MEDIA_RECEIVER_APP_ID, launchPayload["appId"]?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun customCafNamespaceSendsSubtitleBlobAndCapturesTelemetry() = runBlocking {
+        val client = GoogleCastClient(customReceiverAppId = "A1B2C3D4")
+        val out = ByteArrayOutputStream()
+        val ready = CompletableDeferred<String>()
+        client.installTestTransportForUnitTest(out, readySignal = ready)
+
+        client.handleIncomingMessage(
+            CastWireMessage(
+                sourceId = "receiver-0",
+                destinationId = "sender-0",
+                namespace = "urn:x-cast:com.google.cast.receiver",
+                payloadUtf8 = """
+                    {
+                      "type": "RECEIVER_STATUS",
+                      "status": {
+                        "applications": [
+                          {"appId": "E8C28D3C", "transportId": "backdrop-1"},
+                          {"appId": "A1B2C3D4", "transportId": "caf-transport-1"}
+                        ]
+                      }
+                    }
+                """.trimIndent(),
+            ),
+        )
+        assertEquals("caf-transport-1", ready.await())
+
+        val sent = client.sendSubtitleBlob(
+            trackId = 1000,
+            name = "Español",
+            language = "es",
+            vttText = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHola\n",
+            active = true,
+        )
+        assertTrue(sent)
+
+        val frames = decodeFramedMessages(out.toByteArray())
+        val blobFrame = frames.last()
+        assertEquals(GoogleCastClient.NS_CINITO_CUSTOM, blobFrame.namespace)
+        assertEquals("caf-transport-1", blobFrame.destinationId)
+        val payload = json.parseToJsonElement(blobFrame.payloadUtf8!!) as JsonObject
+        assertEquals("LOAD_SUBTITLE_BLOB", payload["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(1000, payload["trackId"]?.jsonPrimitive?.intOrNull)
+
+        val captured = mutableListOf<String>()
+        val prevSink = CastLog.diagnosticsSink
+        try {
+            CastLog.diagnosticsSink = { subsystem, _, area, msg, _ ->
+                captured += "${subsystem.name}:$area:$msg"
+            }
+            client.handleIncomingMessage(
+                CastWireMessage(
+                    sourceId = "caf-transport-1",
+                    destinationId = "sender-0",
+                    namespace = GoogleCastClient.NS_CINITO_CUSTOM,
+                    payloadUtf8 = """{"type":"TELEMETRY","event":"PLAYER_ERROR","payload":{"detailedErrorCode":104}}""",
+                ),
+            )
+            assertTrue(captured.any { it.startsWith("CAF_RECEIVER:CAF:PLAYER_ERROR") })
+        } finally {
+            CastLog.diagnosticsSink = prevSink
+        }
     }
 }

@@ -1,10 +1,16 @@
 package org.cinito.online.search
 
-import org.cinito.online.cast.WebOsCastMode
 import org.cinito.online.metadata.MediaTitleParser
+import org.cinito.online.search.core.ReleaseFlags
 import java.util.Locale
 import kotlin.math.ln
 import kotlin.math.roundToInt
+
+enum class TvCodecProfile {
+    None,
+    StandardTv,
+    BrowserConstrained,
+}
 
 enum class PlayabilityVerdict(val label: String) {
     Optimal("Fluido"),
@@ -28,7 +34,15 @@ data class SwarmProbeResult(
     val connectedSeeders: Int? = null,
     val swarmAvailability: Double? = null,
     val isFastStartMp4: Boolean? = null,
+    /**
+     * Pista de audio con región Latino confirmada en el contenedor probado.
+     * false = no verificado (probe incompleto, sin pistas o sin cabecera), no "el torrent no tiene latino".
+     */
     val hasVerifiedLatinoAudio: Boolean = false,
+    /**
+     * Al menos una pista en español verificada (Latino, Castellano o español genérico); incluye los casos de
+     * [hasVerifiedLatinoAudio]. false = no verificado. Lo consume LanguageRules.withVerifiedAudio.
+     */
     val hasVerifiedSpanishAudio: Boolean = false,
     val verifiedAudioSummary: String? = null,
     val targetFileSizeBytes: Long? = null,
@@ -54,7 +68,7 @@ data class PlayabilityContext(
     val requestedSeason: Int? = null,
     val requestedEpisode: Int? = null,
     val isCastingToTv: Boolean = false,
-    val activeWebOsMode: WebOsCastMode? = null,
+    val tvCodecProfile: TvCodecProfile = TvCodecProfile.None,
     val inLibraryHashes: Set<String> = emptySet(),
 ) {
     companion object {
@@ -97,7 +111,7 @@ data class PlayabilityAssessment(
  * Tier 1 live tracker scrape metrics, and Tier 2 bounded engine probes.
  */
 object PlayabilityScorer {
-    private val CAM_REGEX = Regex("""(?i)\b(hdcam|camrip|cam|hdts|telesync|telecine|workprint|wp|scr|screener|ts)\b""")
+    private const val MAX_REASONS = 4
     private val HEAVY_AUDIO_REGEX = Regex("""(?i)\b(truehd|dts(?:-hd)?|dts-ma|pcm)\b""")
     private val LEGACY_CONTAINER_REGEX = Regex("""(?i)\.(avi|divx|xvid|iso|rar)\b|\b(xvid|divx)\b""")
     private val NON_VIDEO_PACK_REGEX = Regex("""(?i)\b(photoset|imageset|picture\s*set|photobook|gallery)\b|\.(zip|7z|cbr|cbz|pdf)\b""")
@@ -117,6 +131,9 @@ object PlayabilityScorer {
         val effPeers = scrape?.leechers ?: result.peers
         val estimatedBitrateMbps = estimateBitrateMbps(result, context, probe)
         val reasons = mutableListOf<String>()
+        // Razones que fijan el veredicto: primero los riesgos que fuerzan Risky, después el margen de velocidad.
+        // Siempre van delante de reasons en el resultado para que el límite no las corte.
+        val verdictReasons = mutableListOf<String>()
 
         if (estimatedBitrateMbps != null) {
             reasons += "~${formatOneDecimal(estimatedBitrateMbps)} Mbps req."
@@ -140,12 +157,17 @@ object PlayabilityScorer {
 
         val liveSeedersFromProbe = probe?.connectedSeeders ?: 0
         val hasMeasuredFlow = (probe?.measuredDownloadBps ?: 0L) > 0L
-        val probeConfirmedDead = probe?.isFailed == true
-        if (probeConfirmedDead || (effSeeders <= 0 && liveSeedersFromProbe <= 0 && !hasMeasuredFlow)) {
+        val hasProbePeers = (probe?.activePeers ?: 0) > 0
+        // Dead exige ausencia de fuentes y de peers activos. Peers sin flujo no es "0 fuentes": va a Risky.
+        // Sondeo sin peers, semillas ni flujo: confirma 0 fuentes aunque el indexador o scrape reporten semillas.
+        val probeConfirmedDead = probe?.isFailed == true && !hasProbePeers && liveSeedersFromProbe <= 0
+        // Sin scrape, sin sondeo y con 0 semillas indexadas: no hay datos de fuentes, no una prueba fallida.
+        val noSourceData = effSeeders <= 0 && liveSeedersFromProbe <= 0 && !hasMeasuredFlow && !hasProbePeers
+        if (probeConfirmedDead || noSourceData) {
             val deadReason = when {
                 probeConfirmedDead -> "Sondeo confirmó 0 flujo y 0 semillas"
                 isLiveScraped -> "Trackers vivos reportan 0 semillas"
-                else -> "0 semillas reportadas"
+                else -> "Sin datos de fuentes (0 semillas reportadas)"
             }
             return PlayabilityAssessment(
                 score = if (probeConfirmedDead) 1 else if (effPeers > 0) 8 else 2,
@@ -185,7 +207,7 @@ object PlayabilityScorer {
                     if (supplyRef < 15) {
                         score -= 16.0
                         forceRisky = true
-                        reasons += "Bitrate exigente para $supplyRef semillas"
+                        verdictReasons += "Bitrate exigente para $supplyRef semillas"
                     } else {
                         score += 4.0
                     }
@@ -194,7 +216,7 @@ object PlayabilityScorer {
                     if (supplyRef < 30) {
                         score -= 26.0
                         forceRisky = true
-                        reasons += "Remux pesado (${formatOneDecimal(estimatedBitrateMbps)} Mbps) con pocas semillas"
+                        verdictReasons += "Remux pesado (${formatOneDecimal(estimatedBitrateMbps)} Mbps) con pocas semillas"
                     } else {
                         score -= 2.0
                     }
@@ -217,10 +239,10 @@ object PlayabilityScorer {
         // 4. Quality & format heuristics
         val badges = result.parsed.qualityBadges
         when {
-            CAM_REGEX.containsMatchIn(result.title) -> {
+            ReleaseFlags.isCam(result.title) -> {
                 score -= 25.0
                 forceRisky = true
-                reasons += "Calidad CAM / grabada"
+                verdictReasons += "Calidad CAM / grabada"
             }
             "1080p" in badges -> score += 12.0
             "720p" in badges -> score += 9.0
@@ -235,18 +257,18 @@ object PlayabilityScorer {
         if (LEGACY_CONTAINER_REGEX.containsMatchIn(result.title)) {
             score -= 18.0
             forceRisky = true
-            reasons += "Formato antiguo / comprimido"
+            verdictReasons += "Formato antiguo / comprimido"
         }
 
         if (NON_VIDEO_PACK_REGEX.containsMatchIn(result.title)) {
             score -= 35.0
             forceRisky = true
-            reasons += "Pack de imágenes / archivo"
+            verdictReasons += "Pack de imágenes / archivo"
         }
 
         // 5. Cast / device compatibility hints
-        if (context.isCastingToTv) {
-            if (context.activeWebOsMode == WebOsCastMode.Browser &&
+        if (context.isCastingToTv || context.tvCodecProfile != TvCodecProfile.None) {
+            if (context.tvCodecProfile == TvCodecProfile.BrowserConstrained &&
                 (BROWSER_FRAGILE_VIDEO_REGEX.containsMatchIn(result.title) || HEAVY_AUDIO_REGEX.containsMatchIn(result.title))
             ) {
                 score -= 16.0
@@ -265,28 +287,35 @@ object PlayabilityScorer {
                 incompleteSwarm = true
                 forceRisky = true
                 score -= 35.0
-                reasons.add(0, "Enjambre incompleto (${(probe.swarmAvailability * 100).roundToInt()}%)")
+                verdictReasons.add(0, "Enjambre incompleto (${(probe.swarmAvailability * 100).roundToInt()}%)")
             }
-            if (probe.errorMessage != null && probe.measuredDownloadBps <= 0L) {
+            // Sin flujo: con peers activos el motor no entregó datos (Risky explícito, nunca Optimal/Good).
+            // Sin peers, el error del motor es la razón.
+            val noFlowReason: String? = when {
+                probe.measuredDownloadBps > 0L -> null
+                probe.activePeers > 0 -> "Peers sin datos de flujo (${probe.activePeers} peers)"
+                else -> probe.errorMessage
+            }
+            if (noFlowReason != null) {
                 forceRisky = true
-                score -= 28.0
-                reasons.add(0, probe.errorMessage)
+                if (probe.errorMessage != null) score -= 28.0
+                verdictReasons.add(0, noFlowReason)
             } else {
                 headroom = computeHeadroom(probe, estimatedBitrateMbps)
                 if (headroom != null) {
                     when {
                         headroom >= 2.5 -> {
                             score += 22.0
-                            reasons.add(0, "${formatOneDecimal(probe.measuredMbps)} Mbps reales (${formatOneDecimal(headroom)}× margen)")
+                            verdictReasons += "${formatOneDecimal(probe.measuredMbps)} Mbps reales (${formatOneDecimal(headroom)}× margen)"
                         }
                         headroom >= 1.35 -> {
                             score += 12.0
-                            reasons.add(0, "${formatOneDecimal(probe.measuredMbps)} Mbps reales (${formatOneDecimal(headroom)}× margen)")
+                            verdictReasons += "${formatOneDecimal(probe.measuredMbps)} Mbps reales (${formatOneDecimal(headroom)}× margen)"
                         }
                         else -> {
                             forceRisky = true
                             score -= 22.0
-                            reasons.add(0, "Velocidad justa (${formatOneDecimal(probe.measuredMbps)} Mbps · ${formatOneDecimal(headroom)}×)")
+                            verdictReasons.add(0, "Velocidad justa (${formatOneDecimal(probe.measuredMbps)} Mbps · ${formatOneDecimal(headroom)}×)")
                         }
                     }
                 } else if (probe.measuredDownloadBps > 0L) {
@@ -329,7 +358,7 @@ object PlayabilityScorer {
             effectivePeers = effPeers,
             isLiveScraped = isLiveScraped,
             headroomRatio = headroom,
-            reasons = reasons.distinct().take(3),
+            reasons = (verdictReasons + reasons).distinct().take(MAX_REASONS),
             probe = probe,
         )
     }

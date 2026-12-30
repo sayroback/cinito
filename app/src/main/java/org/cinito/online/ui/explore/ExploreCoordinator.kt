@@ -19,11 +19,13 @@ import org.cinito.online.metadata.CatalogFeed
 import org.cinito.online.metadata.CatalogGenreRegistry
 import org.cinito.online.metadata.CatalogPage
 import org.cinito.online.metadata.MediaMetadata
+import org.cinito.online.metadata.MediaTitleParser
 import org.cinito.online.metadata.MetadataRepository
 import org.cinito.online.search.PlayabilityContext
 import org.cinito.online.search.PlayabilityVerdict
 import org.cinito.online.search.ProbePriority
 import org.cinito.online.search.ProbeProfile
+import org.cinito.online.search.SearchBatchUpdate
 import org.cinito.online.search.SearchCategory
 import org.cinito.online.search.SearchLanguageFilter
 import org.cinito.online.search.SearchService
@@ -35,6 +37,7 @@ import org.cinito.online.search.SwarmProbeResult
 import org.cinito.online.search.TorrentSearchResult
 import org.cinito.online.search.TorznabConfig
 import org.cinito.online.search.UdpTrackerScraper
+import org.cinito.online.search.core.SearchEmptyReason
 import org.cinito.online.settings.AppPreferences
 import org.cinito.online.settings.PlayabilityDiagnosticsMode
 import java.util.Locale
@@ -85,12 +88,18 @@ class ExploreCoordinator(
     private var searchScanJob: Job? = null
     private var searchScanToken: Long = 0L
 
+    /** Título de biblioteca con el que se lanzó la última búsqueda de fuentes (ver [currentSearchMedia]). */
+    private data class LibrarySearchSource(val query: String, val imdbId: String?, val media: MediaMetadata)
+    private var librarySearchSource: LibrarySearchSource? = null
+
     init {
         scope.launch {
             preferencesFlow
                 .map { it.hideAdultContent }
                 .distinctUntilChanged()
                 .collect { hideAdult ->
+                    // La caché de ficha se filtró con el ajuste anterior: invalidarla en ambos sentidos.
+                    _discover.update { it.copy(detailCache = emptyMap()) }
                     if (hideAdult) {
                         var resetAdultCategory = false
                         _search.update { cur ->
@@ -505,11 +514,7 @@ class ExploreCoordinator(
         }
         catalogSearchJob = scope.launch {
             val found = runCatchingNonCancellation {
-                when (_discover.value.categoryTab) {
-                    DiscoverCategoryTab.Movies -> metadataRepository.searchCatalog(clean, "movie")
-                    DiscoverCategoryTab.Series -> metadataRepository.searchCatalog(clean, "series")
-                    DiscoverCategoryTab.All -> metadataRepository.searchCatalogAll(clean)
-                }
+                metadataRepository.searchCatalogAll(clean)
             }.getOrDefault(emptyList())
             coroutineContext.ensureActive()
             _discover.update { cur ->
@@ -731,7 +736,8 @@ class ExploreCoordinator(
             )
             val targetKey = active.episodeSnapshotKey(season, episode)
             val restored = nextSnapshots[targetKey]
-            cachedHit = restored != null && (restored.isFinished || restored.rawResults.isNotEmpty())
+            // Un snapshot sin idiomas consultados (p. ej. todos los proveedores fallaron) no es caché válida.
+            cachedHit = restored != null && (restored.rawResults.isNotEmpty() || restored.queriedFilters.isNotEmpty())
             val nextDetail = active.copy(
                 selectedSeason = season,
                 selectedEpisode = episode,
@@ -837,64 +843,100 @@ class ExploreCoordinator(
                 failures = emptyList(),
                 completedProviders = 0,
                 totalProviders = 0,
+                emptyReason = null,
                 queriedFilters = if (force && !mergeExisting) emptySet() else d.queriedFilters,
             )
         }
 
-        detailSearchJob = scope.launch {
-            searchService.searchStreaming(
-                query = srcQuery.query,
+        val request = buildExploreSearchRequest(
+            query = srcQuery.query,
+            category = srcQuery.category,
+            sortOrder = detail.sortOrder,
+            languageFilter = lang,
+            alternateQuery = srcQuery.alternateQuery,
+            imdbId = srcQuery.imdbId,
+            season = srcQuery.season,
+            episode = srcQuery.episode,
+            expectedDurationMinutes = PlayabilityContext.parseRuntimeMinutes(detail.media.runtime),
+            broadGeneralSearch = prefs.broadGeneralSearchEnabled,
+            hideAdultContent = prefs.hideAdultContent,
+            adultOnly = isEffectiveAdultOnly(
+                prefs = prefs,
                 category = srcQuery.category,
-                enabledProviderIds = prefs.enabledProviderIds,
-                torznabConfigs = torznab,
-                sortOrder = SearchSortOrder.SeedersDesc,
-                languageFilter = lang,
-                alternateQuery = srcQuery.alternateQuery,
-                imdbId = srcQuery.imdbId,
-                seasonHint = srcQuery.season,
-                episodeHint = srcQuery.episode,
-                skipTitleResolution = srcQuery.imdbId != null && srcQuery.alternateQuery != null,
-                disabledAdultProviderIds = prefs.disabledAdultProviderIds,
-            ).collect { batch ->
+                originCatalogTitle = detail.media.title,
+            ),
+            disabledAdultProviderIds = prefs.disabledAdultProviderIds,
+        )
+
+        detailSearchJob = scope.launch {
+            try {
+                searchService.searchStreaming(
+                    request = request,
+                    enabledProviderIds = prefs.enabledProviderIds,
+                    torznabConfigs = torznab,
+                ).collect { batch ->
+                    // D12: si todos los proveedores fallaron no se marca el idioma como consultado.
+                    val totalFailure = batch.isFinished && batch.isTotalProviderFailure()
+                    updateActiveDetailIfMatch(cacheKey) { d ->
+                        if (d.selectedSeason != season || d.selectedEpisode != episode) {
+                            return@updateActiveDetailIfMatch d
+                        }
+                        val baseForEnrich = if (mergeExisting) d.rawResults else d.rawResults.filter { existing ->
+                            batch.results.any { it.id == existing.id }
+                        }
+                        val merged = mergePreservingEnriched(
+                            seed = if (mergeExisting) d.rawResults else emptyList(),
+                            incoming = batch.results,
+                            enrichedSource = baseForEnrich,
+                        )
+                        val nextQueried = when {
+                            !batch.isFinished -> d.queriedFilters
+                            totalFailure -> d.queriedFilters - lang
+                            else -> d.queriedFilters + lang
+                        }
+                        val updated = d.copy(
+                            rawResults = merged,
+                            completedProviders = batch.completedProviders,
+                            totalProviders = batch.totalProviders,
+                            failures = batch.failures,
+                            emptyReason = batch.emptyReason,
+                            isSearching = !batch.isFinished,
+                            queriedFilters = nextQueried,
+                        )
+                        val snapKey = updated.episodeSnapshotKey()
+                        updated.copy(
+                            episodeSnapshots = updated.episodeSnapshots + (
+                                snapKey to EpisodeSourcesSnapshot(
+                                    rawResults = updated.rawResults,
+                                    queriedFilters = updated.queriedFilters,
+                                    completedProviders = updated.completedProviders,
+                                    totalProviders = updated.totalProviders,
+                                    failures = updated.failures,
+                                    swarmStatsByHash = updated.swarmStatsByHash,
+                                    probeResultsByHash = updated.probeResultsByHash,
+                                    isFinished = !updated.isSearching,
+                                )
+                            ),
+                        )
+                    }
+                    if (batch.isFinished && batch.results.isNotEmpty()) {
+                        launchDetailSwarmScrape(cacheKey, season, episode)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                // Sin esto, isSearching quedaba en true para siempre si el flujo fallaba.
+                android.util.Log.w("ExploreCoordinator", "búsqueda de ficha interrumpida", t)
                 updateActiveDetailIfMatch(cacheKey) { d ->
                     if (d.selectedSeason != season || d.selectedEpisode != episode) {
-                        return@updateActiveDetailIfMatch d
+                        d
+                    } else {
+                        d.copy(
+                            isSearching = false,
+                            emptyReason = if (d.rawResults.isEmpty()) SearchEmptyReason.AllProvidersFailed else d.emptyReason,
+                        )
                     }
-                    val baseForEnrich = if (mergeExisting) d.rawResults else d.rawResults.filter { existing ->
-                        batch.results.any { it.id == existing.id }
-                    }
-                    val merged = mergePreservingEnriched(
-                        seed = if (mergeExisting) d.rawResults else emptyList(),
-                        incoming = batch.results,
-                        enrichedSource = baseForEnrich,
-                    )
-                    val nextQueried = if (batch.isFinished) d.queriedFilters + lang else d.queriedFilters
-                    val updated = d.copy(
-                        rawResults = merged,
-                        completedProviders = batch.completedProviders,
-                        totalProviders = batch.totalProviders,
-                        failures = batch.failures,
-                        isSearching = !batch.isFinished,
-                        queriedFilters = nextQueried,
-                    )
-                    val snapKey = updated.episodeSnapshotKey()
-                    updated.copy(
-                        episodeSnapshots = updated.episodeSnapshots + (
-                            snapKey to EpisodeSourcesSnapshot(
-                                rawResults = updated.rawResults,
-                                queriedFilters = updated.queriedFilters,
-                                completedProviders = updated.completedProviders,
-                                totalProviders = updated.totalProviders,
-                                failures = updated.failures,
-                                swarmStatsByHash = updated.swarmStatsByHash,
-                                probeResultsByHash = updated.probeResultsByHash,
-                                isFinished = !updated.isSearching,
-                            )
-                        ),
-                    )
-                }
-                if (batch.isFinished && batch.results.isNotEmpty()) {
-                    launchDetailSwarmScrape(cacheKey, season, episode)
                 }
             }
         }
@@ -905,16 +947,26 @@ class ExploreCoordinator(
         if (mode == PlayabilityDiagnosticsMode.LocalOnly) return
         detailScrapeJob?.cancel()
         detailScrapeJob = scope.launch {
-            val snapshot = _discover.value.activeDetail
+            val detail = _discover.value.activeDetail
                 ?.takeIf { it.cacheKey == cacheKey && it.selectedSeason == season && it.selectedEpisode == episode }
-                ?.rawResults
-                .orEmpty()
-            if (snapshot.isEmpty()) return@launch
+                ?: return@launch
+            // D15: hashes de la lista que el usuario ve (orden elegido), no de los crudos.
+            val scrapeCandidates = pickScrapeCandidates(
+                results = detail.rawResults,
+                sortOrder = detail.sortOrder,
+                languageFilter = detail.languageFilter,
+                playabilityContext = detailPlayabilityContext(detail),
+                scrapeStatsByHash = detail.swarmStatsByHash,
+                probeResultsByHash = detail.probeResultsByHash,
+                media = detail.media,
+                limit = SCRAPE_MAX_ITEMS,
+            )
+            if (scrapeCandidates.isEmpty()) return@launch
             updateActiveDetailIfMatch(cacheKey) { it.copy(isScrapingSwarm = true) }
             try {
-                val scrapeCandidates = snapshot.sortedByDescending { it.seeders }
-                val stats = runCatchingNonCancellation { udpScraper.scrapeBatch(scrapeCandidates, maxItems = 40) }
-                    .getOrDefault(emptyMap())
+                val stats = runCatchingNonCancellation {
+                    udpScraper.scrapeBatch(scrapeCandidates, maxItems = SCRAPE_MAX_ITEMS)
+                }.getOrDefault(emptyMap())
                 var stillMatches = false
                 updateActiveDetailIfMatch(cacheKey) { d ->
                     if (d.selectedSeason != season || d.selectedEpisode != episode) {
@@ -996,6 +1048,7 @@ class ExploreCoordinator(
                 activeImdbId = srcQuery.imdbId,
                 activeSeasonHint = srcQuery.season,
                 activeEpisodeHint = srcQuery.episode,
+                activeExpectedDurationMinutes = PlayabilityContext.parseRuntimeMinutes(detail.media.runtime),
                 category = srcQuery.category,
                 sortOrder = detail.sortOrder,
                 languageFilter = detail.languageFilter,
@@ -1031,6 +1084,61 @@ class ExploreCoordinator(
         }
     }
 
+    /**
+     * "Buscar fuente" desde biblioteca: misma petición que la ficha ([buildCatalogSourceQuery]:
+     * imdbId, temporada, episodio, consulta alterna, categoría) sin tocar el catálogo.
+     */
+    fun searchSourcesForLibraryMedia(media: MediaMetadata, season: Int?, episode: Int?) {
+        val srcQuery = buildCatalogSourceQuery(media, season, episode)
+        librarySearchSource = LibrarySearchSource(srcQuery.query, srcQuery.imdbId, media)
+        searchTabJob?.cancel()
+        searchScrapeJob?.cancel()
+        searchProbeJob?.cancel()
+        searchScanToken++
+        searchScanJob?.cancel()
+        _search.update {
+            it.copy(
+                query = srcQuery.query,
+                submittedQuery = srcQuery.query,
+                activeAlternateQuery = srcQuery.alternateQuery,
+                activeImdbId = srcQuery.imdbId,
+                activeSeasonHint = srcQuery.season,
+                activeEpisodeHint = srcQuery.episode,
+                activeExpectedDurationMinutes = PlayabilityContext.parseRuntimeMinutes(media.runtime),
+                category = srcQuery.category,
+                originCatalogTitle = null,
+                rawResults = emptyList(),
+                queriedScopes = emptySet(),
+                resolvedContext = null,
+                failures = emptyList(),
+                completedProviders = 0,
+                totalProviders = 0,
+                swarmStatsByHash = emptyMap(),
+                probeResultsByHash = emptyMap(),
+                probingHashes = emptySet(),
+                isScrapingSwarm = false,
+                scrollIndex = 0,
+                scrollOffset = 0,
+                swarmScan = SwarmScanState(),
+            )
+        }
+        runSearchTabQuery(force = true, mergeExisting = false)
+    }
+
+    /**
+     * MediaMetadata del título que originó la pestaña Buscar: la ficha (mientras siga activa) o la
+     * biblioteca (mientras la consulta y el imdbId sigan siendo los suyos). Null en búsqueda libre.
+     */
+    fun currentSearchMedia(): MediaMetadata? {
+        val snap = _search.value
+        val origin = snap.originCatalogTitle
+        if (origin != null) {
+            return _discover.value.activeDetail?.media?.takeIf { it.title == origin }
+        }
+        val source = librarySearchSource ?: return null
+        return source.media.takeIf { source.query == snap.submittedQuery && source.imdbId == snap.activeImdbId }
+    }
+
     fun returnFromSearchToCatalog(): Boolean {
         if (_search.value.originCatalogTitle == null) return false
         _search.update { it.copy(originCatalogTitle = null) }
@@ -1053,14 +1161,16 @@ class ExploreCoordinator(
         searchProbeJob?.cancel()
         searchScanToken++
         searchScanJob?.cancel()
+        val manual = MediaTitleParser.parse(clean)
         _search.update {
             it.copy(
                 query = clean,
                 submittedQuery = clean,
                 activeAlternateQuery = null,
                 activeImdbId = null,
-                activeSeasonHint = null,
-                activeEpisodeHint = null,
+                activeSeasonHint = manual.season,
+                activeEpisodeHint = manual.episode,
+                activeExpectedDurationMinutes = null,
                 category = category,
                 rawResults = emptyList(),
                 queriedScopes = emptySet(),
@@ -1106,14 +1216,17 @@ class ExploreCoordinator(
         searchProbeJob?.cancel()
         searchScanToken++
         searchScanJob?.cancel()
+        // S/E escritos a mano ("Breaking Bad S01E02") pasan a la petición y al estado.
+        val manual = MediaTitleParser.parse(clean)
         _search.update {
             it.copy(
                 query = raw,
                 submittedQuery = clean,
                 activeAlternateQuery = null,
                 activeImdbId = null,
-                activeSeasonHint = null,
-                activeEpisodeHint = null,
+                activeSeasonHint = manual.season,
+                activeEpisodeHint = manual.episode,
+                activeExpectedDurationMinutes = null,
                 originCatalogTitle = null,
                 rawResults = emptyList(),
                 queriedScopes = emptySet(),
@@ -1147,6 +1260,7 @@ class ExploreCoordinator(
                 activeImdbId = null,
                 activeSeasonHint = null,
                 activeEpisodeHint = null,
+                activeExpectedDurationMinutes = null,
                 originCatalogTitle = null,
                 rawResults = emptyList(),
                 queriedScopes = emptySet(),
@@ -1200,6 +1314,15 @@ class ExploreCoordinator(
 
     fun setHideDeadSearchResults(hide: Boolean) {
         _search.update { it.copy(hideDeadResults = hide) }
+    }
+
+    fun setRawServerQuery(enabled: Boolean) {
+        val cur = _search.value
+        if (cur.rawServerQuery == enabled) return
+        _search.update { it.copy(rawServerQuery = enabled) }
+        if (cur.submittedQuery.isNotBlank()) {
+            runSearchTabQuery(force = true, mergeExisting = false)
+        }
     }
 
     fun setSearchLanguageFilter(filter: SearchLanguageFilter) {
@@ -1265,6 +1388,22 @@ class ExploreCoordinator(
 
         val seedResults = if (mergeExisting) snap.rawResults else emptyList()
         val torznab = torznabFlow.value
+        val request = buildExploreSearchRequest(
+            query = snap.submittedQuery,
+            category = snap.category,
+            sortOrder = snap.sortOrder,
+            languageFilter = snap.languageFilter,
+            alternateQuery = snap.activeAlternateQuery,
+            imdbId = snap.activeImdbId,
+            season = snap.activeSeasonHint,
+            episode = snap.activeEpisodeHint,
+            expectedDurationMinutes = snap.activeExpectedDurationMinutes,
+            broadGeneralSearch = prefs.broadGeneralSearchEnabled,
+            hideAdultContent = prefs.hideAdultContent,
+            adultOnly = effectiveAdultOnly,
+            disabledAdultProviderIds = prefs.disabledAdultProviderIds,
+            rawServerQuery = snap.rawServerQuery,
+        )
 
         searchTabJob?.cancel()
         searchScrapeJob?.cancel()
@@ -1281,60 +1420,78 @@ class ExploreCoordinator(
                 failures = emptyList(),
                 completedProviders = 0,
                 totalProviders = 0,
+                emptyReason = null,
             )
         }
 
         searchTabJob = scope.launch {
-            searchService.searchStreaming(
-                query = snap.submittedQuery,
-                category = snap.category,
-                enabledProviderIds = prefs.enabledProviderIds,
-                torznabConfigs = torznab,
-                sortOrder = SearchSortOrder.SeedersDesc,
-                languageFilter = snap.languageFilter,
-                alternateQuery = snap.activeAlternateQuery,
-                imdbId = snap.activeImdbId,
-                seasonHint = snap.activeSeasonHint,
-                episodeHint = snap.activeEpisodeHint,
-                skipTitleResolution = snap.activeImdbId != null && snap.activeAlternateQuery != null,
-                broadGeneralSearch = prefs.broadGeneralSearchEnabled,
-                hideAdultContent = prefs.hideAdultContent,
-                adultOnly = effectiveAdultOnly,
-                disabledAdultProviderIds = prefs.disabledAdultProviderIds,
-            ).collect { batch ->
-                _search.update { cur ->
-                    if (cur.scopeKey(
-                            broadGeneralSearch = prefs.broadGeneralSearchEnabled,
-                            hideAdultContent = prefs.hideAdultContent,
-                            adultOnly = effectiveAdultOnly,
-                        ) != scopeKey
-                    ) return@update cur
-                    val baseForEnrich = if (mergeExisting) cur.rawResults else cur.rawResults.filter { existing ->
-                        batch.results.any { it.id == existing.id }
+            try {
+                searchService.searchStreaming(
+                    request = request,
+                    enabledProviderIds = prefs.enabledProviderIds,
+                    torznabConfigs = torznab,
+                ).collect { batch ->
+                    // D12: si todos los proveedores fallaron, el alcance no queda consultado y se reintenta al volver.
+                    val totalFailure = batch.isFinished && batch.isTotalProviderFailure()
+                    _search.update { cur ->
+                        if (searchScopeKeyNow(cur) != scopeKey) return@update cur
+                        val baseForEnrich = if (mergeExisting) cur.rawResults else cur.rawResults.filter { existing ->
+                            batch.results.any { it.id == existing.id }
+                        }
+                        val merged = mergePreservingEnriched(
+                            seed = if (mergeExisting) cur.rawResults else emptyList(),
+                            incoming = batch.results,
+                            enrichedSource = baseForEnrich,
+                        )
+                        cur.copy(
+                            rawResults = merged,
+                            resolvedContext = batch.resolvedContext ?: cur.resolvedContext,
+                            completedProviders = batch.completedProviders,
+                            totalProviders = batch.totalProviders,
+                            failures = batch.failures,
+                            emptyReason = batch.emptyReason,
+                            isSearching = !batch.isFinished,
+                            queriedScopes = when {
+                                !batch.isFinished -> cur.queriedScopes
+                                totalFailure -> cur.queriedScopes - scopeKey
+                                else -> cur.queriedScopes + scopeKey
+                            },
+                        )
                     }
-                    val merged = mergePreservingEnriched(
-                        seed = if (mergeExisting) cur.rawResults else emptyList(),
-                        incoming = batch.results,
-                        enrichedSource = baseForEnrich,
-                    )
-                    cur.copy(
-                        rawResults = merged,
-                        resolvedContext = batch.resolvedContext ?: cur.resolvedContext,
-                        completedProviders = batch.completedProviders,
-                        totalProviders = batch.totalProviders,
-                        failures = batch.failures,
-                        isSearching = !batch.isFinished,
-                        queriedScopes = if (batch.isFinished) cur.queriedScopes + scopeKey else cur.queriedScopes,
-                    )
+                    if (batch.isFinished && batch.results.isNotEmpty()) {
+                        launchSearchSwarmScrape(scopeKey)
+                    }
                 }
-                if (batch.isFinished && batch.results.isNotEmpty()) {
-                    launchSearchSwarmScrape(scopeKey)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                // Sin esto, isSearching quedaba en true para siempre si el flujo fallaba.
+                android.util.Log.w("ExploreCoordinator", "búsqueda de pestaña interrumpida", t)
+                _search.update { cur ->
+                    if (searchScopeKeyNow(cur) != scopeKey) {
+                        cur
+                    } else {
+                        cur.copy(
+                            isSearching = false,
+                            emptyReason = if (cur.rawResults.isEmpty()) SearchEmptyReason.AllProvidersFailed else cur.emptyReason,
+                        )
+                    }
                 }
             }
         }
     }
 
-    fun diagnoseDetailTop(maxCount: Int = 3) {
+    /** Clave de alcance con las preferencias vigentes (la misma que usa [runSearchTabQuery]). */
+    private fun searchScopeKeyNow(snap: SearchUiState): String {
+        val prefs = preferencesFlow.value
+        return snap.scopeKey(
+            broadGeneralSearch = prefs.broadGeneralSearchEnabled,
+            hideAdultContent = prefs.hideAdultContent,
+            adultOnly = isEffectiveAdultOnly(prefs, snap.category, snap.originCatalogTitle),
+        )
+    }
+
+    fun diagnoseDetailTop(maxCount: Int = 3, orderedResults: List<TorrentSearchResult>? = null) {
         val prober = swarmDiagnostics ?: return
         val detail = _discover.value.activeDetail ?: return
         val context = PlayabilityContext(
@@ -1345,10 +1502,12 @@ class ExploreCoordinator(
         val candidates = selectTopProbeCandidates(
             results = detail.rawResults,
             languageFilter = detail.languageFilter,
+            sortOrder = detail.sortOrder,
             context = context,
             scrapeStatsByHash = detail.swarmStatsByHash,
             probeResultsByHash = detail.probeResultsByHash,
             maxCount = maxCount,
+            orderedResults = orderedResults,
         )
         if (candidates.isEmpty()) return
         launchDetailProbe(
@@ -1377,7 +1536,7 @@ class ExploreCoordinator(
         )
     }
 
-    fun diagnoseSearchTop(maxCount: Int = 3) {
+    fun diagnoseSearchTop(maxCount: Int = 3, orderedResults: List<TorrentSearchResult>? = null) {
         val prober = swarmDiagnostics ?: return
         val snap = _search.value
         val context = PlayabilityContext(
@@ -1387,10 +1546,12 @@ class ExploreCoordinator(
         val candidates = selectTopProbeCandidates(
             results = snap.rawResults,
             languageFilter = snap.languageFilter,
+            sortOrder = snap.sortOrder,
             context = context,
             scrapeStatsByHash = snap.swarmStatsByHash,
             probeResultsByHash = snap.probeResultsByHash,
             maxCount = maxCount,
+            orderedResults = orderedResults,
         )
         if (candidates.isEmpty()) return
         launchSearchProbe(
@@ -1419,8 +1580,13 @@ class ExploreCoordinator(
         )
     }
 
-    fun startProgressiveSearchScan(batchSize: Int = lastScanBatchSize, ignoreCheckpoint: Boolean = false) {
+    fun startProgressiveSearchScan(
+        batchSize: Int = lastScanBatchSize,
+        ignoreCheckpoint: Boolean = false,
+        orderedResults: List<TorrentSearchResult>? = null,
+    ) {
         lastScanBatchSize = batchSize.coerceIn(1, 10)
+        if (orderedResults != null) lastSearchScanOrdered = orderedResults
         val runBatch = lastScanBatchSize
         android.util.Log.i("ScanCoord", "search scan start batch=$runBatch ignoreCheckpoint=$ignoreCheckpoint")
         val prober = swarmDiagnostics ?: return
@@ -1434,9 +1600,11 @@ class ExploreCoordinator(
         val allCandidates = buildProgressiveScanCandidates(
             results = snap.rawResults,
             languageFilter = snap.languageFilter,
+            sortOrder = snap.sortOrder,
             context = context,
             scrapeStatsByHash = snap.swarmStatsByHash,
             probeResultsByHash = snap.probeResultsByHash,
+            orderedResults = orderedResults,
         )
         val existingProbes = allCandidates.mapNotNull { cand ->
             cand.normalizedInfoHash?.let { snap.probeResultsByHash[it] }
@@ -1614,13 +1782,25 @@ class ExploreCoordinator(
     }
 
     fun resumeSearchScan() {
-        if (_search.value.swarmScan.status == SwarmScanStatus.Paused) {
-            startProgressiveSearchScan(batchSize = lastScanBatchSize, ignoreCheckpoint = false)
+        val snap = _search.value
+        if (snap.swarmScan.status == SwarmScanStatus.Paused) {
+            val validIds = snap.rawResults.mapTo(HashSet()) { it.id }
+            val anchored = lastSearchScanOrdered?.filter { it.id in validIds }?.takeIf { it.isNotEmpty() }
+            startProgressiveSearchScan(
+                batchSize = lastScanBatchSize,
+                ignoreCheckpoint = false,
+                orderedResults = anchored,
+            )
         }
     }
 
-    fun startProgressiveDetailScan(batchSize: Int = lastScanBatchSize, ignoreCheckpoint: Boolean = false) {
+    fun startProgressiveDetailScan(
+        batchSize: Int = lastScanBatchSize,
+        ignoreCheckpoint: Boolean = false,
+        orderedResults: List<TorrentSearchResult>? = null,
+    ) {
         lastScanBatchSize = batchSize.coerceIn(1, 10)
+        if (orderedResults != null) lastDetailScanOrdered = orderedResults
         val runBatch = lastScanBatchSize
         val prober = swarmDiagnostics ?: return
         if (!prober.isAvailable) return
@@ -1638,9 +1818,11 @@ class ExploreCoordinator(
         val allCandidates = buildProgressiveScanCandidates(
             results = detail.rawResults,
             languageFilter = detail.languageFilter,
+            sortOrder = detail.sortOrder,
             context = context,
             scrapeStatsByHash = detail.swarmStatsByHash,
             probeResultsByHash = detail.probeResultsByHash,
+            orderedResults = orderedResults,
         )
         val existingProbes = allCandidates.mapNotNull { cand ->
             cand.normalizedInfoHash?.let { detail.probeResultsByHash[it] }
@@ -1835,8 +2017,15 @@ class ExploreCoordinator(
     }
 
     fun resumeDetailScan() {
-        if (_discover.value.activeDetail?.swarmScan?.status == SwarmScanStatus.Paused) {
-            startProgressiveDetailScan(batchSize = lastScanBatchSize, ignoreCheckpoint = false)
+        val detail = _discover.value.activeDetail
+        if (detail != null && detail.swarmScan.status == SwarmScanStatus.Paused) {
+            val validIds = detail.rawResults.mapTo(HashSet()) { it.id }
+            val anchored = lastDetailScanOrdered?.filter { it.id in validIds }?.takeIf { it.isNotEmpty() }
+            startProgressiveDetailScan(
+                batchSize = lastScanBatchSize,
+                ignoreCheckpoint = false,
+                orderedResults = anchored,
+            )
         }
     }
 
@@ -1902,18 +2091,20 @@ class ExploreCoordinator(
     private fun buildProgressiveScanCandidates(
         results: List<TorrentSearchResult>,
         languageFilter: SearchLanguageFilter,
+        sortOrder: SearchSortOrder,
         context: PlayabilityContext,
         scrapeStatsByHash: Map<String, org.cinito.online.search.TrackerSwarmStats>,
         probeResultsByHash: Map<String, SwarmProbeResult>,
+        orderedResults: List<TorrentSearchResult>? = null,
     ): List<TorrentSearchResult> {
-        val (sorted, _) = SearchService.evaluatePlayabilityAndSort(
+        val sorted = orderedResults ?: SearchService.evaluatePlayabilityAndSort(
             results = results,
-            sortOrder = SearchSortOrder.BestPlayability,
+            sortOrder = sortOrder,
             languageFilter = languageFilter,
             playabilityContext = context,
             scrapeStatsByHash = scrapeStatsByHash,
             probeResultsByHash = probeResultsByHash,
-        )
+        ).first
         return sorted
             .filter { it.normalizedInfoHash != null }
             .distinctBy { it.normalizedInfoHash }
@@ -1922,19 +2113,25 @@ class ExploreCoordinator(
     private fun selectTopProbeCandidates(
         results: List<TorrentSearchResult>,
         languageFilter: SearchLanguageFilter,
+        sortOrder: SearchSortOrder,
         context: PlayabilityContext,
         scrapeStatsByHash: Map<String, org.cinito.online.search.TrackerSwarmStats>,
         probeResultsByHash: Map<String, SwarmProbeResult>,
         maxCount: Int,
+        orderedResults: List<TorrentSearchResult>? = null,
     ): List<TorrentSearchResult> {
-        val (sorted, assessments) = SearchService.evaluatePlayabilityAndSort(
-            results = results,
-            sortOrder = SearchSortOrder.BestPlayability,
-            languageFilter = languageFilter,
-            playabilityContext = context,
-            scrapeStatsByHash = scrapeStatsByHash,
-            probeResultsByHash = probeResultsByHash,
-        )
+        val (sorted, assessments) = if (orderedResults != null) {
+            orderedResults to emptyMap()
+        } else {
+            SearchService.evaluatePlayabilityAndSort(
+                results = results,
+                sortOrder = sortOrder,
+                languageFilter = languageFilter,
+                playabilityContext = context,
+                scrapeStatsByHash = scrapeStatsByHash,
+                probeResultsByHash = probeResultsByHash,
+            )
+        }
         val viable = sorted.filter { item ->
             val hash = item.normalizedInfoHash ?: return@filter false
             hash !in probeResultsByHash && assessments[item.id]?.verdict != PlayabilityVerdict.Dead
@@ -2056,16 +2253,30 @@ class ExploreCoordinator(
         if (mode == PlayabilityDiagnosticsMode.LocalOnly) return
         searchScrapeJob?.cancel()
         searchScrapeJob = scope.launch {
-            val snapshot = _search.value.takeIf { it.scopeKey() == scopeKey }?.rawResults.orEmpty()
-            if (snapshot.isEmpty()) return@launch
-            _search.update { if (it.scopeKey() == scopeKey) it.copy(isScrapingSwarm = true) else it }
+            val snap = _search.value.takeIf { searchScopeKeyNow(it) == scopeKey } ?: return@launch
+            // D15: hashes de la lista que el usuario ve (orden elegido), no de los crudos.
+            val scrapeCandidates = pickScrapeCandidates(
+                results = snap.rawResults,
+                sortOrder = snap.sortOrder,
+                languageFilter = snap.languageFilter,
+                playabilityContext = PlayabilityContext(
+                    expectedDurationMinutes = snap.activeExpectedDurationMinutes,
+                    requestedSeason = snap.activeSeasonHint,
+                    requestedEpisode = snap.activeEpisodeHint,
+                ),
+                scrapeStatsByHash = snap.swarmStatsByHash,
+                probeResultsByHash = snap.probeResultsByHash,
+                limit = SCRAPE_MAX_ITEMS,
+            )
+            if (scrapeCandidates.isEmpty()) return@launch
+            _search.update { if (searchScopeKeyNow(it) == scopeKey) it.copy(isScrapingSwarm = true) else it }
             try {
-                val scrapeCandidates = snapshot.sortedByDescending { it.seeders }
-                val stats = runCatchingNonCancellation { udpScraper.scrapeBatch(scrapeCandidates, maxItems = 40) }
-                    .getOrDefault(emptyMap())
+                val stats = runCatchingNonCancellation {
+                    udpScraper.scrapeBatch(scrapeCandidates, maxItems = SCRAPE_MAX_ITEMS)
+                }.getOrDefault(emptyMap())
                 var stillMatches = false
                 _search.update { cur ->
-                    if (cur.scopeKey() != scopeKey) {
+                    if (searchScopeKeyNow(cur) != scopeKey) {
                         cur.copy(isScrapingSwarm = false)
                     } else {
                         stillMatches = true
@@ -2120,10 +2331,22 @@ class ExploreCoordinator(
             Result.failure(t)
         }
 
+    private fun SearchBatchUpdate.isTotalProviderFailure(): Boolean =
+        results.isEmpty() && totalProviders > 0 && failures.size >= totalProviders
+
+    private fun detailPlayabilityContext(detail: CatalogDetailState): PlayabilityContext = PlayabilityContext(
+        expectedDurationMinutes = PlayabilityContext.parseRuntimeMinutes(detail.media.runtime),
+        requestedSeason = if (detail.media.type == "series") detail.selectedSeason else null,
+        requestedEpisode = if (detail.media.type == "series") detail.selectedEpisode else null,
+    )
+
     private var lastScanBatchSize = 5
+    private var lastSearchScanOrdered: List<TorrentSearchResult>? = null
+    private var lastDetailScanOrdered: List<TorrentSearchResult>? = null
 
     companion object {
         private const val DISCOVER_IN_MEMORY_TTL_MS = 4L * 3600L * 1000L
         private const val PROGRESSIVE_SCAN_CHECKPOINT = 5
+        private const val SCRAPE_MAX_ITEMS = 40
     }
 }

@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -42,18 +44,25 @@ class CastManager(
     networkClient: HardenedNetworkClient,
     private val playbackLeases: PlaybackLeases,
     private val onProgressBookmark: (bookmarkUri: String, positionMs: Long, durationMs: Long) -> Unit,
-    private val onRequestNextEpisode: (nextIndex: Int) -> Unit = {},
     hostIpProvider: () -> String? = { CastMediaServer.findLocalLanIpv4Address() },
     private val ioDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
     private val clientFactory: ((CastDevice, WebOsCastMode, (WebOsCastMode, String, String?) -> Unit) -> CastSessionClient)? = null,
     private val preferencesProvider: () -> AppPreferences = {
         (context?.applicationContext as? webtor.app.WebtorApp)?.appSettings?.preferences?.value ?: AppPreferences()
     },
+    private val nowMs: () -> Long = System::currentTimeMillis,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mediaServer = CastMediaServer(context, hostIpProvider = hostIpProvider)
+    private val mediaPublisher = CastMediaPublisher(context, mediaServer, ioDispatcher)
+    private val remuxService: CastAudioRemuxService? = context?.let(::CastAudioRemuxService)
     private val discovery: CastDiscoveryManager? = context?.let { CastDiscoveryManager(it, networkClient) }
     private val ssapKeyStore: SsapKeyStore = context?.let(::SharedPrefsSsapKeyStore) ?: InMemorySsapKeyStore()
+    private val driverRegistry = CastDriverRegistry(
+        mediaServer = mediaServer,
+        ssapKeyStore = ssapKeyStore,
+        customFactory = clientFactory,
+    )
 
     private val _session = MutableStateFlow(CastSessionState())
     val session: StateFlow<CastSessionState> = _session.asStateFlow()
@@ -71,6 +80,12 @@ class CastManager(
     private val sessionGeneration = AtomicLong(0L)
     private val connectionGeneration = AtomicLong(0L)
     private var lastPersistedAtMs: Long = 0L
+
+    // Optimistic-command guards: while a window is open, TV polls that disagree must not undo the user's action.
+    @Volatile private var optimisticPositionTargetMs: Long = 0L
+    @Volatile private var optimisticPositionUntilMs: Long = 0L
+    @Volatile private var optimisticVolumeUntilMs: Long = 0L
+    private var commandNoticeClearJob: Job? = null
     private val autoAdvancedFromEnded = AtomicBoolean(false)
 
     init {
@@ -86,24 +101,49 @@ class CastManager(
     }
 
     fun startDiscovery() {
-        discovery?.startDiscovery()
+        val disc = discovery ?: run {
+            CastLog.w("Manager", "startDiscovery ignored: discovery unavailable")
+            return
+        }
+        disc.startDiscovery()
     }
 
     fun refreshDiscovery() {
-        discovery?.refreshDiscovery()
+        val disc = discovery ?: run {
+            CastLog.w("Manager", "refreshDiscovery ignored: discovery unavailable")
+            return
+        }
+        disc.refreshDiscovery()
     }
 
     fun stopDiscovery() {
-        discovery?.stopDiscovery()
+        val disc = discovery ?: run {
+            CastLog.w("Manager", "stopDiscovery ignored: discovery unavailable")
+            return
+        }
+        disc.stopDiscovery()
     }
 
     fun connectByIp(rawIp: String, onNotFound: (String) -> Unit = {}, onFound: (CastDevice) -> Unit = {}) {
-        val disc = discovery ?: return
+        val disc = discovery ?: run {
+            CastLog.w("Manager", "connectByIp($rawIp) failed: discovery unavailable")
+            onNotFound("Descubrimiento de red no disponible.")
+            return
+        }
         scope.launch {
-            val found = disc.probeHost(rawIp)
+            val found = try {
+                disc.probeHost(rawIp)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                CastLog.w("Manager", "connectByIp($rawIp) probe failed", err)
+                onNotFound("Error al buscar «$rawIp»: ${err.message ?: err.javaClass.simpleName}")
+                return@launch
+            }
             if (found != null) {
                 onFound(found)
             } else {
+                CastLog.w("Manager", "connectByIp($rawIp) found no supported TV")
                 onNotFound("No se encontró TV LG, Chromecast ni DLNA en «$rawIp».")
             }
         }
@@ -124,7 +164,7 @@ class CastManager(
                 connectionGeneration.incrementAndGet()
             }
             if (!canReuse) {
-                runCatching { existingClient?.stop() }
+                stopQuietly(existingClient)
                 disconnectCurrentClientOnly(closeClient = true)
             } else {
                 releaseMediaLeasesOnly()
@@ -168,29 +208,36 @@ class CastManager(
             if (sessionGeneration.get() != gen) return@launch
 
             val client = if (canReuse) {
-                (existingClient as? WebOsCastClient)?.setPreferredMode(preferredMode)
+                existingClient?.setPreferredTransportMode(preferredMode)
                 existingClient
             } else {
                 createClientFor(device, preferredMode, connGen)
             }
             activeClient = client
             activeDeviceId = device.id
+            mediaServer.setLiveSubtitleCuesListener(0L, null)
 
             var failError: String? = null
             val ok = try {
                 client.connectIdle(device, idleSession?.baseUrl) { update ->
                     if (connectionGeneration.get() == connGen) handleRemoteUpdate(update)
                 }
-            } catch (ce: CancellationException) {
-                if (activeClient === client) {
-                    disconnectCurrentClientOnly(closeClient = true)
-                } else {
-                    scope.launch(ioDispatcher + NonCancellable) { runCatching { client.close() } }
-                }
-                throw ce
             } catch (err: Throwable) {
+                // A client-side withTimeout expiring is a connect failure, not a cancellation of this job.
+                if (err is CancellationException && (err !is TimeoutCancellationException || !isActive)) {
+                    if (activeClient === client) {
+                        disconnectCurrentClientOnly(closeClient = true)
+                    } else {
+                        scope.launch(ioDispatcher + NonCancellable) { runCatching { client.close() } }
+                    }
+                    throw err
+                }
                 CastLog.e("Manager", "connectDevice(${device.name}) failed", err)
-                failError = err.message ?: "No se pudo conectar con ${device.name}"
+                failError = if (err is TimeoutCancellationException) {
+                    "Tiempo de espera agotado al conectar con ${device.name}."
+                } else {
+                    err.message ?: "No se pudo conectar con ${device.name}"
+                }
                 false
             }
             if (sessionGeneration.get() != gen) return@launch
@@ -254,7 +301,7 @@ class CastManager(
             }
 
             if (!canReuse) {
-                runCatching { existingClient?.stop() }
+                stopQuietly(existingClient)
                 mediaServer.clearMediaKeepSession(device.name)
                 disconnectCurrentClientOnly(closeClient = true)
             } else {
@@ -265,9 +312,24 @@ class CastManager(
             autoAdvancedFromEnded.set(false)
 
             val prefs = preferencesProvider()
-            val defaultAudioIdx = media.initialAudioIndex?.takeIf { idx ->
+            val requestedAudioIdx = media.initialAudioIndex?.takeIf { idx ->
                 media.audioTracks.any { it.index == idx }
             } ?: media.audioTracks.firstOrNull()?.index
+            val compat = CastMediaCompatibilityService.evaluate(
+                device = device,
+                media = media,
+                requestedAudioIndex = requestedAudioIdx,
+            )
+            val defaultAudioIdx = compat.recommendedAudioIndex
+            CastLog.event(
+                "Manager",
+                "compat.check",
+                "profile" to compat.capabilities.profile.name,
+                "switchedAudio" to compat.audioSwitchedToCompatibleTrack,
+                "needsAac" to compat.needsAudioTranscodeToAac,
+                "hevcUnsupported" to compat.videoUnsupportedHevc,
+            )
+            compat.warningNotice?.let { showCommandNotice(it) }
 
             _session.update { cur ->
                 cur.copy(
@@ -283,7 +345,7 @@ class CastManager(
                     subtitlesEnabledOnTv = null,
                     audioTracks = media.audioTracks,
                     activeAudioIndex = defaultAudioIdx,
-                    audioControlCapability = computeAudioCapability(
+                    audioControlCapability = CastCapabilityPolicy.audioCapability(
                         device = device,
                         webOsMode = media.preferredWebOsMode,
                         trackCount = media.audioTracks.size,
@@ -301,76 +363,51 @@ class CastManager(
             }
             prevTeardown?.cancel()
 
-            val textEmbeddedSpecs = media.embeddedSubtitles.filter { it.isTextBased }
-            val extractedFiles = if (media.isSourceFileComplete && textEmbeddedSpecs.isNotEmpty()) {
-                withContext(ioDispatcher) {
-                    withTimeoutOrNull(12_000L) {
-                        runCatching {
-                            MkvSubtitleExtractor.extractFromSource(
-                                context = context,
-                                sourceUri = media.sourceUri,
-                                targetTracks = textEmbeddedSpecs,
-                                cacheDir = context?.cacheDir,
-                            )
-                        }.onFailure { err ->
-                            CastLog.w("Manager", "Embedded MKV subtitle extraction failed", err)
-                        }.getOrDefault(emptyMap())
-                    } ?: emptyMap()
+            val deliveryPlan = CastRemuxPlanner.plan(
+                device = device,
+                media = media,
+                requestedAudioIndex = defaultAudioIdx,
+                advice = compat,
+            )
+            val effectiveMedia = if (deliveryPlan is CastDeliveryPlan.RemuxSelectedAudio && remuxService != null) {
+                CastLog.event(
+                    "Remux",
+                    "plan.execute",
+                    "audioIndex" to deliveryPlan.audioTrackIndex,
+                    "aac" to deliveryPlan.transcodeAudioToAac,
+                    "reason" to deliveryPlan.reason,
+                )
+                showCommandNotice("Preparando pista de audio compatible para ${device.name}…")
+                val remuxedFile = withContext(ioDispatcher) {
+                    remuxService.remux(
+                        sourceUri = media.sourceUri,
+                        audioTrackIndex = deliveryPlan.audioTrackIndex,
+                        transcodeAudioToAac = deliveryPlan.transcodeAudioToAac,
+                    )
+                }
+                if (sessionGeneration.get() != gen) return@launch
+                if (remuxedFile != null) {
+                    media.copy(
+                        sourceUri = android.net.Uri.fromFile(remuxedFile).toString(),
+                        mimeType = "video/mp4",
+                    )
+                } else {
+                    CastLog.w("Remux", "falling back to direct stream after remux returned null")
+                    media
                 }
             } else {
-                emptyMap()
+                media
             }
+
+            val prepared = mediaPublisher.prepareAndPublish(
+                device = device,
+                media = effectiveMedia,
+                prefs = prefs,
+                defaultAudioIndex = defaultAudioIdx,
+                isStillCurrent = { sessionGeneration.get() == gen },
+            )
             if (sessionGeneration.get() != gen) return@launch
-
-            val extractedItems = textEmbeddedSpecs.mapNotNull { spec ->
-                val file = extractedFiles[spec.trackNumber] ?: return@mapNotNull null
-                val langSuffix = spec.language
-                    ?.takeIf { it.isNotBlank() && !it.equals("und", ignoreCase = true) }
-                    ?.let { " [$it]" }
-                    .orEmpty()
-                PlaybackItem(
-                    uri = file.toURI().toString(),
-                    name = "${spec.label}$langSuffix.vtt",
-                )
-            }
-            val combinedSubtitles = media.subtitles + extractedItems
-            val subtitleKinds = buildMap {
-                media.subtitles.indices.forEach { idx -> put(idx, CastSubtitleKind.ExternalSidecar) }
-                extractedItems.indices.forEach { offset ->
-                    put(media.subtitles.size + offset, CastSubtitleKind.ExtractedEmbedded)
-                }
-            }
-
-            val defaultSubIdx = when {
-                media.preserveInitialSubtitle -> media.initialSubtitleIndex?.takeIf { it in combinedSubtitles.indices }
-                media.initialSubtitleIndex != null -> media.initialSubtitleIndex.takeIf { it in combinedSubtitles.indices }
-                !prefs.subtitlesEnabledByDefault || combinedSubtitles.isEmpty() -> null
-                else -> {
-                    val matchedIdx = combinedSubtitles.indexOfFirst { item ->
-                        val inferred = TrackLanguageFormatter.inferLanguageFromFilename(item.name)
-                        inferred != null && TrackLanguageFormatter.matchesLanguage(prefs.preferredSubtitleLanguage, inferred)
-                    }
-                    if (matchedIdx >= 0) matchedIdx else 0
-                }
-            }
-
-            val published = withContext(ioDispatcher) {
-                mediaServer.publish(
-                    sourceUri = media.sourceUri,
-                    mimeType = media.mimeType,
-                    title = media.title,
-                    positionMs = media.positionMs,
-                    subtitles = combinedSubtitles,
-                    activeSubtitleIndex = defaultSubIdx,
-                    subtitleStyle = media.subtitleStyle,
-                    deviceName = device.name,
-                    audioTracks = media.audioTracks,
-                    activeAudioIndex = defaultAudioIdx,
-                    subtitleKinds = subtitleKinds,
-                )
-            }
-            if (sessionGeneration.get() != gen) return@launch
-            if (published == null) {
+            if (prepared == null) {
                 _session.update {
                     it.copy(
                         connectedDevice = device,
@@ -381,20 +418,34 @@ class CastManager(
                 }
                 return@launch
             }
+            val published = prepared.published
+            val defaultSubIdx = prepared.defaultSubtitleIndex
 
             activeLease = media.leaseKey?.let { playbackLeases.acquire(it) }
             activeBookmarkUri = media.bookmarkUri
 
             val client: CastSessionClient = if (canReuse) {
-                (existingClient as? WebOsCastClient)?.setPreferredMode(media.preferredWebOsMode)
+                existingClient?.setPreferredTransportMode(media.preferredWebOsMode)
                 existingClient
             } else {
                 createClientFor(device, media.preferredWebOsMode, connGen)
             }
             activeClient = client
             activeDeviceId = device.id
+            if (client is GoogleCastClient && published.mkvSubtitleTracks.isNotEmpty()) {
+                val expectedMediaId = published.mediaId
+                mediaServer.setLiveSubtitleCuesListener(expectedMediaId) { cues ->
+                    if (connectionGeneration.get() == connGen && activeClient === client) {
+                        scope.launch(ioDispatcher) {
+                            CastCommandResult.run { client.sendLiveSubtitleCues(cues) }
+                        }
+                    }
+                }
+            } else {
+                mediaServer.setLiveSubtitleCuesListener(published.mediaId, null)
+            }
 
-            val initialSubtitleCap = computeSubtitleCapability(
+            val initialSubtitleCap = CastCapabilityPolicy.subtitleCapability(
                 device = device,
                 webOsMode = media.preferredWebOsMode,
                 hasExternalSubtitles = published.subtitles.isNotEmpty(),
@@ -409,13 +460,20 @@ class CastManager(
                     lanUrl = published.mediaUrl,
                 )
             }
+            CastLog.event(
+                "Manager", "track_catalog_write",
+                "source" to "probe",
+                "count_audio" to media.audioTracks.size,
+                "count_subs" to published.subtitles.size,
+                "media" to mediaTag(media.sourceUri),
+            )
 
             try {
                 CastLog.i("Manager", "castMedia device=${device.name}(${device.protocol}) title=${media.title} subs=${published.subtitles.size} audio=${media.audioTracks.size} defSub=$defaultSubIdx defAud=$defaultAudioIdx")
                 client.connectAndLoad(
                     device = device,
                     mediaUrl = published.mediaUrl,
-                    mimeType = media.mimeType,
+                    mimeType = effectiveMedia.mimeType,
                     title = media.title,
                     positionMs = media.positionMs,
                     subtitles = published.subtitles,
@@ -428,18 +486,23 @@ class CastManager(
                         handleRemoteUpdate(update)
                     }
                 }
-            } catch (ce: CancellationException) {
+            } catch (err: Throwable) {
+                // A client-side withTimeout expiring is a load failure, not a cancellation of this job.
+                if (err is CancellationException && (err !is TimeoutCancellationException || !isActive)) {
+                    if (activeClient === client) {
+                        disconnectCurrentClientOnly(closeClient = true)
+                    } else {
+                        scope.launch(ioDispatcher + NonCancellable) { runCatching { client.close() } }
+                    }
+                    throw err
+                }
+                CastLog.e("Manager", "castMedia(${device.name}) failed", err)
+                if (sessionGeneration.get() != gen) return@launch
+                // A failed load must not leave a live client behind; the next retry creates a fresh one.
                 if (activeClient === client) {
                     disconnectCurrentClientOnly(closeClient = true)
                 } else {
                     scope.launch(ioDispatcher + NonCancellable) { runCatching { client.close() } }
-                }
-                throw ce
-            } catch (err: Throwable) {
-                CastLog.e("Manager", "castMedia(${device.name}) failed", err)
-                if (sessionGeneration.get() != gen) return@launch
-                if (activeClient === client) {
-                    releaseMediaLeasesOnly()
                 }
                 mediaServer.clearMediaKeepSession(device.name)
                 _session.update {
@@ -448,7 +511,11 @@ class CastManager(
                         pairingPromptDeviceName = null,
                         activeModeLabel = "Error de conexión",
                         status = CastPlaybackStatus.Error,
-                        errorMessage = err.message ?: "No se pudo conectar con ${device.name}",
+                        errorMessage = if (err is TimeoutCancellationException) {
+                            "Tiempo de espera agotado al conectar con ${device.name}."
+                        } else {
+                            err.message ?: "No se pudo conectar con ${device.name}"
+                        },
                     )
                 }
             }
@@ -467,7 +534,7 @@ class CastManager(
                         activeWebOsMode = resolvedMode,
                         activeModeLabel = modeLabel,
                         pairingPromptDeviceName = pairingName,
-                        audioControlCapability = computeAudioCapability(
+                        audioControlCapability = CastCapabilityPolicy.audioCapability(
                             device = device,
                             webOsMode = resolvedMode,
                             trackCount = cur.audioTracks.size,
@@ -476,76 +543,24 @@ class CastManager(
                 }
             }
         }
-        clientFactory?.let { factory ->
-            return factory(device, preferredMode, onModeResolved)
-        }
-        return when (device.protocol) {
-            CastProtocol.GoogleCast -> GoogleCastClient()
-            CastProtocol.Dlna -> DlnaCastClient()
-            CastProtocol.WebOs -> WebOsCastClient(
-                mediaServer = mediaServer,
-                ssapKeyStore = ssapKeyStore,
-                initialPreferredMode = preferredMode,
-                onModeResolved = onModeResolved,
-            )
-        }
-    }
-
-    private fun computeAudioCapability(
-        device: CastDevice,
-        webOsMode: WebOsCastMode,
-        trackCount: Int,
-    ): CastAudioControlCapability {
-        if (trackCount == 1) return CastAudioControlCapability.SingleTrack
-        return when (device.protocol) {
-            CastProtocol.GoogleCast -> CastAudioControlCapability.NativeSwitch
-            CastProtocol.Dlna -> CastAudioControlCapability.AssistedRemoteMenu
-            CastProtocol.WebOs -> when (webOsMode) {
-                WebOsCastMode.Dlna -> CastAudioControlCapability.AssistedRemoteMenu
-                WebOsCastMode.ReceiverApp, WebOsCastMode.Browser, WebOsCastMode.Auto ->
-                    if (trackCount == 0 && !device.hasCiniToTvApp && device.hasDlna) {
-                        CastAudioControlCapability.AssistedRemoteMenu
-                    } else {
-                        CastAudioControlCapability.NativeSwitch
-                    }
-            }
-        }
-    }
-
-    private fun computeSubtitleCapability(
-        device: CastDevice,
-        webOsMode: WebOsCastMode,
-        hasExternalSubtitles: Boolean,
-    ): CastSubtitleControlCapability = when (device.protocol) {
-        CastProtocol.GoogleCast -> if (hasExternalSubtitles) {
-            CastSubtitleControlCapability.ExternalTrackSelect
-        } else {
-            CastSubtitleControlCapability.Unsupported
-        }
-        CastProtocol.Dlna -> if (hasExternalSubtitles) {
-            CastSubtitleControlCapability.MixedExternalAndNative
-        } else if (device.renderingControlUrl != null) {
-            CastSubtitleControlCapability.DlnaNativeToggle
-        } else {
-            CastSubtitleControlCapability.Unsupported
-        }
-        CastProtocol.WebOs -> when (webOsMode) {
-            WebOsCastMode.Dlna -> if (hasExternalSubtitles) {
-                CastSubtitleControlCapability.MixedExternalAndNative
-            } else {
-                CastSubtitleControlCapability.DlnaNativeToggle
-            }
-            WebOsCastMode.ReceiverApp, WebOsCastMode.Browser, WebOsCastMode.Auto -> if (hasExternalSubtitles) {
-                CastSubtitleControlCapability.ExternalTrackSelect
-            } else {
-                CastSubtitleControlCapability.Unsupported
-            }
-        }
+        return driverRegistry.createClient(
+            device = device,
+            preferredMode = preferredMode,
+            onModeResolved = onModeResolved,
+        )
     }
 
     fun switchWebOsMode(mode: WebOsCastMode) {
-        val dev = _session.value.connectedDevice ?: return
-        if (dev.protocol != CastProtocol.WebOs) return
+        val dev = _session.value.connectedDevice ?: run {
+            val noSession = CastCommandResult.Failed(IllegalStateException("no connected TV"))
+            CastLog.w("Manager", "switchWebOsMode($mode) ignored: no connected TV")
+            reportCommandFailure("switchWebOsMode($mode)", noSession, "No hay una sesión de TV activa.")
+            return
+        }
+        if (dev.protocol != CastProtocol.WebOs) {
+            CastLog.w("Manager", "switchWebOsMode($mode) ignored: device protocol=${dev.protocol}")
+            return
+        }
         val src = currentSource
         if (src == null) {
             connectDevice(dev, preferredMode = mode)
@@ -564,7 +579,12 @@ class CastManager(
     }
 
     fun retryCast() {
-        val dev = _session.value.connectedDevice ?: return
+        val dev = _session.value.connectedDevice ?: run {
+            val noSession = CastCommandResult.Failed(IllegalStateException("no connected TV"))
+            CastLog.w("Manager", "retryCast ignored: no connected TV")
+            reportCommandFailure("retryCast", noSession, "No hay una sesión de TV activa.")
+            return
+        }
         val src = currentSource ?: return connectDevice(dev, _session.value.activeWebOsMode)
         castMedia(
             device = dev,
@@ -578,19 +598,36 @@ class CastManager(
     }
 
     fun togglePlayPause() {
-        val current = _session.value.status
+        val playing = _session.value.status == CastPlaybackStatus.Playing
+        val client = activeClient
         scope.launch {
-            runCatching {
-                if (current == CastPlaybackStatus.Playing) activeClient?.pause() else activeClient?.play()
+            val result = CastCommandResult.run {
+                val c = checkNotNull(client) { "no active TV session" }
+                if (playing) c.pause() else c.play()
+            }
+            logCommandOutcome("togglePlayPause", result as? CastCommandResult.Failed)
+            if (result is CastCommandResult.Failed) {
+                reportCommandFailure("togglePlayPause", result, "El TV no respondió al comando de reproducción.")
             }
         }
     }
 
     fun seekTo(positionMs: Long) {
-        val targetMs = positionMs.coerceAtLeast(0L)
+        val durationMs = _session.value.durationMs
+        val targetMs = positionMs.coerceAtLeast(0L).let { if (durationMs > 0L) it.coerceAtMost(durationMs) else it }
+        val previousMs = _session.value.positionMs
+        optimisticPositionTargetMs = targetMs
+        optimisticPositionUntilMs = nowMs() + OPTIMISTIC_WINDOW_MS
         _session.update { it.copy(positionMs = targetMs) }
+        val client = activeClient
         scope.launch {
-            runCatching { activeClient?.seekTo(targetMs) }
+            val result = CastCommandResult.run { checkNotNull(client) { "no active TV session" }.seekTo(targetMs) }
+            logCommandOutcome("seekTo", result as? CastCommandResult.Failed)
+            if (result is CastCommandResult.Failed) {
+                optimisticPositionUntilMs = 0L
+                _session.update { if (it.positionMs == targetMs) it.copy(positionMs = previousMs) else it }
+                reportCommandFailure("seekTo($targetMs)", result, "No se pudo mover la reproducción en el TV.")
+            }
         }
     }
 
@@ -598,73 +635,145 @@ class CastManager(
 
     fun setVolume(fraction: Float) {
         val clamped = fraction.coerceIn(0f, 1f)
+        val previous = _session.value.volume
+        optimisticVolumeUntilMs = nowMs() + OPTIMISTIC_VOLUME_WINDOW_MS
         _session.update { it.copy(volume = clamped) }
-        scope.launch { runCatching { activeClient?.setVolume(clamped) } }
+        val client = activeClient
+        CastLog.i("Manager", "setVolume(${(clamped * 100).toInt()}) client=${client?.javaClass?.simpleName}")
+        scope.launch {
+            val result = CastCommandResult.run { checkNotNull(client) { "no active TV session" }.setVolume(clamped) }
+            logCommandOutcome("setVolume", result as? CastCommandResult.Failed)
+            if (result is CastCommandResult.Failed) {
+                optimisticVolumeUntilMs = 0L
+                _session.update { if (it.volume == clamped) it.copy(volume = previous) else it }
+                reportCommandFailure("setVolume($clamped)", result, "No se pudo cambiar el volumen del TV.")
+            }
+        }
     }
 
     fun setMuted(muted: Boolean) {
+        val previous = _session.value.isMuted
+        optimisticVolumeUntilMs = nowMs() + OPTIMISTIC_VOLUME_WINDOW_MS
+        CastLog.i("Manager", "setMuted($muted)")
         _session.update { it.copy(isMuted = muted) }
-        scope.launch { runCatching { activeClient?.setMuted(muted) } }
+        val client = activeClient
+        scope.launch {
+            val result = CastCommandResult.run { checkNotNull(client) { "no active TV session" }.setMuted(muted) }
+            logCommandOutcome("setMuted", result as? CastCommandResult.Failed)
+            if (result is CastCommandResult.Failed) {
+                optimisticVolumeUntilMs = 0L
+                _session.update { if (it.isMuted == muted) it.copy(isMuted = previous) else it }
+                reportCommandFailure("setMuted($muted)", result, "No se pudo cambiar el volumen del TV.")
+            }
+        }
     }
+
+    /**
+     * Logs a failed TV command and, when [userMessage] is set, shows it as a transient notice. The notice lives
+     * apart from `errorMessage` because polls clear that one as soon as the TV reports Playing again.
+     */
+    private fun reportCommandFailure(name: String, failure: CastCommandResult.Failed, userMessage: String?) {
+        CastLog.w("Manager", "$name failed", failure.cause)
+        if (userMessage == null) return
+        showCommandNotice(userMessage)
+    }
+
+    private fun showCommandNotice(userMessage: String) {
+        _session.update { it.copy(commandNotice = userMessage) }
+        commandNoticeClearJob?.cancel()
+        commandNoticeClearJob = scope.launch {
+            delay(COMMAND_NOTICE_DURATION_MS)
+            _session.update { if (it.commandNotice == userMessage) it.copy(commandNotice = null) else it }
+        }
+    }
+
+    /** Structured outcome of a user command; [failure] null means the command was accepted. */
+    private fun logCommandOutcome(cmd: String, failure: CastCommandResult.Failed?) {
+        if (failure == null) {
+            CastLog.event("Manager", "command_result", "cmd" to cmd, "outcome" to "ok")
+        } else {
+            CastLog.event(
+                "Manager", "command_result",
+                "cmd" to cmd,
+                "outcome" to "failed",
+                "error_class" to failure.cause.javaClass.simpleName,
+            )
+        }
+    }
+
+    /** Short, non-secret media tag for logs: the source URI may carry tokens, so only a hash prefix is printed. */
+    private fun mediaTag(sourceUri: String?): String? =
+        sourceUri?.let { Integer.toHexString(it.hashCode()).take(8) }
 
     fun selectSubtitleIndex(index: Int?) {
         CastLog.i("Manager", "selectSubtitleIndex=$index")
         val previousIndex = _session.value.activeSubtitleIndex
+        val client = activeClient
+        val expectedConnGen = connectionGeneration.get()
         mediaServer.updateSubtitleSelection(index)
         _session.update { it.copy(activeSubtitleIndex = index) }
         scope.launch {
-            runCatching { activeClient?.selectSubtitleIndex(index) }
-                .onFailure { err ->
-                    CastLog.w("Manager", "selectSubtitleIndex($index) failed", err)
-                    mediaServer.updateSubtitleSelection(previousIndex)
-                    _session.update {
-                        it.copy(
-                            activeSubtitleIndex = previousIndex,
-                            errorMessage = err.message ?: "No se pudo cambiar el subtítulo.",
-                        )
-                    }
-                }
+            val result = CastCommandResult.run { checkNotNull(client) { "no active TV session" }.selectSubtitleIndex(index) }
+            if (connectionGeneration.get() != expectedConnGen) return@launch
+            logCommandOutcome("selectSubtitleIndex", result as? CastCommandResult.Failed)
+            if (result is CastCommandResult.Failed) {
+                mediaServer.updateSubtitleSelection(previousIndex)
+                _session.update { it.copy(activeSubtitleIndex = previousIndex) }
+                reportCommandFailure("selectSubtitleIndex($index)", result, "No se pudo cambiar el subtítulo.")
+            }
         }
     }
 
     fun setTvSubtitlesEnabled(enabled: Boolean) {
         val prev = _session.value.subtitlesEnabledOnTv
         val client = activeClient ?: run {
-            _session.update {
-                it.copy(
-                    subtitlesEnabledOnTv = prev,
-                    errorMessage = "No hay una sesión de TV activa.",
-                )
-            }
+            _session.update { it.copy(subtitlesEnabledOnTv = prev) }
+            val noSession = CastCommandResult.Failed(IllegalStateException("no active TV session"))
+            logCommandOutcome("setTvSubtitlesEnabled", noSession)
+            reportCommandFailure(
+                "setTvSubtitlesEnabled($enabled)",
+                noSession,
+                "No hay una sesión de TV activa.",
+            )
             return
         }
         val expectedConnGen = connectionGeneration.get()
         _session.update { it.copy(subtitlesEnabledOnTv = enabled) }
         scope.launch(ioDispatcher) {
-            val result = runCatching { client.setNativeSubtitlesEnabled(enabled) }
+            var accepted = false
+            val result = CastCommandResult.run { accepted = client.setNativeSubtitlesEnabled(enabled) }
             if (connectionGeneration.get() != expectedConnGen) return@launch
-            val ok = result.getOrDefault(false)
-            if (!ok) {
-                val err = result.exceptionOrNull()
-                if (err != null) {
-                    CastLog.w("Manager", "setTvSubtitlesEnabled($enabled) failed", err)
+            val failure = (result as? CastCommandResult.Failed)
+                ?: if (!accepted) {
+                    CastCommandResult.Failed(IllegalStateException("setNativeSubtitlesEnabled($enabled) returned false"))
                 } else {
-                    CastLog.w("Manager", "setTvSubtitlesEnabled($enabled) returned false")
+                    null
                 }
-                _session.update { cur ->
-                    cur.copy(
-                        subtitlesEnabledOnTv = prev,
-                        errorMessage = err?.message ?: "El TV no permite cambiar los subtítulos desde la app.",
-                    )
-                }
+            logCommandOutcome("setTvSubtitlesEnabled", failure)
+            if (failure != null) {
+                _session.update { cur -> cur.copy(subtitlesEnabledOnTv = prev) }
+                reportCommandFailure(
+                    "setTvSubtitlesEnabled($enabled)",
+                    failure,
+                    "El TV no permite cambiar los subtítulos desde la app.",
+                )
             }
         }
     }
 
     fun addLocalSubtitle(item: PlaybackItem) {
-        val addedTrack = mediaServer.addLocalSubtitle(item) ?: return
+        val addedTrack = mediaServer.addLocalSubtitle(item) ?: run {
+            val noMedia = CastCommandResult.Failed(IllegalStateException("no active mediaServer snapshot"))
+            CastLog.w("Manager", "addLocalSubtitle(${item.name}) failed: no active mediaServer snapshot")
+            reportCommandFailure(
+                "addLocalSubtitle(${item.name})",
+                noMedia,
+                "No hay una reproducción activa en el TV para cargar subtítulos.",
+            )
+            return
+        }
         currentSource = currentSource?.let { src ->
-            src.copy(subtitles = src.subtitles + item)
+            src.copy(subtitles = (src.subtitles + item).distinctBy { it.uri })
         }
         _session.update { cur ->
             val updated = cur.subtitles.filterNot { it.index == addedTrack.index } + addedTrack
@@ -685,6 +794,41 @@ class CastManager(
 
     fun selectAudioIndex(index: Int) {
         val snapshot = _session.value
+        val dev = snapshot.connectedDevice
+        val src = currentSource
+        if (snapshot.audioControlCapability != CastAudioControlCapability.NativeSwitch &&
+            dev != null &&
+            dev.protocol == CastProtocol.GoogleCast &&
+            snapshot.audioTracks.size > 1
+        ) {
+            if (src != null && mediaServer.canPatchMkvAudio()) {
+                CastLog.i("Manager", "selectAudioIndex($index): reloading Chromecast via in-place MKV track patch at ${snapshot.positionMs}ms")
+                showCommandNotice("Cambiando pista de audio…")
+                castMedia(
+                    device = dev,
+                    media = src.copy(
+                        positionMs = snapshot.positionMs,
+                        initialAudioIndex = index,
+                        initialSubtitleIndex = snapshot.activeSubtitleIndex,
+                        preserveInitialSubtitle = true,
+                    ),
+                )
+            } else if (src != null && src.isSourceFileComplete && remuxService != null) {
+                CastLog.i("Manager", "selectAudioIndex($index): reloading via phone-side remux at ${snapshot.positionMs}ms")
+                castMedia(
+                    device = dev,
+                    media = src.copy(
+                        positionMs = snapshot.positionMs,
+                        initialAudioIndex = index,
+                        initialSubtitleIndex = snapshot.activeSubtitleIndex,
+                        preserveInitialSubtitle = true,
+                    ),
+                )
+            } else {
+                showCommandNotice("Para cambiar la pista de audio en Chromecast, descarga el video completo.")
+            }
+            return
+        }
         when (snapshot.audioControlCapability) {
             CastAudioControlCapability.SingleTrack,
             CastAudioControlCapability.None,
@@ -696,51 +840,116 @@ class CastManager(
         }
         CastLog.i("Manager", "selectAudioIndex=$index")
         val previousIndex = snapshot.activeAudioIndex
+        val client = activeClient
+        val expectedConnGen = connectionGeneration.get()
         _session.update { it.copy(activeAudioIndex = index) }
         scope.launch {
-            runCatching { activeClient?.selectAudioTrack(index) }
-                .onFailure { err ->
-                    CastLog.w("Manager", "selectAudioIndex($index) failed", err)
-                    _session.update {
-                        it.copy(
-                            activeAudioIndex = previousIndex,
-                            errorMessage = err.message ?: "No se pudo cambiar la pista de audio.",
-                        )
-                    }
-                }
+            val result = CastCommandResult.run { checkNotNull(client) { "no active TV session" }.selectAudioTrack(index) }
+            if (connectionGeneration.get() != expectedConnGen) return@launch
+            logCommandOutcome("selectAudioIndex", result as? CastCommandResult.Failed)
+            if (result is CastCommandResult.Failed) {
+                _session.update { it.copy(activeAudioIndex = previousIndex) }
+                reportCommandFailure("selectAudioIndex($index)", result, "No se pudo cambiar la pista de audio.")
+            }
+        }
+    }
+
+    /**
+     * Pushes the phone's track lists into the cast session when the TV snapshot has none. Playback is not touched,
+     * and lists already reported by the probe or the TV are kept (see [CastSessionReducer.applyTrackCatalog]).
+     */
+    fun updateTrackCatalog(
+        sourceUri: String,
+        audioTracks: List<CastAudioTrack>,
+        preferredAudioIndex: Int?,
+        embeddedSubtitleLabels: List<String>,
+    ) {
+        if (audioTracks.isEmpty() && embeddedSubtitleLabels.isEmpty()) return
+        var audioFilled = false
+        var subtitlesFilled = false
+        var written = _session.value
+        _session.update { cur ->
+            val next = CastSessionReducer.applyTrackCatalog(
+                current = cur,
+                sourceUri = sourceUri,
+                audioTracks = audioTracks,
+                preferredAudioIndex = preferredAudioIndex,
+                embeddedSubtitleLabels = embeddedSubtitleLabels,
+            )
+            audioFilled = cur.audioTracks.isEmpty() && next.audioTracks.isNotEmpty()
+            subtitlesFilled = cur.embeddedSubtitleLabels.isEmpty() && next.embeddedSubtitleLabels.isNotEmpty()
+            written = next
+            next
+        }
+        if (audioFilled) mediaServer.updateAudioTracks(sourceUri, audioTracks)
+        if (audioFilled || subtitlesFilled) {
+            CastLog.event(
+                "Manager", "track_catalog_write",
+                "source" to "phone",
+                "count_audio" to written.audioTracks.size,
+                "count_subs" to written.embeddedSubtitleLabels.size,
+                "media" to mediaTag(sourceUri),
+            )
         }
     }
 
     fun sendTvRemoteKey(key: WebOsRemoteKey) {
-        scope.launch { runCatching { activeClient?.sendTvRemoteKey(key) } }
+        val client = activeClient
+        scope.launch {
+            var accepted = true
+            val result = CastCommandResult.run {
+                accepted = checkNotNull(client) { "no active TV session" }.sendTvRemoteKey(key) != false
+            }
+            val failure = (result as? CastCommandResult.Failed)
+                ?: if (!accepted) {
+                    CastCommandResult.Failed(IllegalStateException("sendTvRemoteKey($key) not accepted by TV"))
+                } else {
+                    null
+                }
+            logCommandOutcome("sendTvRemoteKey", failure)
+            if (failure != null) {
+                reportCommandFailure("sendTvRemoteKey($key)", failure, "El TV no respondió al control remoto.")
+            }
+        }
     }
 
     fun updateSubtitleStyle(style: SubtitleStyleConfig) {
         currentSource = currentSource?.copy(subtitleStyle = style)
         mediaServer.updateSubtitleStyle(style)
+        val client = activeClient ?: return
+        val expectedConnGen = connectionGeneration.get()
         scope.launch(ioDispatcher) {
-            runCatching { activeClient?.updateSubtitleStyle(style) }
-                .onFailure { CastLog.w("Manager", "updateSubtitleStyle failed", it) }
+            val result = CastCommandResult.run { client.updateSubtitleStyle(style) }
+            if (connectionGeneration.get() != expectedConnGen) return@launch
+            logCommandOutcome("updateSubtitleStyle", result as? CastCommandResult.Failed)
+            if (result is CastCommandResult.Failed) {
+                reportCommandFailure(
+                    "updateSubtitleStyle",
+                    result,
+                    "No se pudo actualizar el estilo de subtítulos en el TV.",
+                )
+            }
         }
     }
 
     /** Stops the currently playing video on TV while keeping the TV session connected in standby. */
     fun stopPlaybackKeepConnection(): Long {
         val dev = _session.value.connectedDevice ?: return 0L
+        CastLog.i("Manager", "stopPlaybackKeepConnection device=${dev.name}")
         val stopGen = sessionGeneration.incrementAndGet()
         connectJob?.cancel()
         connectJob = null
 
         val pos = _session.value.positionMs
         val dur = _session.value.durationMs
-        activeBookmarkUri?.let { bUri -> onProgressBookmark(bUri, pos, dur) }
+        saveBookmark(activeBookmarkUri, pos, dur)
 
         val client = activeClient
         releaseMediaLeasesOnly()
         currentSource = null
 
         scope.launch(ioDispatcher) {
-            runCatching { client?.stop() }
+            stopQuietly(client)
             if (client != null) delay(350L)
             if (sessionGeneration.get() == stopGen) {
                 mediaServer.clearMediaKeepSession(dev.name)
@@ -748,6 +957,7 @@ class CastManager(
         }
         _session.update { cur ->
             cur.copy(
+                isConnectingDevice = false,
                 status = CastPlaybackStatus.Idle,
                 mediaTitle = "",
                 activeSourceUri = null,
@@ -771,6 +981,7 @@ class CastManager(
 
     /** Fully disconnects from the TV and stops the local HTTP bridge. */
     fun disconnectDevice(): Long {
+        CastLog.i("Manager", "disconnectDevice device=${_session.value.connectedDevice?.name}")
         sessionGeneration.incrementAndGet()
         connectionGeneration.incrementAndGet()
         connectJob?.cancel()
@@ -779,7 +990,7 @@ class CastManager(
 
         val pos = _session.value.positionMs
         val dur = _session.value.durationMs
-        activeBookmarkUri?.let { bUri -> onProgressBookmark(bUri, pos, dur) }
+        saveBookmark(activeBookmarkUri, pos, dur)
 
         val clientToStop = activeClient
         val stopToken = mediaServer.currentSessionToken()
@@ -797,11 +1008,12 @@ class CastManager(
 
         teardownJob = scope.launch(ioDispatcher) {
             try {
-                runCatching { clientToStop?.stop() }
+                stopQuietly(clientToStop)
                 if (clientToStop != null) delay(500L)
             } finally {
                 withContext(NonCancellable) {
                     runCatching { clientToStop?.close() }
+                        .onFailure { CastLog.w("Manager", "client close failed during disconnect", it) }
                     if (stopToken.isNotEmpty() && _session.value.connectedDevice == null) {
                         mediaServer.stop(stopToken)
                     }
@@ -818,7 +1030,7 @@ class CastManager(
     }
 
     fun shutdown() {
-        stopDiscovery()
+        discovery?.shutdown()
         disconnectDevice()
     }
 
@@ -826,86 +1038,74 @@ class CastManager(
         if (update.errorMessage != null || update.status == CastPlaybackStatus.Error || update.ended) {
             CastLog.w("Manager", "remoteUpdate status=${update.status} ended=${update.ended} err=${update.errorMessage}")
         }
-        _session.update { current ->
-            val mediaActive = current.activeSourceUri != null
-            val nextStatus = if (mediaActive) (update.status ?: current.status) else current.status
-            val nextPos = when {
-                !mediaActive -> current.positionMs
-                update.status == CastPlaybackStatus.Error -> current.positionMs
-                update.status != null && update.positionMs >= 0L -> update.positionMs
-                update.positionMs > 0L -> update.positionMs
-                else -> current.positionMs
-            }
-            val nextDur = if (mediaActive && update.durationMs > 0L) update.durationMs else current.durationMs
-            val incomingTracks = update.audioTracksUpdate
-            val nextTracks = if (
-                mediaActive &&
-                incomingTracks != null &&
-                !(incomingTracks.size <= 1 && current.audioTracks.size > 1)
-            ) {
-                incomingTracks
-            } else {
-                current.audioTracks
-            }
-            val nextHasTvApp = update.hasCiniToTvApp ?: current.hasCiniToTvApp
-            val nextCapability = when {
-                mediaActive && update.audioCapabilityOverride != null -> update.audioCapabilityOverride
-                mediaActive && incomingTracks != null && incomingTracks.size > 1 -> CastAudioControlCapability.NativeSwitch
-                else -> current.audioControlCapability
-            }
-            val nextSubtitlesEnabledOnTv = if (mediaActive) {
-                update.subtitleEnabledOnTv ?: current.subtitlesEnabledOnTv
-            } else {
-                current.subtitlesEnabledOnTv
-            }
-            val nextSubtitleCapability = if (mediaActive) {
-                update.subtitleCapabilityOverride ?: current.subtitleControlCapability
-            } else {
-                current.subtitleControlCapability
-            }
-            val nextError = when {
-                !mediaActive -> current.errorMessage
-                nextStatus == CastPlaybackStatus.Playing || nextStatus == CastPlaybackStatus.Buffering -> null
-                update.errorMessage != null -> update.errorMessage
-                else -> current.errorMessage
-            }
-            current.copy(
-                status = nextStatus,
-                positionMs = nextPos,
-                durationMs = nextDur,
-                volume = update.volume ?: current.volume,
-                isMuted = update.isMuted ?: current.isMuted,
-                activeSubtitleIndex = if (mediaActive && update.hasSubtitleOverride) update.subtitleOverrideIndex else current.activeSubtitleIndex,
-                subtitleControlCapability = nextSubtitleCapability,
-                subtitlesEnabledOnTv = nextSubtitlesEnabledOnTv,
-                activeAudioIndex = if (mediaActive && update.hasAudioOverride) update.audioOverrideIndex else current.activeAudioIndex,
-                audioTracks = nextTracks,
-                audioControlCapability = nextCapability,
-                hasSsapControl = update.ssapConnected ?: current.hasSsapControl,
-                hasCiniToTvApp = nextHasTvApp,
-                errorMessage = nextError,
+        val now = nowMs()
+        val guards = OptimisticGuards(
+            position = now < optimisticPositionUntilMs,
+            positionTargetMs = optimisticPositionTargetMs,
+            volume = now < optimisticVolumeUntilMs,
+        )
+        val audioBefore = _session.value.audioTracks
+        _session.update { current -> CastSessionReducer.applyRemoteUpdate(current, update, guards) }
+        val snapshot = _session.value
+        if (snapshot.audioTracks !== audioBefore) {
+            CastLog.event(
+                "Manager", "track_catalog_write",
+                "source" to "tv_report",
+                "count_audio" to snapshot.audioTracks.size,
+                "count_subs" to snapshot.subtitles.size,
+                "media" to mediaTag(snapshot.activeSourceUri),
             )
         }
-        val snapshot = _session.value
         if (snapshot.activeSourceUri == null) return
-        val now = System.currentTimeMillis()
         if (now - lastPersistedAtMs >= 3_000L && update.positionMs > 0L) {
             lastPersistedAtMs = now
-            activeBookmarkUri?.let { uri ->
-                onProgressBookmark(uri, update.positionMs, update.durationMs)
-            }
+            saveBookmark(activeBookmarkUri, update.positionMs, update.durationMs)
         }
         if (update.ended && snapshot.hasNextEpisode && autoAdvancedFromEnded.compareAndSet(false, true)) {
             val nextIdx = snapshot.currentPlaylistIndex + 1
             _autoNextEpisodeRequests.tryEmit(nextIdx)
-            onRequestNextEpisode(nextIdx)
+        }
+    }
+
+    /**
+     * Persisting progress is best-effort: it runs inside teardown and inside protocol-client callbacks, where a
+     * thrown exception would abort the disconnect or kill the client's reader/poll thread.
+     */
+    private fun saveBookmark(bookmarkUri: String?, positionMs: Long, durationMs: Long) {
+        if (bookmarkUri == null) return
+        try {
+            onProgressBookmark(bookmarkUri, positionMs, durationMs)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            CastLog.w("Manager", "bookmark save failed", err)
+        }
+    }
+
+    /**
+     * Best-effort `stop()` of a client that is being replaced or torn down. A failing TV is only logged, but
+     * cancellation must propagate: swallowing it lets a superseded job keep writing session state after the
+     * user already disconnected.
+     */
+    private suspend fun stopQuietly(client: CastSessionClient?) {
+        try {
+            client?.stop()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            CastLog.w("Manager", "client stop failed", err)
         }
     }
 
     private fun releaseMediaLeasesOnly() {
-        activeLease?.close()
-        activeLease = null
-        activeBookmarkUri = null
+        try {
+            activeLease?.close()
+        } catch (err: Throwable) {
+            CastLog.w("Manager", "activeLease close failed", err)
+        } finally {
+            activeLease = null
+            activeBookmarkUri = null
+        }
     }
 
     private fun disconnectCurrentClientOnly(closeClient: Boolean) {
@@ -916,9 +1116,22 @@ class CastManager(
             if (clientToClose != null) {
                 scope.launch(ioDispatcher + NonCancellable) {
                     runCatching { clientToClose.close() }
+                        .onFailure { CastLog.w("Manager", "client close failed during replace", it) }
                 }
             }
         }
         releaseMediaLeasesOnly()
     }
 }
+
+/** How long TV polls that contradict a just-issued seek are ignored. */
+private const val OPTIMISTIC_WINDOW_MS = 1_500L
+
+/**
+ * How long TV polls that contradict a just-issued volume/mute are ignored.
+ * Must exceed the SSAP audio poll interval (4.5 s), or a stale poll snaps the slider back.
+ */
+private const val OPTIMISTIC_VOLUME_WINDOW_MS = 5_000L
+
+/** How long a failed-command notice stays on screen. */
+private const val COMMAND_NOTICE_DURATION_MS = 4_000L

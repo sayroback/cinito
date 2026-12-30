@@ -1,5 +1,6 @@
 package org.cinito.online.cast
 
+import androidx.compose.runtime.Immutable
 import org.cinito.online.metadata.AudioLanguageTag
 import org.cinito.online.settings.SubtitleStyleConfig
 import webtor.app.PlaybackItem
@@ -19,14 +20,16 @@ enum class CastVendor(val label: String) {
     Generic("Smart TV"),
 }
 
-enum class WebOsCastMode(val label: String) {
+enum class CastTransportMode(val label: String) {
     Auto("Automático"),
     ReceiverApp("App CiniTo TV"),
     Dlna("DLNA Hardware"),
     Browser("Navegador webOS"),
 }
 
-enum class WebOsRemoteKey(val buttonName: String) {
+typealias WebOsCastMode = CastTransportMode
+
+enum class TvRemoteKey(val buttonName: String) {
     UP("UP"),
     DOWN("DOWN"),
     LEFT("LEFT"),
@@ -38,6 +41,17 @@ enum class WebOsRemoteKey(val buttonName: String) {
     CC("CC"),
     MENU("MENU"),
 }
+
+typealias WebOsRemoteKey = TvRemoteKey
+
+@Immutable
+data class CastSessionCapabilities(
+    val supportsRemoteDpad: Boolean = false,
+    val canSwitchTransportMode: Boolean = false,
+    val availableTransportModes: List<CastTransportMode> = emptyList(),
+    val fallbackTransportMode: CastTransportMode? = null,
+    val hasDedicatedReceiverApp: Boolean = false,
+)
 
 enum class CastAudioControlCapability {
     NativeSwitch,
@@ -60,6 +74,7 @@ enum class CastSubtitleKind {
     NativeEmbedded,
 }
 
+@Immutable
 data class CastDevice(
     val id: String,
     val name: String,
@@ -86,6 +101,7 @@ enum class CastPlaybackStatus {
     Error,
 }
 
+@Immutable
 data class CastSubtitleTrack(
     val index: Int,
     val name: String,
@@ -104,6 +120,7 @@ data class EmbeddedSubtitleSpec(
     val isTextBased: Boolean,
 )
 
+@Immutable
 data class CastAudioTrack(
     val index: Int,
     val name: String,
@@ -134,6 +151,7 @@ data class CastMediaSource(
     val isSourceFileComplete: Boolean = false,
 )
 
+@Immutable
 data class CastSessionState(
     val isDiscovering: Boolean = false,
     val isConnectingDevice: Boolean = false,
@@ -164,10 +182,14 @@ data class CastSessionState(
     val playlist: List<PlaybackItem> = emptyList(),
     val currentPlaylistIndex: Int = 0,
     val errorMessage: String? = null,
+    /** One-shot feedback for a failed remote command (seek, play/pause). Auto-clears; never replaces [errorMessage]. */
+    val commandNotice: String? = null,
 ) {
     val isConnected: Boolean get() = connectedDevice != null
     val hasActiveMedia: Boolean get() = activeSourceUri != null
     val isIdleOnTv: Boolean get() = isConnected && !hasActiveMedia && status == CastPlaybackStatus.Idle
     val hasNextEpisode: Boolean get() = playlist.size > 1 && currentPlaylistIndex in 0 until (playlist.size - 1)
     val hasPreviousEpisode: Boolean get() = playlist.size > 1 && currentPlaylistIndex > 0
+    val isBrowserConstrainedTarget: Boolean get() = isConnected && activeWebOsMode == CastTransportMode.Browser
+    val capabilities: CastSessionCapabilities get() = CastCapabilityPolicy.sessionCapabilities(this)
 }

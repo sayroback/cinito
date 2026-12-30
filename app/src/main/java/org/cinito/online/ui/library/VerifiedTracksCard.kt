@@ -58,6 +58,9 @@ import org.cinito.online.metadata.ProbedTrack
 import org.cinito.online.player.TrackLanguageFormatter
 import org.cinito.online.search.SearchUtils
 import org.cinito.online.ui.theme.CinemaColors
+import org.cinito.online.ui.theme.CinemaRadius
+import org.cinito.online.ui.theme.CinemaSizes
+import org.cinito.online.ui.theme.CinemaSpacing
 import webtor.app.WebtorApp
 import java.util.Locale
 
@@ -66,7 +69,7 @@ fun languageBadgeColors(tag: AudioLanguageTag): Pair<Color, Color> = when (tag) 
     AudioLanguageTag.SpanishGeneric -> CinemaColors.PrimaryMuted to CinemaColors.PrimarySoft
     AudioLanguageTag.Castellano -> CinemaColors.Gold.copy(alpha = 0.22f) to CinemaColors.Gold
     AudioLanguageTag.SubSpanish -> Color(0xFF9C7BFF).copy(alpha = 0.22f) to Color(0xFFCDB9FF)
-    AudioLanguageTag.Other -> CinemaColors.SurfaceBright to CinemaColors.TextSecondary
+    AudioLanguageTag.Other, AudioLanguageTag.Unknown -> CinemaColors.SurfaceBright to CinemaColors.TextSecondary
 }
 
 @Composable
@@ -94,7 +97,7 @@ fun AudioLanguageBadge(
     }
     Surface(
         modifier = if (onClick != null) modifier.clickable(onClick = onClick) else modifier,
-        shape = RoundedCornerShape(7.dp),
+        shape = RoundedCornerShape(CinemaRadius.sm),
         color = bg,
         border = BorderStroke(
             width = 1.dp,
@@ -102,16 +105,16 @@ fun AudioLanguageBadge(
         ),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            modifier = Modifier.padding(horizontal = CinemaSpacing.xs, vertical = CinemaSpacing.xxs),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
         ) {
             if (verifiedProbe != null) {
                 Icon(
                     imageVector = Icons.Default.CheckCircle,
                     contentDescription = "Pistas verificadas",
                     tint = fg,
-                    modifier = Modifier.size(12.dp),
+                    modifier = Modifier.size(CinemaSpacing.sm),
                 )
             }
             Text(
@@ -131,7 +134,7 @@ fun AudioLanguageBadge(
                     imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
                     contentDescription = if (expanded) "Ocultar pistas" else "Ver pistas",
                     tint = fg,
-                    modifier = Modifier.size(14.dp),
+                    modifier = Modifier.size(CinemaSpacing.sm),
                 )
             }
         }
@@ -151,18 +154,18 @@ fun VerifiedAudioSummaryPill(
     if (isProbing) {
         Surface(
             modifier = modifier,
-            shape = RoundedCornerShape(7.dp),
+            shape = RoundedCornerShape(CinemaRadius.sm),
             color = if (overlayStyle) Color.Black.copy(alpha = 0.74f) else CinemaColors.SurfaceBright,
             border = if (overlayStyle) BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)) else null,
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                modifier = Modifier.padding(horizontal = CinemaSpacing.xs, vertical = CinemaSpacing.xxs),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
             ) {
                 CircularProgressIndicator(
-                    modifier = Modifier.size(10.dp),
-                    strokeWidth = 1.5.dp,
+                    modifier = Modifier.size(CinemaSpacing.sm),
+                    strokeWidth = CinemaSpacing.hair,
                     color = CinemaColors.PrimarySoft,
                 )
                 Text(
@@ -181,7 +184,7 @@ fun VerifiedAudioSummaryPill(
     val textColor = if (overlayStyle) fg else fg
     Surface(
         modifier = if (onClick != null) modifier.clickable(onClick = onClick) else modifier,
-        shape = RoundedCornerShape(7.dp),
+        shape = RoundedCornerShape(CinemaRadius.sm),
         color = surfaceColor,
         border = BorderStroke(
             width = 1.dp,
@@ -189,14 +192,14 @@ fun VerifiedAudioSummaryPill(
         ),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            modifier = Modifier.padding(horizontal = CinemaSpacing.xs, vertical = CinemaSpacing.xxs),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
         ) {
             if (overlayStyle) {
                 Box(
                     modifier = Modifier
-                        .size(6.dp)
+                        .size(CinemaSpacing.xs)
                         .clip(CircleShape)
                         .background(fg),
                 )
@@ -205,7 +208,7 @@ fun VerifiedAudioSummaryPill(
                     imageVector = Icons.Default.CheckCircle,
                     contentDescription = null,
                     tint = fg,
-                    modifier = Modifier.size(11.dp),
+                    modifier = Modifier.size(CinemaSpacing.sm),
                 )
             }
             Text(
@@ -222,7 +225,7 @@ fun VerifiedAudioSummaryPill(
                     imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
                     contentDescription = if (expanded) "Ocultar pistas" else "Ver pistas",
                     tint = fg,
-                    modifier = Modifier.size(13.dp),
+                    modifier = Modifier.size(CinemaSpacing.sm),
                 )
             }
         }
@@ -236,13 +239,13 @@ fun InlineTrackBreakdownPanel(
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(CinemaRadius.md),
         color = CinemaColors.SurfaceElevated,
         border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth().padding(CinemaSpacing.sm),
+            verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -312,7 +315,7 @@ private fun AudioTrackDetailRow(
         AudioLanguageTag.Latino -> "Español Latino"
         AudioLanguageTag.Castellano -> "Castellano"
         AudioLanguageTag.SpanishGeneric -> "Español"
-        AudioLanguageTag.SubSpanish, AudioLanguageTag.Other -> {
+        AudioLanguageTag.SubSpanish, AudioLanguageTag.Other, AudioLanguageTag.Unknown -> {
             if (track.hasExplicitLanguage) TrackLanguageFormatter.formatLanguage(track.bcp47 ?: track.languageCode)
             else "Sin etiqueta de idioma"
         }
@@ -322,11 +325,11 @@ private fun AudioTrackDetailRow(
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
     ) {
         Box(
             modifier = Modifier
-                .size(7.dp)
+                .size(CinemaSpacing.xs)
                 .clip(CircleShape)
                 .background(fg),
         )
@@ -351,14 +354,14 @@ private fun AudioTrackDetailRow(
         }
         track.codec?.takeIf { it.isNotBlank() }?.let { codec ->
             Surface(
-                shape = RoundedCornerShape(5.dp),
+                shape = RoundedCornerShape(CinemaSpacing.xxs),
                 color = CinemaColors.SurfaceBright,
             ) {
                 Text(
                     text = codec.uppercase(Locale.ROOT),
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                     color = CinemaColors.TextSecondary,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    modifier = Modifier.padding(horizontal = CinemaSpacing.xs, vertical = CinemaSpacing.hair),
                 )
             }
         }
@@ -369,13 +372,13 @@ private fun AudioTrackDetailRow(
 private fun SubtitleSummaryRow(subtitleTracks: List<ProbedTrack>) {
     Row(
         verticalAlignment = Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
     ) {
         Icon(
             imageVector = Icons.Default.Subtitles,
             contentDescription = null,
             tint = CinemaColors.TextSecondary,
-            modifier = Modifier.size(14.dp).padding(top = 2.dp),
+            modifier = Modifier.size(CinemaSpacing.md).padding(top = CinemaSpacing.hair),
         )
         val subSummary = subtitleTracks.take(6).joinToString(", ") { it.displayLabel } +
             if (subtitleTracks.size > 6) " (+${subtitleTracks.size - 6})" else ""
@@ -438,19 +441,19 @@ fun CandidateAudioProbeButton(
         },
         enabled = !isProbing,
         modifier = modifier,
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(CinemaRadius.sm),
         color = CinemaColors.SurfaceElevated,
         border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+            modifier = Modifier.padding(horizontal = CinemaSpacing.sm, vertical = CinemaSpacing.xxs),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
         ) {
             if (isProbing) {
                 CircularProgressIndicator(
-                    modifier = Modifier.size(11.dp),
-                    strokeWidth = 1.5.dp,
+                    modifier = Modifier.size(CinemaSpacing.sm),
+                    strokeWidth = CinemaSpacing.hair,
                     color = CinemaColors.PrimarySoft,
                 )
                 Text(
@@ -468,7 +471,7 @@ fun CandidateAudioProbeButton(
                     } else {
                         CinemaColors.PrimarySoft
                     },
-                    modifier = Modifier.size(13.dp),
+                    modifier = Modifier.size(CinemaSpacing.sm),
                 )
                 Text(
                     text = buttonLabel,
@@ -572,24 +575,24 @@ fun VerifiedTracksCard(
 
     Surface(
         modifier = modifier.fillMaxWidth().animateContentSize(),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(CinemaRadius.lg),
         color = CinemaColors.Surface,
         border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth().padding(CinemaSpacing.sm),
+            verticalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
         ) {
             when (val current = state) {
                 ProbeUiState.Idle -> {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(CinemaSizes.chip)
                                 .clip(CircleShape)
                                 .background(CinemaColors.PrimaryMuted),
                             contentAlignment = Alignment.Center,
@@ -598,10 +601,10 @@ fun VerifiedTracksCard(
                                 imageVector = Icons.Default.Audiotrack,
                                 contentDescription = null,
                                 tint = CinemaColors.PrimarySoft,
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(CinemaSpacing.md),
                             )
                         }
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(CinemaSpacing.hair)) {
                             Text(
                                 text = "Verificación de audio real",
                                 style = MaterialTheme.typography.titleSmall,
@@ -609,7 +612,7 @@ fun VerifiedTracksCard(
                             )
                             Text(
                                 text = if (canProbeNow) {
-                                    "Inspecciona la cabecera MKV/MP4 de $fileName sin reproducir."
+                                    "Inspecciona la cabecera MKV/MP4 sin reproducir."
                                 } else {
                                     "Reanuda el torrent para analizar las pistas embebidas."
                                 },
@@ -625,8 +628,8 @@ fun VerifiedTracksCard(
                             onClick = { probeTrigger++ },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Icon(Icons.Default.Audiotrack, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
+                            Icon(Icons.Default.Audiotrack, contentDescription = null, modifier = Modifier.size(CinemaSpacing.md))
+                            Spacer(Modifier.width(CinemaSpacing.xs))
                             Text("Analizar pistas reales de audio")
                         }
                     }
@@ -635,14 +638,14 @@ fun VerifiedTracksCard(
                 ProbeUiState.Probing -> {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
                     ) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(CinemaSpacing.md),
+                            strokeWidth = CinemaSpacing.hair,
                             color = CinemaColors.Primary,
                         )
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(CinemaSpacing.hair)) {
                             Text(
                                 text = "Analizando cabecera multimedia…",
                                 style = MaterialTheme.typography.titleSmall,
@@ -680,12 +683,12 @@ fun VerifiedTracksCard(
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(CinemaSizes.chip)
                                 .clip(CircleShape)
                                 .background(primaryFg.copy(alpha = 0.16f)),
                             contentAlignment = Alignment.Center,
@@ -694,36 +697,43 @@ fun VerifiedTracksCard(
                                 imageVector = Icons.Default.Audiotrack,
                                 contentDescription = null,
                                 tint = primaryFg,
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(CinemaSpacing.md),
                             )
                         }
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(CinemaSpacing.hair)) {
                             Text(
                                 text = titleText,
                                 style = MaterialTheme.typography.titleSmall,
                                 color = CinemaColors.TextPrimary,
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(
-                                text = subtitleText,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = CinemaColors.TextSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = subtitleText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = CinemaColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                AudioLanguageBadge(tag = res.primaryAudioTag, verifiedProbe = res)
+                            }
                         }
-                        AudioLanguageBadge(tag = res.primaryAudioTag, verifiedProbe = res)
                         if (canProbeNow) {
                             IconButton(
                                 onClick = { probeTrigger++ },
-                                modifier = Modifier.size(28.dp),
+                                modifier = Modifier.size(CinemaSizes.touchMin),
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Refresh,
                                     contentDescription = "Volver a analizar pistas",
                                     tint = CinemaColors.TextSecondary,
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(CinemaSpacing.md),
                                 )
                             }
                         }
@@ -733,10 +743,10 @@ fun VerifiedTracksCard(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(CinemaRadius.md))
                                 .background(CinemaColors.SurfaceElevated)
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                .padding(CinemaSpacing.sm),
+                            verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                         ) {
                             res.audioTracks.take(8).forEachIndexed { idx, track ->
                                 AudioTrackDetailRow(index = idx + 1, track = track)
@@ -752,20 +762,20 @@ fun VerifiedTracksCard(
 
                         if (res.hasUntaggedSingleAudioTrack) {
                             Surface(
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RoundedCornerShape(CinemaRadius.md),
                                 color = CinemaColors.SurfaceElevated,
                                 border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
                             ) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth().padding(10.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth().padding(CinemaSpacing.sm),
+                                    horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                                     verticalAlignment = Alignment.Top,
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Info,
                                         contentDescription = null,
                                         tint = CinemaColors.TextSecondary,
-                                        modifier = Modifier.size(15.dp).padding(top = 1.dp),
+                                        modifier = Modifier.size(CinemaSpacing.md).padding(top = CinemaSpacing.hair),
                                     )
                                     Text(
                                         text = "Tiene 1 sola pista de audio y la cabecera no indica idioma. No se puede confirmar doblaje sin reproducir.",
@@ -795,10 +805,13 @@ fun VerifiedTracksCard(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = if (canProbeNow) {
-                                "Cabecera de pistas aún no descargada del enjambre."
-                            } else {
-                                "Reanuda el torrent para leer las pistas reales del video."
+                            text = when {
+                                engineId.isNullOrBlank() && !contentUri.isNullOrBlank() ->
+                                    "No se pudieron leer las pistas de audio de este archivo."
+                                canProbeNow ->
+                                    "Cabecera de pistas aún no descargada del enjambre."
+                                else ->
+                                    "Reanuda el torrent para leer las pistas reales del video."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = CinemaColors.TextSecondary,
@@ -806,8 +819,8 @@ fun VerifiedTracksCard(
                         )
                         if (canProbeNow) {
                             OutlinedButton(onClick = { probeTrigger++ }) {
-                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(4.dp))
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(CinemaSpacing.md))
+                                Spacer(Modifier.width(CinemaSpacing.xxs))
                                 Text("Reintentar")
                             }
                         }

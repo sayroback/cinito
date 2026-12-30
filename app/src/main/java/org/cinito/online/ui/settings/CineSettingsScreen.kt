@@ -105,6 +105,17 @@ fun CineSettingsScreen(
     onNetworkPolicy: (TransferNetworkPolicy) -> Unit,
     onCleanupEngineCache: () -> Unit,
     onOpenAdvancedEngineSettings: () -> Unit,
+    onBackupPins: (Boolean) -> Unit = {},
+    onLocalMetadataLookup: (Boolean) -> Unit = {},
+    onScanLocalFolder: () -> Unit = {},
+    onAcknowledgeLocalVolume: () -> Unit = {},
+    onRestoreLocal: (webtor.app.local.LocalItem) -> Unit = {},
+    onAddExtraFolder: () -> Unit = {},
+    onRemoveExtraFolder: (String) -> Unit = {},
+    onAcknowledgeExtraVolume: (String) -> Unit = {},
+    onPickLocalFiles: () -> Unit = {},
+    onDefaultPinMode: (webtor.app.PinMode) -> Unit = {},
+    onExportBetaDiagnostics: () -> Unit = {},
 ) {
     var showTorznabDialog by remember { mutableStateOf(false) }
     var showTmdbDialog by remember { mutableStateOf(false) }
@@ -410,6 +421,7 @@ fun CineSettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Row(
+                        modifier = Modifier.weight(1f).padding(end = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
@@ -422,7 +434,7 @@ fun CineSettingsScreen(
                     OutlinedButton(onClick = { showTorznabDialog = true }) {
                         Icon(Icons.Default.Add, contentDescription = null)
                         Spacer(Modifier.width(4.dp))
-                        Text("Añadir")
+                        Text("Añadir", maxLines = 1, softWrap = false)
                     }
                 }
                 torznabConfigs.forEach { cfg ->
@@ -443,24 +455,29 @@ fun CineSettingsScreen(
             }
         }
 
+        item(key = "library") {
+            SettingsCard(LibrarySettingsModel.CARD_TITLE) {
+                LibrarySettingsContent(
+                    prefs = prefs,
+                    engineState = engineState,
+                    nowMs = System.currentTimeMillis(),
+                    onBackupPins = onBackupPins,
+                    onLocalLookup = onLocalMetadataLookup,
+                    onPickFolder = onPickFolder,
+                    onScanNow = onScanLocalFolder,
+                    onAcknowledgeVolume = onAcknowledgeLocalVolume,
+                    onRestoreLocal = onRestoreLocal,
+                    onAddExtraFolder = onAddExtraFolder,
+                    onRemoveExtraFolder = onRemoveExtraFolder,
+                    onAcknowledgeExtraVolume = onAcknowledgeExtraVolume,
+                    onPickLocalFiles = onPickLocalFiles,
+                    onDefaultPinMode = onDefaultPinMode,
+                )
+            }
+        }
+
         item(key = "engine") {
             SettingsCard("Motor BitTorrent y almacenamiento") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Carpeta de descargas", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            text = "${engineState.storageFolderName} · ${formatBytes(engineState.freeBytes.coerceAtLeast(0L))} libres",
-                            style = MaterialTheme.typography.bodySmall.tabular(),
-                            color = CinemaColors.TextSecondary,
-                        )
-                    }
-                    OutlinedButton(onClick = onPickFolder) { Text("Cambiar") }
-                }
-                SettingsDivider()
                 RowSwitch(
                     title = "Direct Play por defecto al abrir torrent",
                     subtitle = "Transmite en memoria RAM sin guardar el archivo completo salvo que elijas Descargar.",
@@ -486,6 +503,12 @@ fun CineSettingsScreen(
                     }
                 }
                 SettingsDivider()
+                OutlinedButton(
+                    onClick = onExportBetaDiagnostics,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Exportar diagnóstico beta (Cast y red)")
+                }
                 Text(
                     text = "CiniTo v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · Engine Rust + Media3 + NextLib FFmpeg",
                     style = MaterialTheme.typography.bodySmall.tabular(),
@@ -648,16 +671,26 @@ private fun AddTorznabDialog(
             }
         },
         confirmButton = {
+            val trimmedUrl = url.trim()
+            val urlValid = remember(trimmedUrl) {
+                val parsed = runCatching { java.net.URI(trimmedUrl) }.getOrNull()
+                val scheme = parsed?.scheme?.lowercase()
+                val host = parsed?.host
+                !host.isNullOrBlank() && (
+                    scheme == "https" ||
+                        (scheme == "http" && org.cinito.online.network.NetworkSafety.isPrivateLanHost(host))
+                    )
+            }
             Button(
                 onClick = {
                     onSave(
                         name,
-                        url,
+                        trimmedUrl,
                         apiKey,
                         selectedCategories,
                     )
                 },
-                enabled = name.isNotBlank() && url.isNotBlank() && apiKey.isNotBlank() && selectedCategories.isNotEmpty(),
+                enabled = name.isNotBlank() && urlValid && apiKey.isNotBlank() && selectedCategories.isNotEmpty(),
             ) { Text("Guardar") }
         },
         dismissButton = {
@@ -696,7 +729,10 @@ private fun TmdbApiKeyDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(apiKey.trim()) }) {
+            Button(
+                onClick = { onSave(apiKey.trim()) },
+                enabled = apiKey.isNotBlank() || hasExistingKey,
+            ) {
                 Text(if (apiKey.isBlank() && hasExistingKey) "Quitar clave" else "Guardar")
             }
         },

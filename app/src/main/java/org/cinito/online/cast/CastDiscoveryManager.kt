@@ -11,6 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -141,6 +142,11 @@ class CastDiscoveryManager(
         multicastLock = null
     }
 
+    fun shutdown() {
+        stopDiscovery()
+        scope.cancel()
+    }
+
     suspend fun probeHost(rawHost: String): CastDevice? = withContext(Dispatchers.IO) {
         val host = rawHost.trim().trim('[', ']').substringBefore('%')
         if (!NetworkSafety.isPrivateLanHost(host)) return@withContext null
@@ -152,14 +158,14 @@ class CastDiscoveryManager(
             val ssap3001 = async { isTcpPortOpen(host, 3001) }
             val gcast8009 = async { isTcpPortOpen(host, 8009) }
             val dialDesc = async {
-                runCatching {
+                runCancellableCatching {
                     val descUrl = "http://$urlHost:8008/ssdp/device-desc.xml"
                     val xml = networkClient.getText(descUrl)
                     CastProtocolUtils.parseUpnpDeviceDescription(xml, descUrl)
                 }.getOrNull()
             }
             val eurekaInfo = async {
-                runCatching {
+                runCancellableCatching {
                     networkClient.getJson("http://$urlHost:8008/setup/eureka_info") as? JsonObject
                 }.getOrNull()
             }
@@ -384,28 +390,20 @@ class CastDiscoveryManager(
         discoveryJob?.cancel()
         discoveryJob = scope.launch {
             while (isActive && _isDiscovering.value) {
-                runCatching {
+                runCancellableCatching {
                     createSsdpMulticastSocket().use { socket ->
                         socket.soTimeout = 2_200
                         socket.broadcast = true
-                        val group = InetAddress.getByName("239.255.255.250")
-                        for (st in SSDP_TARGETS) {
-                            val req = buildSsdpSearchPacket(st)
-                            socket.send(DatagramPacket(req, req.size, group, 1900))
-                        }
-
-                        val deadline = System.currentTimeMillis() + 3_200L
-                        val buf = ByteArray(4096)
-                        while (System.currentTimeMillis() < deadline && isActive) {
-                            val packet = DatagramPacket(buf, buf.size)
-                            val received = runCatching { socket.receive(packet); true }.getOrDefault(false)
-                            if (!received) break
-                            val text = String(packet.data, 0, packet.length, Charsets.UTF_8)
-                            val location = CastProtocolUtils.parseSsdpLocationUrl(text) ?: continue
+                        val locations = collectSsdpLocations(
+                            socket = socket,
+                            targetAddr = InetAddress.getByName("239.255.255.250"),
+                            windowMs = 3_200L,
+                            continueWhile = { isActive },
+                        ) { _, location ->
                             if (!resolvedLocations.contains(location) && inFlightLocations.add(location)) {
                                 launch {
                                     try {
-                                        val xml = runCatching { networkClient.getText(location) }.getOrNull() ?: return@launch
+                                        val xml = runCancellableCatching { networkClient.getText(location) }.getOrNull() ?: return@launch
                                         if (xml.isNotBlank() && resolvedLocations.size < 256) {
                                             resolvedLocations.add(location)
                                         }
@@ -418,7 +416,9 @@ class CastDiscoveryManager(
                                     }
                                 }
                             }
+                            false
                         }
+                        locations
                     }
                 }
                 delay(5_000L)
@@ -428,64 +428,70 @@ class CastDiscoveryManager(
 
     private suspend fun queryHostViaMulticastSsdpBurst(host: String): List<CastDevice> {
         val targetIp = runCatching { InetAddress.getByName(host).hostAddress?.substringBefore('%') }.getOrNull() ?: host
-        val foundLocations = LinkedHashSet<String>()
-        runCatching {
+        val foundLocations = runCancellableCatching {
             createSsdpMulticastSocket().use { socket ->
                 socket.soTimeout = 900
                 socket.broadcast = true
-                val group = InetAddress.getByName("239.255.255.250")
-                for (st in SSDP_TARGETS) {
-                    val req = buildSsdpSearchPacket(st)
-                    socket.send(DatagramPacket(req, req.size, group, 1900))
-                }
-                val deadline = System.currentTimeMillis() + 1_600L
-                val buf = ByteArray(4096)
-                while (System.currentTimeMillis() < deadline) {
-                    val packet = DatagramPacket(buf, buf.size)
-                    val ok = runCatching { socket.receive(packet); true }.getOrDefault(false)
-                    if (!ok) break
-                    val text = String(packet.data, 0, packet.length, Charsets.UTF_8)
-                    val location = CastProtocolUtils.parseSsdpLocationUrl(text) ?: continue
+                collectSsdpLocations(
+                    socket = socket,
+                    targetAddr = InetAddress.getByName("239.255.255.250"),
+                    windowMs = 1_600L,
+                ) { packet, location ->
                     val packetIp = packet.address?.hostAddress?.substringBefore('%')
                     val locHost = runCatching { URI(location).host?.trim('[', ']')?.substringBefore('%') }.getOrNull()
-                    if (packetIp.equals(targetIp, ignoreCase = true) || locHost.equals(host, ignoreCase = true)) {
-                        foundLocations += location
-                    }
+                    packetIp.equals(targetIp, ignoreCase = true) || locHost.equals(host, ignoreCase = true)
                 }
             }
-        }
-        return foundLocations.mapNotNull { loc ->
-            val xml = runCatching { networkClient.getText(loc) }.getOrNull() ?: return@mapNotNull null
-            CastProtocolUtils.parseUpnpDeviceDescription(xml, loc)
-        }
+        }.getOrDefault(emptySet())
+        return resolveSsdpDevices(foundLocations)
     }
 
     private suspend fun queryHostViaUnicastSsdp(host: String): List<CastDevice> {
-        val foundLocations = LinkedHashSet<String>()
-        runCatching {
+        val foundLocations = runCancellableCatching {
             DatagramSocket().use { socket ->
                 socket.soTimeout = 1_500
-                val targetAddr = InetAddress.getByName(host)
-                for (st in SSDP_TARGETS) {
-                    val req = buildSsdpSearchPacket(st)
-                    socket.send(DatagramPacket(req, req.size, targetAddr, 1900))
-                }
-                val deadline = System.currentTimeMillis() + 1_800L
-                val buf = ByteArray(4096)
-                while (System.currentTimeMillis() < deadline) {
-                    val packet = DatagramPacket(buf, buf.size)
-                    val ok = runCatching { socket.receive(packet); true }.getOrDefault(false)
-                    if (!ok) break
-                    val text = String(packet.data, 0, packet.length, Charsets.UTF_8)
-                    CastProtocolUtils.parseSsdpLocationUrl(text)?.let { foundLocations += it }
-                }
+                collectSsdpLocations(
+                    socket = socket,
+                    targetAddr = InetAddress.getByName(host),
+                    windowMs = 1_800L,
+                ) { _, _ -> true }
+            }
+        }.getOrDefault(emptySet())
+        return resolveSsdpDevices(foundLocations)
+    }
+
+    private fun collectSsdpLocations(
+        socket: DatagramSocket,
+        targetAddr: InetAddress,
+        windowMs: Long,
+        continueWhile: () -> Boolean = { true },
+        onLocation: (DatagramPacket, String) -> Boolean,
+    ): Set<String> {
+        val foundLocations = LinkedHashSet<String>()
+        for (st in SSDP_TARGETS) {
+            val req = buildSsdpSearchPacket(st)
+            socket.send(DatagramPacket(req, req.size, targetAddr, 1900))
+        }
+        val deadline = System.currentTimeMillis() + windowMs
+        val buf = ByteArray(4096)
+        while (System.currentTimeMillis() < deadline && continueWhile()) {
+            val packet = DatagramPacket(buf, buf.size)
+            val ok = runCatching { socket.receive(packet); true }.getOrDefault(false)
+            if (!ok) break
+            val text = String(packet.data, 0, packet.length, Charsets.UTF_8)
+            val location = CastProtocolUtils.parseSsdpLocationUrl(text) ?: continue
+            if (onLocation(packet, location)) {
+                foundLocations += location
             }
         }
-        return foundLocations.mapNotNull { loc ->
-            val xml = runCatching { networkClient.getText(loc) }.getOrNull() ?: return@mapNotNull null
+        return foundLocations
+    }
+
+    private suspend fun resolveSsdpDevices(locations: Set<String>): List<CastDevice> =
+        locations.mapNotNull { loc ->
+            val xml = runCancellableCatching { networkClient.getText(loc) }.getOrNull() ?: return@mapNotNull null
             CastProtocolUtils.parseUpnpDeviceDescription(xml, loc)
         }
-    }
 
     private fun isTcpPortOpen(host: String, port: Int): Boolean = runCatching {
         Socket().use { sock ->

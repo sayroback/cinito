@@ -86,42 +86,42 @@ data class TransferDecision(
 /** Pure, shared permission policy for add, restore, resume, and retry paths. */
 fun decideTransfer(input: TransferDecisionInput): TransferDecision = when {
     input.intent == TransferIntent.DELETED -> decision(
-        TransferStage.DELETED, "Removing download",
+        TransferStage.DELETED, "Quitando descarga",
     )
     input.intent == TransferIntent.PAUSED -> decision(
-        TransferStage.PAUSED, "Paused",
+        TransferStage.PAUSED, "En pausa",
     )
     !input.engineReady -> decision(
-        TransferStage.STARTING_ENGINE, "Starting download engine",
+        TransferStage.STARTING_ENGINE, "Iniciando el motor de descargas",
     )
     !input.networkAllowed -> decision(
-        TransferStage.WAITING_FOR_NETWORK, "Waiting for allowed network",
+        TransferStage.WAITING_FOR_NETWORK, "Esperando una red permitida",
     )
     // A magnet has no file selection before metadata exists.  Keep discovery
     // alive so it can become a real download when a peer later appears.
     !input.metadataReady -> decision(
-        TransferStage.FINDING_METADATA, "Finding peers and file list", discovery = true,
+        TransferStage.FINDING_METADATA, "Buscando fuentes y lista de archivos", discovery = true,
     )
     input.verificationActive -> decision(
-        TransferStage.VERIFYING_SAVED_DATA, "Checking saved data", discovery = true,
+        TransferStage.VERIFYING_SAVED_DATA, "Verificando datos guardados", discovery = true,
     )
     !input.hasSelection -> decision(
-        TransferStage.WAITING_FOR_SELECTION, "No files selected",
+        TransferStage.WAITING_FOR_SELECTION, "Sin archivos seleccionados",
     )
     input.storage == StorageReadiness.ACCESS_REQUIRED -> decision(
-        TransferStage.STORAGE_ACCESS_REQUIRED, "Folder access is required",
+        TransferStage.STORAGE_ACCESS_REQUIRED, "Falta acceso a la carpeta",
     )
     input.storage == StorageReadiness.FATAL_ERROR -> decision(
-        TransferStage.STORAGE_ERROR, "Storage needs attention",
+        TransferStage.STORAGE_ERROR, "El almacenamiento requiere atención",
     )
     input.storage == StorageReadiness.TRANSIENT_ERROR -> decision(
-        TransferStage.RETRYING, "Will retry shortly",
+        TransferStage.RETRYING, "Se reintentará en breve",
     )
     else -> TransferDecision(
         discoveryAllowed = true,
         payloadAllowed = true,
         stage = TransferStage.DOWNLOADING,
-        visibleReason = "Downloading",
+        visibleReason = "Descargando",
     )
 }
 

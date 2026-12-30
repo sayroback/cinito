@@ -104,7 +104,21 @@ impl crate::server::EngineServer {
             && !rec.checking
             && !rec.torrent.closed()
             && rec.error.is_none();
-        if !active || rec.direct_play || rec.torrent.info().is_none() || rec.selected.is_empty() {
+        if !active || rec.torrent.info().is_none() || rec.selected.is_empty() {
+            if was {
+                self.notify_change();
+            }
+            return;
+        }
+        if rec.direct_play {
+            let allow_stream_upload = self.seeding_enabled.load(Ordering::SeqCst)
+                && self.seeding_allowed.load(Ordering::SeqCst)
+                && rec.playback_readers > 0;
+            if allow_stream_upload {
+                rec.torrent.allow_data_upload();
+            } else {
+                rec.torrent.disallow_data_upload();
+            }
             if was {
                 self.notify_change();
             }

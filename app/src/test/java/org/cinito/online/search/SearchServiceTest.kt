@@ -9,6 +9,7 @@ import okhttp3.mockwebserver.MockWebServer
 import org.cinito.online.metadata.AudioLanguageTag
 import org.cinito.online.network.DohProvider
 import org.cinito.online.network.HardenedNetworkClient
+import org.cinito.online.security.SecretStorage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -263,6 +264,7 @@ class SearchServiceTest {
             val hits = provider.search("Duna Latino", SearchCategory.Movies)
             assertEquals(1, hits.size)
             val initial = hits.first()
+            // "Dual Español" sin región: SpanishGeneric (0,98). El enriquecimiento con descripción confirma Latino.
             assertEquals(AudioLanguageTag.SpanishGeneric, initial.languageTag)
             assertEquals("777", initial.sourceRecordId)
             assertEquals(64, initial.seeders)
@@ -369,7 +371,8 @@ class SearchServiceTest {
             assertEquals(AudioLanguageTag.Castellano, cast.languageTag)
 
             val recorded = server.takeRequest()
-            assertEquals("/sort=seeders%7Cqualityfilter=scr,cam%7Clanguage=latino/stream/movie/tt2056785.json", recorded.path)
+            // searchByImdb no recibe opciones: sin language=latino (solo se añade con OnlyLatino en search).
+            assertEquals("/sort=seeders%7Cqualityfilter=scr,cam/stream/movie/tt2056785.json", recorded.path)
         } finally {
             server.shutdown()
         }
@@ -1546,5 +1549,77 @@ class SearchServiceTest {
             listOf(verifiedLatino.id, untestedLatino.id, verifiedOther.id),
             sorted.map { it.id },
         )
+    }
+
+    @Test
+    fun languageRulesDelegatedToRankerKeepStrictFiltersAndTierOrder() {
+        // Cambio de diseño: LanguageRules/SearchRanker son la fuente única de aceptación y tier.
+        // OnlyLatino acepta Latino y SpanishGeneric (§8.1), y SpanishAll acepta Latino/Castellano/SpanishGeneric.
+        // Ni uno ni otro aceptan SubSpanish/Unknown.
+        fun item(hash: Char, tag: AudioLanguageTag, sizeBytes: Long? = null): TorrentSearchResult =
+            SearchUtils.makeResult(
+                providerId = "knaben",
+                providerName = "Knaben",
+                title = "Movie.2025.1080p.WEB-DL",
+                magnetUri = SearchUtils.buildMagnet(hash.toString().repeat(40), "Movie"),
+                seeders = 10,
+                sizeBytes = sizeBytes,
+            ).copy(languageTag = tag)
+
+        val latino = item('1', AudioLanguageTag.Latino)
+        val castellano = item('2', AudioLanguageTag.Castellano)
+        val spanishGeneric = item('3', AudioLanguageTag.SpanishGeneric)
+        val sub = item('4', AudioLanguageTag.SubSpanish)
+        val unknown = item('5', AudioLanguageTag.Unknown)
+        val all = listOf(unknown, sub, spanishGeneric, castellano, latino)
+
+        assertEquals(
+            setOf(latino.id, spanishGeneric.id),
+            SearchService.applyLanguageFilterAndSort(all, SearchSortOrder.SeedersDesc, SearchLanguageFilter.OnlyLatino)
+                .map { it.id }.toSet(),
+        )
+        assertEquals(
+            setOf(latino.id, castellano.id, spanishGeneric.id),
+            SearchService.applyLanguageFilterAndSort(all, SearchSortOrder.SeedersDesc, SearchLanguageFilter.SpanishAll)
+                .map { it.id }.toSet(),
+        )
+
+        // Tiers: Latino > Castellano > Español genérico > SubSpanish, con PrioritizeLatino.
+        val prioritized = SearchService.applyLanguageFilterAndSort(
+            listOf(sub, castellano, latino),
+            SearchSortOrder.NewestDesc,
+            SearchLanguageFilter.PrioritizeLatino,
+        )
+        assertEquals(listOf(latino.id, castellano.id, sub.id), prioritized.map { it.id })
+
+        // El orden elegido (tamaño) se respeta dentro de cada tier.
+        val bigLatino = item('6', AudioLanguageTag.Latino, sizeBytes = 2_000_000_000L)
+        val smallLatino = item('7', AudioLanguageTag.Latino, sizeBytes = 500_000_000L)
+        val bySize = SearchService.applyLanguageFilterAndSort(
+            listOf(castellano, smallLatino, bigLatino),
+            SearchSortOrder.SizeDesc,
+            SearchLanguageFilter.PrioritizeLatino,
+        )
+        assertEquals(listOf(bigLatino.id, smallLatino.id, castellano.id), bySize.map { it.id })
+
+        // Deduplicación: gana la etiqueta de mejor tier y su confianza viaja con ella.
+        val sameHash = "f".repeat(40)
+        val weak = SearchUtils.makeResult(
+            providerId = "knaben",
+            providerName = "Knaben",
+            title = "Movie.2025.1080p.WEB-DL",
+            magnetUri = SearchUtils.buildMagnet(sameHash, "Movie"),
+            seeders = 50,
+        ).copy(languageTag = AudioLanguageTag.Unknown, languageConfidence = 0.4)
+        val strong = SearchUtils.makeResult(
+            providerId = "yts",
+            providerName = "YTS",
+            title = "Movie.2025.1080p.WEB-DL.Latino",
+            magnetUri = SearchUtils.buildMagnet(sameHash, "Movie"),
+            seeders = 10,
+        ).copy(languageTag = AudioLanguageTag.Latino, languageConfidence = 0.97)
+        val merged = SearchService.deduplicateResults(listOf(weak, strong)).single()
+        assertEquals(AudioLanguageTag.Latino, merged.languageTag)
+        assertEquals(0.97, merged.languageConfidence, 0.0)
     }
 }

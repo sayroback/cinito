@@ -2,6 +2,8 @@ package org.cinito.online.ui.explore
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,10 +17,11 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -28,23 +31,27 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tv
+import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -63,16 +70,31 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.flow.distinctUntilChanged
+import org.cinito.online.R
 import org.cinito.online.cast.CastSessionState
-import org.cinito.online.cast.WebOsCastMode
+import org.cinito.online.search.TvCodecProfile
 import org.cinito.online.ui.player.CastTopBarActionButton
 import org.cinito.online.metadata.MediaEpisode
 import org.cinito.online.metadata.MediaKind
@@ -83,11 +105,32 @@ import org.cinito.online.search.SearchLanguageFilter
 import org.cinito.online.search.SearchService
 import org.cinito.online.search.SearchSortOrder
 import org.cinito.online.search.TorrentSearchResult
+import org.cinito.online.search.core.AutoPickOutcome
 import org.cinito.online.ui.library.PosterFallbackTile
 import org.cinito.online.ui.theme.CinemaColors
 import org.cinito.online.ui.theme.CinemaCompactPill
+import org.cinito.online.ui.theme.CinemaRadius
+import org.cinito.online.ui.theme.CinemaSizes
+import org.cinito.online.ui.theme.CinemaSpacing
 import org.cinito.online.ui.theme.tabular
 import webtor.app.DownloadEntry
+import webtor.app.extractQuality
+import webtor.app.TitlePlayFacts
+import webtor.app.PrimaryKind
+import webtor.app.PrimaryActionResolver
+import webtor.app.ItemStateText
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material.icons.filled.PushPin
+import webtor.app.PinMode
+import webtor.app.PinModeCopy
+import webtor.app.PinScope
+import webtor.app.PinnedSource
+import webtor.app.pinFor
+import webtor.app.pinPreferenceUsable
 import webtor.app.SavedFile
 import webtor.app.isVideoName
 import webtor.app.resumeFile
@@ -99,7 +142,7 @@ fun CatalogDetailsScreen(
     detail: CatalogDetailState,
     library: List<DownloadEntry>,
     isCastingToTv: Boolean = false,
-    activeWebOsMode: WebOsCastMode? = null,
+    tvCodecProfile: TvCodecProfile = TvCodecProfile.None,
     castState: CastSessionState = CastSessionState(),
     onOpenCast: (() -> Unit)? = null,
     onBack: () -> Unit,
@@ -110,9 +153,9 @@ fun CatalogDetailsScreen(
     onToggleShowAll: () -> Unit,
     onRetrySearch: () -> Unit,
     onInspectResult: (TorrentSearchResult) -> Unit,
-    onDiagnoseTop: (() -> Unit)? = null,
+    onDiagnoseTop: ((List<TorrentSearchResult>) -> Unit)? = null,
     onDiagnoseResult: ((TorrentSearchResult) -> Unit)? = null,
-    onStartScan: ((Int) -> Unit)? = null,
+    onStartScan: ((Int, List<TorrentSearchResult>) -> Unit)? = null,
     onPauseScan: (() -> Unit)? = null,
     onResumeScan: (() -> Unit)? = null,
     onStreamResult: (TorrentSearchResult, Int?, Int?, String) -> Unit,
@@ -121,10 +164,28 @@ fun CatalogDetailsScreen(
     onPlayLibraryEntry: (DownloadEntry, Int?, Int?) -> Unit,
     onSearchMoreInTab: () -> Unit,
     onScrollChanged: (Int, Int) -> Unit,
+    isInMyList: Boolean = false,
+    onToggleMyList: (() -> Unit)? = null,
+    /** All pinned versions; the pin of the visible season/episode is derived here (most specific scope). */
+    pins: List<PinnedSource> = emptyList(),
+    /** Pin (or unpin when it already is the pinned one) [result] for this title/season/episode. */
+    onTogglePin: ((TorrentSearchResult, Int?, Int?) -> Unit)? = null,
+    /** Real download of [result] (no chooser): «Descarga iniciada · en Mi lista». */
+    onDownloadResult: ((TorrentSearchResult, String) -> Unit)? = null,
+    /** Streams the pinned version (its magnet) when it is the primary action. */
+    onPlayPinned: ((PinnedSource, String) -> Unit)? = null,
+    /** Switches an active pin between «Esta versión» and «Calidad e idioma similares». */
+    onSetPinMode: ((PinScope, PinMode) -> Unit)? = null,
+    /** Lowercase infoHashes of torrents saved for 0 GB instant streaming. */
+    savedTorrentHashes: Set<String> = emptySet(),
+    /** Toggles saving a release torrent for 0 GB instant streaming. */
+    onToggleSaveTorrent: ((TorrentSearchResult) -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
 
     val media = detail.media
+    val seasonArg = if (media.type == "series") detail.selectedSeason else null
+    val epArg = if (media.type == "series") detail.selectedEpisode else null
     val listState = remember(detail.cacheKey) {
         LazyListState(detail.scrollIndex, detail.scrollOffset)
     }
@@ -134,6 +195,9 @@ fun CatalogDetailsScreen(
             .collect { (idx, off) -> onScrollChanged(idx, off) }
     }
 
+    val activePin = remember(pins, media.id, seasonArg, epArg) {
+        pinFor(pins, media.id, seasonArg, epArg)
+    }
     val libraryHashes = remember(library) {
         library.map { it.key.lowercase(Locale.ROOT) }.toSet()
     }
@@ -143,7 +207,7 @@ fun CatalogDetailsScreen(
         detail.selectedSeason,
         detail.selectedEpisode,
         isCastingToTv,
-        activeWebOsMode,
+        tvCodecProfile,
         libraryHashes,
     ) {
         PlayabilityContext(
@@ -151,7 +215,7 @@ fun CatalogDetailsScreen(
             requestedSeason = if (media.type == "series") detail.selectedSeason else null,
             requestedEpisode = if (media.type == "series") detail.selectedEpisode else null,
             isCastingToTv = isCastingToTv,
-            activeWebOsMode = activeWebOsMode,
+            tvCodecProfile = tvCodecProfile,
             inLibraryHashes = libraryHashes,
         )
     }
@@ -180,24 +244,40 @@ fun CatalogDetailsScreen(
             v == PlayabilityVerdict.Optimal || v == PlayabilityVerdict.Good
         }
     }
-    val bestAuto = remember(
+    // Paridad P2: mismos insumos que la lista visible; el CTA es el primer elemento rankeado.
+    val autoOutcome = remember(
         detail.rawResults,
         detail.languageFilter,
+        detail.sortOrder,
         playabilityContext,
         detail.swarmStatsByHash,
         detail.probeResultsByHash,
+        media,
+        seasonArg,
+        epArg,
     ) {
-        pickBestAutoStreamResult(
+        pickAutoStream(
             results = detail.rawResults,
             languageFilter = detail.languageFilter,
+            sortOrder = detail.sortOrder,
             playabilityContext = playabilityContext,
             scrapeStatsByHash = detail.swarmStatsByHash,
             probeResultsByHash = detail.probeResultsByHash,
             media = media,
+            requestedSeason = seasonArg,
+            requestedEpisode = epArg,
         )
     }
-    val matchingLibraryEntry = remember(media, library, detail.rawResults) {
-        findMatchingLibraryEntry(media, library, detail.rawResults)
+    val bestAuto = (autoOutcome as? AutoPickOutcome.Picked)?.result
+    val autoMissReason = (autoOutcome as? AutoPickOutcome.Missed)?.reason
+    val matchingLibraryEntry = remember(media, library, detail.rawResults, detail.selectedSeason, detail.selectedEpisode) {
+        findMatchingLibraryEntry(
+            media = media,
+            library = library,
+            resolvedResults = detail.rawResults,
+            season = if (media.type == "series") detail.selectedSeason else null,
+            episode = if (media.type == "series") detail.selectedEpisode else null,
+        )
     }
 
     var synopsisExpanded by remember(detail.cacheKey) { mutableStateOf(false) }
@@ -260,12 +340,21 @@ fun CatalogDetailsScreen(
         detail.languageFilter,
         detail.showAllResults,
     ) { mutableStateOf(latestIds) }
-    LaunchedEffect(latestIds, listState.firstVisibleItemIndex, listState.isScrollInProgress, detail.isSearching) {
+    val anchoredSet = remember(anchoredIds) { anchoredIds.toHashSet() }
+    val newSinceAnchor = remember(latestIds, anchoredSet) { latestIds.count { it !in anchoredSet } }
+    LaunchedEffect(
+        latestIds,
+        listState.firstVisibleItemIndex,
+        listState.isScrollInProgress,
+        detail.isSearching,
+        detail.probeResultsByHash.isEmpty(),
+        detail.swarmScan.status,
+    ) {
         val atTop = listState.firstVisibleItemIndex <= 2 && !listState.isScrollInProgress
         val noProbesYet = detail.probeResultsByHash.isEmpty()
         val scanning = detail.swarmScan.status == SwarmScanStatus.Running
-        // A single-card test must update in place; reorder only on demand, while scanning at top, or before any probe.
-        if (anchoredIds.isEmpty() || detail.isSearching || noProbesYet || (scanning && atTop)) {
+        // D11: con scroll o lejos del inicio, la vista congelada no cambia; el resto se aplica con "Aplicar reorden".
+        if (anchoredIds.isEmpty() || (atTop && (detail.isSearching || noProbesYet || scanning))) {
             anchoredIds = latestIds
         }
     }
@@ -284,32 +373,42 @@ fun CatalogDetailsScreen(
         }
     }
 
+    val haptic = LocalHapticFeedback.current
+    val bookmarkScale = remember { Animatable(1f) }
+    var previousInMyList by remember(detail.cacheKey) { mutableStateOf(isInMyList) }
+    LaunchedEffect(isInMyList) {
+        if (isInMyList && !previousInMyList) {
+            bookmarkScale.animateTo(1.2f, animationSpec = tween(durationMillis = 100))
+            bookmarkScale.animateTo(1f, animationSpec = tween(durationMillis = 100))
+        }
+        previousInMyList = isInMyList
+    }
+
     LazyColumn(
         state = listState,
         modifier = Modifier
             .fillMaxSize()
-            .background(CinemaColors.Background)
-            .navigationBarsPadding(),
-        contentPadding = PaddingValues(bottom = 36.dp),
+            .background(CinemaColors.Background),
+        contentPadding = PaddingValues(bottom = CinemaSpacing.listBottom),
     ) {
         item(key = "hero") {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(296.dp),
+                    .heightIn(min = 296.dp),
             ) {
                 val heroUrl = media.backdropUrl ?: media.posterUrl
                 if (!heroUrl.isNullOrBlank()) {
                     AsyncImage(
                         model = heroUrl,
                         contentDescription = null,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier.matchParentSize(),
                         contentScale = ContentScale.Crop,
                     )
                 } else {
                     Box(
                         modifier = Modifier
-                            .fillMaxSize()
+                            .matchParentSize()
                             .background(
                                 Brush.linearGradient(
                                     listOf(CinemaColors.PrimaryMuted, CinemaColors.Background),
@@ -319,7 +418,7 @@ fun CatalogDetailsScreen(
                 }
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
+                        .matchParentSize()
                         .background(
                             Brush.verticalGradient(
                                 colorStops = arrayOf(
@@ -335,15 +434,15 @@ fun CatalogDetailsScreen(
                     onClick = onBack,
                     modifier = Modifier
                         .statusBarsPadding()
-                        .padding(12.dp)
-                        .size(44.dp)
+                        .padding(CinemaSpacing.sm)
+                        .size(CinemaSizes.touchMin)
                         .clip(CircleShape)
                         .background(Color.Black.copy(alpha = 0.56f))
                         .align(Alignment.TopStart),
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Volver al catálogo",
+                        contentDescription = stringResource(R.string.a11y_back),
                         tint = Color.White,
                     )
                 }
@@ -355,7 +454,7 @@ fun CatalogDetailsScreen(
                         overHeroScrim = true,
                         modifier = Modifier
                             .statusBarsPadding()
-                            .padding(12.dp)
+                            .padding(CinemaSpacing.sm)
                             .align(Alignment.TopEnd),
                     )
                 }
@@ -364,16 +463,22 @@ fun CatalogDetailsScreen(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        .statusBarsPadding()
+                        .padding(
+                            start = CinemaSpacing.screen,
+                            end = CinemaSpacing.screen,
+                            top = 64.dp,
+                            bottom = CinemaSpacing.sm,
+                        ),
+                    horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
                     verticalAlignment = Alignment.Bottom,
                 ) {
                     Box(
                         modifier = Modifier
                             .width(96.dp)
                             .aspectRatio(2f / 3f)
-                            .clip(RoundedCornerShape(12.dp))
-                            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(CinemaRadius.poster))
+                            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(CinemaRadius.poster))
                             .background(CinemaColors.SurfaceElevated),
                     ) {
                         if (!media.posterUrl.isNullOrBlank()) {
@@ -393,7 +498,7 @@ fun CatalogDetailsScreen(
 
                     Column(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
                     ) {
                         Text(
                             text = media.title,
@@ -411,32 +516,47 @@ fun CatalogDetailsScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        val infoBits = buildList {
-                            add(if (media.type == "series") "Serie" else "Película")
+                        val typeLabel = stringResource(
+                            if (media.type == "series") R.string.library_type_series else R.string.library_type_movie,
+                        )
+                        val prefixBits = buildList {
+                            add(typeLabel)
                             media.year?.let { add(it.toString()) }
                             media.runtime?.let { add(it) }
-                            media.rating?.let { add("★ $it") }
                         }.joinToString(" · ")
+                        val metaAnnotated = buildAnnotatedString {
+                            append(prefixBits)
+                            media.rating?.let { rating ->
+                                append(" · ")
+                                withStyle(SpanStyle(color = CinemaColors.Gold)) {
+                                    append("★ $rating")
+                                }
+                            }
+                        }
                         Text(
-                            text = infoBits,
+                            text = metaAnnotated,
                             style = MaterialTheme.typography.bodySmall.tabular(),
-                            color = CinemaColors.Gold,
+                            color = CinemaColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         if (media.genres.isNotEmpty()) {
                             FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                                verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
                             ) {
                                 media.genres.take(3).forEach { g ->
                                     Surface(
-                                        shape = RoundedCornerShape(6.dp),
+                                        shape = RoundedCornerShape(CinemaRadius.sm),
                                         color = CinemaColors.SurfaceBright,
                                     ) {
                                         Text(
                                             text = g,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = CinemaColors.TextSecondary,
-                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(horizontal = CinemaSpacing.xs, vertical = CinemaSpacing.hair),
                                         )
                                     }
                                 }
@@ -451,9 +571,270 @@ fun CatalogDetailsScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(horizontal = CinemaSpacing.screen, vertical = CinemaSpacing.xs),
+                verticalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
             ) {
+                // Canonical order (§6.2): 2. Single primary CTA + context line
+                val findSourcesClickLabel = stringResource(R.string.a11y_find_sources_for, media.title)
+                // Primary CTA (R-ID-3/10): label and onClickLabel come from PrimaryActionResolver and name the
+                // destination ("Reproducir · 1080p, por internet"), never an implicit download.
+                val pinResults = detail.rawResults
+                val pinDead = remember(activePin, pinResults, assessmentsById) {
+                    isPinDead(activePin, pinResults, assessmentsById)
+                }
+                val phoneCopy = matchingLibraryEntry?.takeIf { it.complete && !it.directPlay }
+                val primary = PrimaryActionResolver.resolve(
+                    TitlePlayFacts(
+                        hasPhoneCopy = phoneCopy != null,
+                        hasPinned = activePin != null,
+                        pinDead = pinDead,
+                        pinnedQuality = activePin?.quality,
+                        hasLastSource = matchingLibraryEntry != null,
+                        lastSourceQuality = matchingLibraryEntry?.title?.let { extractQuality(it) },
+                        castActive = isCastingToTv,
+                    ),
+                )
+                // Without a pin or library copy, the auto-picked release is still played (online), named as such.
+                val autoPlay = primary.kind == PrimaryKind.SearchVersion && !pinDead && bestAuto != null
+                val primaryLabel = when {
+                    autoPlay && isCastingToTv -> ItemStateText.PLAY_ON_TV
+                    autoPlay -> ItemStateText.playOnline(extractQuality(bestAuto?.title.orEmpty()))
+                    else -> primary.label
+                }
+                val primaryClickLabel = when {
+                    autoPlay && isCastingToTv -> ItemStateText.CLICK_ON_TV
+                    autoPlay -> ItemStateText.CLICK_ONLINE
+                    else -> primary.onClickLabel
+                }
+                val isFindSourceAction = primary.kind == PrimaryKind.SearchVersion && !autoPlay
+                val pinnedStream = activePin?.takeIf { primary.kind == PrimaryKind.PlayPinned }
+                Column(verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs)) {
+                    Button(
+                        onClick = {
+                            when {
+                                primary.kind == PrimaryKind.PlayOnPhone && matchingLibraryEntry != null ->
+                                    onPlayLibraryEntry(matchingLibraryEntry, seasonArg, epArg)
+                                pinnedStream != null ->
+                                    onPlayPinned?.invoke(pinnedStream, targetLabel)
+                                        ?: onSearchMoreInTab()
+                                primary.kind == PrimaryKind.PlayLast && matchingLibraryEntry != null ->
+                                    onPlayLibraryEntry(matchingLibraryEntry, seasonArg, epArg)
+                                autoPlay && bestAuto != null ->
+                                    onStreamResult(bestAuto, seasonArg, epArg, targetLabel)
+                                else ->
+                                    onSearchMoreInTab()
+                            }
+                        },
+                        enabled = !isFindSourceAction || !detail.isSearching,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CinemaColors.Primary,
+                            contentColor = CinemaColors.OnPrimary,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = CinemaSizes.buttonPrimary)
+                            .semantics { onClick(label = primaryClickLabel, action = null) },
+                    ) {
+                        when {
+                            isFindSourceAction && detail.isSearching -> {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color.White,
+                                )
+                                Spacer(Modifier.width(CinemaSpacing.sm))
+                                Text(
+                                    text = stringResource(
+                                        R.string.detail_searching_version,
+                                        detail.completedProviders,
+                                        detail.totalProviders,
+                                    ),
+                                    style = MaterialTheme.typography.labelLarge.tabular(),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            isFindSourceAction -> {
+                                Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(CinemaSpacing.xs))
+                                Text(text = primaryLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            else -> {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(CinemaSpacing.xs))
+                                Text(text = primaryLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+
+                    if (pinDead) {
+                        PinDeadLine(onSearchOther = onRetrySearch)
+                    }
+                    if (activePin != null && onSetPinMode != null && pinPreferenceUsable(activePin)) {
+                        val isPref = activePin.mode == PinMode.PREFERENCE
+                        val nextMode = if (isPref) PinMode.EXACT else PinMode.PREFERENCE
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            FilterChip(
+                                selected = isPref,
+                                onClick = { onSetPinMode(activePin.scope, nextMode) },
+                                label = {
+                                    Text(
+                                        text = if (isPref) PinModeCopy.PREFERENCE_LABEL else PinModeCopy.EXACT_LABEL,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.PushPin,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            )
+                        }
+                    }
+
+                    if (autoPlay && bestAuto != null) {
+                        val bestSeeders = assessmentsById[bestAuto.id]?.effectiveSeeders ?: bestAuto.seeders
+                        val bestSummary = listOfNotNull(
+                            bestAuto.languageTag.shortLabel,
+                            bestAuto.parsed.qualityBadges.take(2).joinToString(" · ").takeIf { it.isNotEmpty() },
+                            bestAuto.sizeText,
+                            "↑ $bestSeeders",
+                        ).joinToString(" · ")
+                        Text(
+                            text = "${stringResource(R.string.detail_auto_selection)}: $bestSummary",
+                            style = MaterialTheme.typography.bodySmall.tabular(),
+                            color = CinemaColors.Secondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (matchingLibraryEntry == null && autoMissReason != null && !detail.isSearching) {
+                        Text(
+                            text = autoPickMissMessage(autoMissReason),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CinemaColors.Gold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                // 3. Secondary 48dp row: [Mi lista] (always available even without source);
+                // choosing files lives on each concrete release card's overflow menu.
+                val myListLabel = stringResource(R.string.a11y_my_list_toggle)
+                val myListState = stringResource(
+                    if (isInMyList) R.string.a11y_my_list_added else R.string.a11y_my_list_not_added,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                ) {
+                    Surface(
+                        shape = CinemaRadius.pill,
+                        color = if (isInMyList) CinemaColors.PrimaryMuted else Color.Transparent,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isInMyList) CinemaColors.Primary else CinemaColors.HairlineBorderStrong,
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = CinemaSizes.buttonPrimary)
+                            .clip(CinemaRadius.pill)
+                            .toggleable(
+                                value = isInMyList,
+                                enabled = onToggleMyList != null,
+                                role = Role.Switch,
+                                onValueChange = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onToggleMyList?.invoke()
+                                },
+                            )
+                            .semantics {
+                                contentDescription = myListLabel
+                                stateDescription = myListState
+                            },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = CinemaSpacing.md, vertical = CinemaSpacing.xs),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = if (isInMyList) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                                contentDescription = null,
+                                tint = if (isInMyList) CinemaColors.Primary else CinemaColors.TextPrimary,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .scale(bookmarkScale.value),
+                            )
+                            Spacer(Modifier.width(CinemaSpacing.xs))
+                            Text(
+                                text = stringResource(R.string.detail_my_list),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = CinemaColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                // 4. Concrete state line (never «En tu biblioteca»): Descargado / Versión fijada.
+                if (phoneCopy != null || activePin != null) {
+                    val statusText = when {
+                        phoneCopy != null -> stringResource(R.string.badge_downloaded)
+                        else -> stringResource(R.string.badge_pinned)
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(CinemaRadius.md),
+                        color = CinemaColors.Secondary.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, CinemaColors.Secondary.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = CinemaSizes.rowHeader)
+                            .clip(RoundedCornerShape(CinemaRadius.md))
+                            .then(
+                                if (matchingLibraryEntry != null) {
+                                    Modifier.clickable { onOpenLibraryEntry(matchingLibraryEntry) }
+                                } else {
+                                    Modifier
+                                },
+                            ),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = CinemaSpacing.sm, vertical = CinemaSpacing.xs),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                        ) {
+                            Icon(
+                                imageVector = if (phoneCopy != null) Icons.Default.CloudDownload else Icons.Default.PushPin,
+                                contentDescription = null,
+                                tint = CinemaColors.Secondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = statusText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = CinemaColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+
+                // 5. Synopsis
                 if (!media.description.isNullOrBlank()) {
                     Text(
                         text = media.description,
@@ -466,158 +847,6 @@ fun CatalogDetailsScreen(
                             .clickable { synopsisExpanded = !synopsisExpanded },
                     )
                 }
-
-                if (matchingLibraryEntry != null) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = CinemaColors.Secondary.copy(alpha = 0.12f),
-                        border = BorderStroke(1.dp, CinemaColors.Secondary.copy(alpha = 0.35f)),
-                    ) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth().padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.CheckCircle,
-                                    contentDescription = null,
-                                    tint = CinemaColors.Secondary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                val libText = buildString {
-                                    append("Disponible en tu biblioteca (${matchingLibraryEntry.stateLabel()})")
-                                    if (!resumeBadgeLabel.isNullOrBlank()) {
-                                        append(" · ")
-                                        append(resumeBadgeLabel)
-                                    }
-                                }
-                                Text(
-                                    text = libText,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = CinemaColors.TextPrimary,
-                                )
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Button(
-                                    onClick = {
-                                        onPlayLibraryEntry(
-                                            matchingLibraryEntry,
-                                            if (media.type == "series") detail.selectedSeason else null,
-                                            if (media.type == "series") detail.selectedEpisode else null,
-                                        )
-                                    },
-                                    modifier = Modifier.weight(1f).height(44.dp),
-                                ) {
-                                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(if (isCastingToTv) "Enviar a TV" else "Reproducir", maxLines = 1)
-                                }
-                                OutlinedButton(
-                                    onClick = { onOpenLibraryEntry(matchingLibraryEntry) },
-                                    modifier = Modifier.weight(1f).height(44.dp),
-                                ) {
-                                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Ver ficha", maxLines = 1)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Hero primary CTA
-                val seasonArg = if (media.type == "series") detail.selectedSeason else null
-                val epArg = if (media.type == "series") detail.selectedEpisode else null
-                Button(
-                    onClick = {
-                        if (bestAuto != null) {
-                            onStreamResult(bestAuto, seasonArg, epArg, targetLabel)
-                        } else {
-                            onSearchMoreInTab()
-                        }
-                    },
-                    enabled = bestAuto != null || !detail.isSearching,
-                    modifier = Modifier.fillMaxWidth().height(50.dp),
-                ) {
-                    if (bestAuto != null) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = when {
-                                isCastingToTv && media.type == "series" && detail.selectedEpisode != null ->
-                                    "Enviar ${formatSeasonEpisodeCode(detail.selectedSeason, detail.selectedEpisode)} a TV"
-                                isCastingToTv -> "Enviar a TV (mejor fuente)"
-                                media.type == "series" && detail.selectedEpisode != null ->
-                                    "Ver ${formatSeasonEpisodeCode(detail.selectedSeason, detail.selectedEpisode)} ahora"
-                                else -> "Ver ahora (mejor fuente)"
-                            },
-                            maxLines = 1,
-                        )
-                    } else if (detail.isSearching) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = Color.White,
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = "Buscando mejor fuente (${detail.completedProviders}/${detail.totalProviders})…",
-                            style = MaterialTheme.typography.labelLarge.tabular(),
-                            maxLines = 1,
-                        )
-                    } else {
-                        Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Buscar manualmente en indexadores", maxLines = 1)
-                    }
-                }
-
-                if (bestAuto != null) {
-                    val bestSeeders = assessmentsById[bestAuto.id]?.effectiveSeeders ?: bestAuto.seeders
-                    val bestSummary = listOfNotNull(
-                        bestAuto.languageTag.shortLabel,
-                        bestAuto.parsed.qualityBadges.take(2).joinToString(" · ").takeIf { it.isNotEmpty() },
-                        bestAuto.sizeText,
-                        "↑ $bestSeeders",
-                    ).joinToString(" · ")
-                    Text(
-                        text = "Selección automática: $bestSummary",
-                        style = MaterialTheme.typography.bodySmall.tabular(),
-                        color = CinemaColors.Secondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (bestAuto != null) {
-                        OutlinedButton(
-                            onClick = { onChooseFilesResult(bestAuto, targetLabel) },
-                            modifier = Modifier.weight(1f).height(44.dp),
-                        ) {
-                            Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(17.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Elegir archivos", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                    OutlinedButton(
-                        onClick = onSearchMoreInTab,
-                        modifier = Modifier.weight(1f).height(44.dp),
-                    ) {
-                        Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(17.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Buscar más", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
             }
         }
 
@@ -626,20 +855,23 @@ fun CatalogDetailsScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 6.dp, bottom = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .padding(top = CinemaSpacing.sm, bottom = CinemaSpacing.sm),
+                    verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
+                            .padding(horizontal = CinemaSpacing.screen),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "Temporadas y episodios",
+                            text = stringResource(R.string.detail_episodes),
                             style = MaterialTheme.typography.titleLarge,
                             color = CinemaColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
                         if (detail.isLoadingDetails && media.episodes.isEmpty()) {
                             CircularProgressIndicator(
@@ -652,8 +884,8 @@ fun CatalogDetailsScreen(
 
                     if (seasons.isNotEmpty()) {
                         LazyRow(
-                            contentPadding = PaddingValues(horizontal = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            contentPadding = PaddingValues(horizontal = CinemaSpacing.screen),
+                            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                         ) {
                             items(seasons, key = { it }) { seasonNum ->
                                 CinemaCompactPill(
@@ -677,8 +909,8 @@ fun CatalogDetailsScreen(
                         if (episodesForSeason.isNotEmpty()) {
                             LazyRow(
                                 state = episodesRowState,
-                                contentPadding = PaddingValues(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(horizontal = CinemaSpacing.screen),
+                                horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
                             ) {
                                 items(episodesForSeason, key = { "${it.season}:${it.episode}" }) { ep ->
                                     EpisodeSelectorCard(
@@ -696,7 +928,7 @@ fun CatalogDetailsScreen(
                             text = "No se encontró guía de episodios; buscando packs y capítulos de la serie.",
                             style = MaterialTheme.typography.bodySmall,
                             color = CinemaColors.TextSecondary,
-                            modifier = Modifier.padding(horizontal = 16.dp),
+                            modifier = Modifier.padding(horizontal = CinemaSpacing.screen),
                         )
                     }
                 }
@@ -707,150 +939,134 @@ fun CatalogDetailsScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 8.dp, bottom = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(top = CinemaSpacing.md, bottom = CinemaSpacing.xs),
+                verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Fuentes disponibles",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = CinemaColors.TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        val statusSub = when {
-                            detail.isSearching ->
-                                "Consultando ${detail.completedProviders}/${detail.totalProviders} motores · ${sortedResults.size} encontradas"
-                            detail.isScrapingSwarm ->
-                                "${displayList.size} recomendadas (${sortedResults.size} totales) · Verificando semillas…"
-                            else ->
-                                "${displayList.size} mostradas de ${sortedResults.size}" +
-                                    if (media.type == "series") {
-                                        " · " + (detail.selectedEpisode?.let { formatSeasonEpisodeCode(detail.selectedSeason, it) } ?: "Pack / Serie")
-                                    } else {
-                                        ""
-                                    }
-                        }
-                        Text(
-                            text = statusSub,
-                            style = MaterialTheme.typography.bodySmall.tabular(),
-                            color = CinemaColors.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (hasPendingReorder) {
-                            TextButton(
-                                onClick = { anchoredIds = latestIds },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                            ) {
-                                Text(
-                                    text = "Mover ↑",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = CinemaColors.PrimarySoft,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                        if (onStartScan != null && sortedResults.isNotEmpty() && !detail.isSearching) {
-                            val scan = detail.swarmScan
-                            if (scan.status == SwarmScanStatus.Idle || scan.status == SwarmScanStatus.Completed) {
-                                if (scan.status == SwarmScanStatus.Completed) {
-                                    Text(
-                                        text = "✓${scan.ok} ✗${scan.dead}",
-                                        style = MaterialTheme.typography.labelMedium.tabular(),
-                                        color = CinemaColors.TextSecondary,
-                                        maxLines = 1,
-                                    )
-                                }
-                                if (scan.status == SwarmScanStatus.Idle) {
-                                    listOf(3, 5).forEach { n ->
-                                        TextButton(
-                                            onClick = { onStartScan(n) },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                        ) {
-                                            Text("▶ Probar $n", style = MaterialTheme.typography.labelMedium, color = CinemaColors.Secondary, maxLines = 1)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                start = CinemaSpacing.screen,
+                                end = CinemaSpacing.screenEndWithIconButton,
+                            ),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(CinemaSpacing.hair),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.detail_sources),
+                                style = MaterialTheme.typography.titleLarge,
+                                color = CinemaColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val statusSub = when {
+                                detail.isSearching ->
+                                    "Consultando ${detail.completedProviders}/${detail.totalProviders} motores · ${sortedResults.size} encontradas"
+                                detail.isScrapingSwarm ->
+                                    "${displayList.size} recomendadas (${sortedResults.size} totales) · Verificando semillas…"
+                                else ->
+                                    "${displayList.size} mostradas de ${sortedResults.size}" +
+                                        if (media.type == "series") {
+                                            " · " + (detail.selectedEpisode?.let { formatSeasonEpisodeCode(detail.selectedSeason, it) } ?: "Pack / Serie")
+                                        } else {
+                                            ""
                                         }
-                                    }
-                                }
-                            } else {
-                                val running = scan.status == SwarmScanStatus.Running
-                                TextButton(
-                                    onClick = { (if (running) onPauseScan else onResumeScan)?.invoke() },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            }
+                            Text(
+                                text = statusSub,
+                                style = MaterialTheme.typography.bodySmall.tabular(),
+                                color = CinemaColors.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box {
+                                IconButton(
+                                    onClick = { sortExpanded = true },
+                                    modifier = Modifier.defaultMinSize(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin),
                                 ) {
-                                    Text(
-                                        text = if (running) "⏸ ${scan.done}/${scan.total}" else "▶ Siguientes · ${scan.done}/${scan.total} ✓${scan.ok}",
-                                        style = MaterialTheme.typography.labelMedium.tabular(),
-                                        color = if (running) CinemaColors.Gold else CinemaColors.Secondary,
-                                        maxLines = 1,
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Sort,
+                                        contentDescription = stringResource(R.string.a11y_sort),
+                                        tint = CinemaColors.TextPrimary,
                                     )
                                 }
+                                DropdownMenu(
+                                    expanded = sortExpanded,
+                                    onDismissRequest = { sortExpanded = false },
+                                ) {
+                                    SearchSortOrder.entries.forEach { order ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = order.label,
+                                                    fontWeight = if (order == detail.sortOrder) FontWeight.Bold else FontWeight.Normal,
+                                                )
+                                            },
+                                            onClick = {
+                                                onSortOrderChange(order)
+                                                sortExpanded = false
+                                            },
+                                        )
+                                    }
+                                }
                             }
-                        } else if (onStartScan == null && onDiagnoseTop != null && sortedResults.isNotEmpty() && !detail.isSearching) {
-                            val isProbing = detail.probingHashes.isNotEmpty()
-                            TextButton(
-                                enabled = !isProbing,
-                                onClick = onDiagnoseTop,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            IconButton(
+                                onClick = onRetrySearch,
+                                modifier = Modifier.defaultMinSize(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin),
                             ) {
-                                Text(
-                                    text = if (isProbing) "Probando…" else "Test Top 3",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (isProbing) CinemaColors.Gold else CinemaColors.Secondary,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                        Box {
-                            IconButton(onClick = { sortExpanded = true }) {
                                 Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.Sort,
-                                    contentDescription = "Ordenar fuentes",
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Actualizar fuentes",
                                     tint = CinemaColors.TextPrimary,
                                 )
                             }
-                            DropdownMenu(
-                                expanded = sortExpanded,
-                                onDismissRequest = { sortExpanded = false },
-                            ) {
-                                SearchSortOrder.entries.forEach { order ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = order.label,
-                                                fontWeight = if (order == detail.sortOrder) FontWeight.Bold else FontWeight.Normal,
-                                            )
-                                        },
-                                        onClick = {
-                                            onSortOrderChange(order)
-                                            sortExpanded = false
-                                        },
-                                    )
+                        }
+                    }
+
+                    if (detail.isSearching) {
+                        LinearProgressIndicator(
+                            progress = {
+                                if (detail.totalProviders > 0) {
+                                    detail.completedProviders.toFloat() / detail.totalProviders.toFloat()
+                                } else {
+                                    0f
                                 }
-                            }
-                        }
-                        IconButton(onClick = onRetrySearch) {
-                            Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = "Actualizar fuentes",
-                                tint = CinemaColors.TextPrimary,
-                            )
-                        }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = CinemaSpacing.screen),
+                            color = CinemaColors.Primary,
+                            trackColor = CinemaColors.SurfaceBright,
+                        )
                     }
                 }
 
+                languageGroupingHint(detail.languageFilter, detail.sortOrder)?.let { hint ->
+                    Text(
+                        text = hint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CinemaColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = CinemaSpacing.screen),
+                    )
+                }
+
+                // Second row: language filter chips + reorder + swarm scan controls
                 LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    contentPadding = PaddingValues(horizontal = CinemaSpacing.screen),
+                    horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     items(SearchLanguageFilter.entries) { filter ->
                         CinemaCompactPill(
@@ -862,20 +1078,33 @@ fun CatalogDetailsScreen(
                             onClick = { onLanguageFilterChange(filter) },
                         )
                     }
+                    if (hasPendingReorder) {
+                        item(key = "pending_reorder") {
+                            CinemaCompactPill(
+                                label = pendingReorderLabel(newSinceAnchor),
+                                selected = true,
+                                accentBorderColor = CinemaColors.PrimarySoft.copy(alpha = 0.7f),
+                                selectedContainerColor = CinemaColors.PrimaryMuted,
+                                selectedTextColor = CinemaColors.PrimarySoft,
+                                onClick = { anchoredIds = latestIds },
+                            )
+                        }
+                    }
                 }
 
-                if (detail.isSearching) {
-                    LinearProgressIndicator(
-                        progress = {
-                            if (detail.totalProviders > 0) {
-                                detail.completedProviders.toFloat() / detail.totalProviders.toFloat()
-                            } else {
-                                0f
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                        color = CinemaColors.Primary,
-                        trackColor = CinemaColors.SurfaceBright,
+                // D11: el escaneo y "Probar N" operan sobre la lista visible, no sobre el total rankeado.
+                if (!detail.isSearching && displayList.isNotEmpty() && (onStartScan != null || onDiagnoseTop != null)) {
+                    SwarmScanBar(
+                        scan = detail.swarmScan,
+                        resultCount = displayList.size,
+                        probingActive = detail.probingHashes.isNotEmpty(),
+                        hasPendingReorder = false,
+                        onStartScan = onStartScan?.let { fn -> { n -> fn(n, displayList) } },
+                        onPauseScan = onPauseScan,
+                        onResumeScan = onResumeScan,
+                        onDiagnoseTop = onDiagnoseTop?.let { fn -> { fn(displayList) } },
+                        onApplyReorder = { anchoredIds = latestIds },
+                        modifier = Modifier.padding(horizontal = CinemaSpacing.screen),
                     )
                 }
 
@@ -883,7 +1112,7 @@ fun CatalogDetailsScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
+                            .padding(horizontal = CinemaSpacing.screen),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -891,9 +1120,13 @@ fun CatalogDetailsScreen(
                             text = "${detail.failures.size} proveedor(es) sin respuesta: ${detail.failures.joinToString { it.providerName }}",
                             style = MaterialTheme.typography.bodySmall,
                             color = CinemaColors.Gold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = onRetrySearch) { Text("Reintentar") }
+                        TextButton(onClick = onRetrySearch) {
+                            Text(stringResource(R.string.release_retry))
+                        }
                     }
                 }
             }
@@ -904,23 +1137,25 @@ fun CatalogDetailsScreen(
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(14.dp),
+                        .padding(horizontal = CinemaSpacing.screen, vertical = CinemaSpacing.xs),
+                    shape = RoundedCornerShape(CinemaRadius.md),
                     color = CinemaColors.Surface,
                     border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
                 ) {
                     Column(
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(CinemaSpacing.md),
+                        verticalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
                     ) {
                         Text(
-                            text = "No se encontraron fuentes con \"${detail.languageFilter.label}\".",
+                            text = emptySourcesMessage(detail.emptyReason),
                             style = MaterialTheme.typography.bodyMedium,
                             color = CinemaColors.TextSecondary,
                         )
                         FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                            verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                         ) {
                             if (detail.languageFilter != SearchLanguageFilter.AllLanguages) {
                                 OutlinedButton(onClick = { onLanguageFilterChange(SearchLanguageFilter.AllLanguages) }) {
@@ -936,7 +1171,7 @@ fun CatalogDetailsScreen(
                                 Text("Editar búsqueda")
                             }
                             OutlinedButton(onClick = onRetrySearch) {
-                                Text("Reintentar")
+                                Text(stringResource(R.string.release_retry))
                             }
                         }
                     }
@@ -944,15 +1179,24 @@ fun CatalogDetailsScreen(
             }
         }
 
-        val seasonArg = if (media.type == "series") detail.selectedSeason else null
-        val epArg = if (media.type == "series") detail.selectedEpisode else null
         items(displayList, key = { it.id }) { res ->
             val canInspect = res.description == null && !res.sourceRecordId.isNullOrBlank()
-            val inLibrary = isResultInLibrary(res, library)
-            Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp)) {
+            val isDownloaded = isResultInLibrary(res, library)
+            val isSavedTorrent = (res.normalizedInfoHash ?: res.infoHash)
+                ?.lowercase(Locale.ROOT)
+                ?.let { it in savedTorrentHashes } == true
+            val pinState = releasePinState(res, activePin, assessmentsById[res.id])
+            Box(modifier = Modifier.padding(horizontal = CinemaSpacing.screen, vertical = CinemaSpacing.xxs)) {
                 TorrentReleaseCard(
                     result = res,
-                    inLibrary = inLibrary,
+                    isDownloaded = isDownloaded,
+                    isDownloading = isResultDownloading(res, library),
+                    pinState = pinState,
+                    onTogglePin = onTogglePin?.let { fn -> { fn(res, seasonArg, epArg) } },
+                    onDownload = onDownloadResult?.let { fn -> { fn(res, targetLabel) } },
+                    onSearchOther = onRetrySearch,
+                    isSavedTorrent = isSavedTorrent,
+                    onToggleSaveTorrent = onToggleSaveTorrent?.let { cb -> { cb(res) } },
                     isEnriching = res.id in detail.enrichingIds,
                     assessment = assessmentsById[res.id],
                     isTopRecommended = res.id == topRecommendedId,
@@ -972,20 +1216,24 @@ fun CatalogDetailsScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                        .padding(horizontal = CinemaSpacing.screen, vertical = CinemaSpacing.xs),
                 ) {
                     OutlinedButton(
                         onClick = onToggleShowAll,
-                        modifier = Modifier.fillMaxWidth().height(44.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = CinemaSizes.buttonPrimary),
                     ) {
                         Icon(Icons.Default.ExpandMore, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(CinemaSpacing.xs))
                         Text(
                             text = if (detail.showAllResults) {
                                 "Ver solo recomendadas con semillas"
                             } else {
                                 "Ver las ${sortedResults.size - displayList.size} fuentes restantes"
                             },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -1002,9 +1250,35 @@ private fun EpisodeSelectorCard(
     isFutureRelease: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val hasProgress = localFile != null && localFile.playbackDurationMs > 0L && localFile.playbackPositionMs > 0L
+    val progressFraction = if (hasProgress) {
+        (localFile!!.playbackPositionMs.toFloat() / localFile.playbackDurationMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val progressStateDesc = if (hasProgress) {
+        val pct = (progressFraction * 100f).toInt().coerceIn(0, 100)
+        val remMinutes = ((localFile!!.playbackDurationMs - localFile.playbackPositionMs).coerceAtLeast(0L) / 60_000L).toInt()
+        val remText = pluralStringResource(R.plurals.a11y_remaining_minutes, remMinutes, remMinutes)
+        stringResource(R.string.a11y_state_watched_progress, pct, remText)
+    } else {
+        null
+    }
+    val cardStateDesc = when {
+        progressStateDesc != null -> progressStateDesc
+        localFile != null && localFile.completedAt > 0L -> stringResource(R.string.a11y_state_watched)
+        localFile != null -> stringResource(R.string.a11y_state_downloaded)
+        else -> null
+    }
+    val isSelected = selected
+
     Surface(
         modifier = Modifier
             .width(192.dp)
+            .semantics(mergeDescendants = true) {
+                this.selected = isSelected
+                cardStateDesc?.let { stateDescription = it }
+            }
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(12.dp),
         color = if (selected) CinemaColors.PrimaryMuted.copy(alpha = 0.45f) else CinemaColors.Surface,
@@ -1023,7 +1297,7 @@ private fun EpisodeSelectorCard(
                 if (!episode.thumbnailUrl.isNullOrBlank()) {
                     AsyncImage(
                         model = episode.thumbnailUrl,
-                        contentDescription = episode.title,
+                        contentDescription = null,
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop,
                     )
@@ -1082,11 +1356,14 @@ private fun EpisodeSelectorCard(
                         )
                     }
                 }
-                if (localFile != null && localFile.playbackDurationMs > 0L && localFile.playbackPositionMs > 0L) {
-                    val frac = (localFile.playbackPositionMs.toFloat() / localFile.playbackDurationMs.toFloat()).coerceIn(0f, 1f)
+                if (progressStateDesc != null) {
                     LinearProgressIndicator(
-                        progress = { frac },
-                        modifier = Modifier.fillMaxWidth().height(3.dp).align(Alignment.BottomCenter),
+                        progress = { progressFraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .align(Alignment.BottomCenter)
+                            .semantics { stateDescription = progressStateDesc },
                         color = CinemaColors.Primary,
                         trackColor = Color.Black.copy(alpha = 0.55f),
                     )
@@ -1115,6 +1392,34 @@ private fun EpisodeSelectorCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
+    }
+}
+
+/** «Esta versión ya no responde · Buscar otra»: polite live region, first focus on the action, ≥ 48 dp. */
+@Composable
+private fun PinDeadLine(onSearchOther: () -> Unit) {
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { focusRequester.requestFocus() } }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(R.string.detail_pin_dead_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = CinemaColors.Danger,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(
+            onClick = onSearchOther,
+            modifier = Modifier
+                .heightIn(min = CinemaSizes.touchMin)
+                .focusRequester(focusRequester),
+        ) {
+            Text(text = stringResource(R.string.release_pin_dead_action), maxLines = 1)
         }
     }
 }

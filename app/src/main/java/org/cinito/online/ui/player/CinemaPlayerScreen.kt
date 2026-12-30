@@ -68,6 +68,8 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -82,10 +84,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
-import org.cinito.online.cast.CastDevice
 import org.cinito.online.cast.CastSessionState
-import org.cinito.online.cast.WebOsCastMode
-import org.cinito.online.cast.WebOsRemoteKey
 import org.cinito.online.player.CinemaPlayerController
 import org.cinito.online.player.CinemaPlayerUiLogic
 import org.cinito.online.player.NextEpisodePromptMode
@@ -116,27 +115,14 @@ fun CinemaPlayerScreen(
     onRequestPip: () -> Unit,
     onPickLocalSubtitle: () -> Unit,
     onSelectPlaylistIndex: (Int) -> Unit,
-    onStartCastDiscovery: () -> Unit,
-    onRefreshCastDiscovery: () -> Unit = onStartCastDiscovery,
-    onStopCastDiscovery: () -> Unit,
-    onSelectCastDevice: (CastDevice) -> Unit,
-    onConnectCastByIp: (String, onError: (String) -> Unit, onSuccess: () -> Unit) -> Unit = { _, _, _ -> },
-    onSelectWebOsMode: (WebOsCastMode) -> Unit = {},
-    onRetryCast: () -> Unit = {},
-    onCastSelectPlaylistIndex: (Int) -> Unit = onSelectPlaylistIndex,
-    onCastTogglePlayPause: () -> Unit,
-    onCastSeekTo: (Long) -> Unit,
-    onCastVolume: (Float) -> Unit,
-    onCastToggleMute: (Boolean) -> Unit = {},
-    onCastSelectSubtitle: (Int?) -> Unit,
-    onCastToggleTvSubtitles: (Boolean) -> Unit = {},
-    onCastSelectAudio: (Int) -> Unit = {},
-    onCastSendRemoteKey: (WebOsRemoteKey) -> Unit = {},
-    onCastStopPlaybackKeepTv: (() -> Unit)? = null,
-    onStopCastingToPhone: () -> Unit,
-    onCastDisconnectTv: (() -> Unit)? = null,
+    onOpenCastDevices: () -> Unit,
     onSaveDirectPlay: ((DownloadEntry) -> Unit)? = null,
     onOpenExternalCast: () -> Unit,
+    isInMyList: Boolean = false,
+    onToggleMyList: (() -> Unit)? = null,
+    isSavedTorrent: Boolean = false,
+    onToggleSaveTorrent: (() -> Unit)? = null,
+    downloadProgressPercent: Int? = null,
 ) {
     BackHandler {
         if (controller.state.value.isLocked) {
@@ -242,7 +228,10 @@ fun CinemaPlayerScreen(
         }
     }
 
-    // Auto-hide controls safely without vanishing during timeline scrub, 2x hold, sheets, or end screen
+    var jumpDialogOpen by remember { mutableStateOf(false) }
+    var topMenuOpen by remember { mutableStateOf(false) }
+
+    // Auto-hide controls safely without vanishing during timeline scrub, 2x hold, sheets, menus, or dialogs
     LaunchedEffect(
         controlsVisible,
         state.isPlaying,
@@ -252,6 +241,8 @@ fun CinemaPlayerScreen(
         isScrubbing,
         state.isTempSpeedBoost,
         state.isEnded,
+        jumpDialogOpen,
+        topMenuOpen,
         interactTick,
     ) {
         val blocked = !controlsVisible ||
@@ -259,7 +250,9 @@ fun CinemaPlayerScreen(
             state.isInPipMode ||
             isScrubbing ||
             state.isTempSpeedBoost ||
-            state.isEnded
+            state.isEnded ||
+            jumpDialogOpen ||
+            topMenuOpen
         if (blocked) return@LaunchedEffect
         if (state.isLocked) {
             delay(2_400L)
@@ -297,23 +290,6 @@ fun CinemaPlayerScreen(
         } else {
             autoNextCountdownSec = 5
         }
-    }
-
-    var castDiscoveryStartedAtMs by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(activeSheet) {
-        if (activeSheet == PlayerSheet.Cast) {
-            castDiscoveryStartedAtMs = System.currentTimeMillis()
-            onStartCastDiscovery()
-        } else if (castDiscoveryStartedAtMs > 0L) {
-            val elapsed = System.currentTimeMillis() - castDiscoveryStartedAtMs
-            val remaining = (2_500L - elapsed).coerceAtLeast(0L)
-            if (remaining > 0L) delay(remaining)
-            castDiscoveryStartedAtMs = 0L
-            onStopCastDiscovery()
-        }
-    }
-    DisposableEffect(Unit) {
-        onDispose { onStopCastDiscovery() }
     }
 
     fun triggerSeekFeedback(deltaMs: Long, isLeft: Boolean) {
@@ -542,12 +518,14 @@ fun CinemaPlayerScreen(
                                                     height = size.height.toFloat(),
                                                     edgeGuardPx = edgeGuardPx,
                                                 )
+                                            android.util.Log.i("PlayerGesture", "surface dragStart x=${startOffset.x} y=${startOffset.y} w=${size.width} h=${size.height} rejected=$dragRejected boost=${latestState.isTempSpeedBoost} pos=${latestState.positionMs} dur=${latestState.durationMs}")
                                             if (dragRejected) return@detectDragGestures
                                             initialDragSeekMs = latestState.positionMs
                                             volumeFraction = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVolume.toFloat()
                                             brightnessFraction = activity?.window?.attributes?.screenBrightness?.takeIf { it in 0f..1f } ?: brightnessFraction
                                         },
                                         onDragEnd = {
+                                            android.util.Log.i("PlayerGesture", "surface dragEnd mode=$dragMode rejected=$dragRejected scrubbing=$isScrubbing target=$scrubPositionMs")
                                             if (!dragRejected && dragMode == "seek" && isScrubbing) {
                                                 controller.seekTo(scrubPositionMs)
                                             }
@@ -573,6 +551,7 @@ fun CinemaPlayerScreen(
                                                 }
                                             }
                                             gestureDragging = true
+                                            android.util.Log.d("PlayerGesture", "surface drag mode=$dragMode dx=${dragAmount.x} dy=${dragAmount.y}")
                                             when (dragMode) {
                                                 "seek" -> if (latestState.durationMs > 0L && size.width > 0) {
                                                     dragOffsetAccum += dragAmount.x
@@ -640,48 +619,8 @@ fun CinemaPlayerScreen(
                     base
                 }
             } else null
-            if (p2pBufferingStatus != null) {
-                if (stalledSeconds >= 15) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = Color(0xC80B0D12),
-                        border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                CircularProgressIndicator(
-                                    color = CinemaColors.Primary,
-                                    strokeWidth = 2.5.dp,
-                                    modifier = Modifier.size(24.dp),
-                                )
-                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        text = p2pBufferingStatus.headline,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = CinemaColors.TextPrimary,
-                                    )
-                                    Text(
-                                        text = p2pBufferingStatus.detail,
-                                        style = MaterialTheme.typography.bodySmall.tabular(),
-                                        color = CinemaColors.Secondary,
-                                    )
-                                }
-                            }
-                            OutlinedButton(onClick = onBack) {
-                                Text("Cambiar fuente / Salir")
-                            }
-                        }
-                    }
-                } else {
-                    PlayerBufferingOverlay(status = p2pBufferingStatus)
-                }
+            if (p2pBufferingStatus != null && stalledSeconds < 15) {
+                PlayerBufferingOverlay(status = p2pBufferingStatus)
             }
 
             PlayerGestureHud(
@@ -701,15 +640,6 @@ fun CinemaPlayerScreen(
                 visible = state.isTempSpeedBoost,
                 modifier = Modifier.align(Alignment.TopCenter),
             )
-
-            state.errorMessage?.let { err ->
-                PlayerErrorCard(
-                    errorMessage = err,
-                    onRetry = { controller.retry() },
-                    onOpenExternal = onOpenExternalCast,
-                    onBack = onBack,
-                )
-            }
 
             PlayerLockedPill(
                 visible = controlsVisible && state.isLocked,
@@ -736,34 +666,32 @@ fun CinemaPlayerScreen(
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0x5A000000)),
-                ) {
-                    val canSaveDirectPlay = activeEntry != null && activeEntry.directPlay && onSaveDirectPlay != null
-                    val p2pTelemetryLabel = if (activeEntry != null && !activeEntry.complete) {
-                        "↓ ${formatSpeed(dlSpeed)} · $numPeers fuentes"
-                    } else {
-                        null
-                    }
+                val saveDirectPlayEntry = activeEntry?.takeIf { it.directPlay }
+                val saveDirectPlayFn = onSaveDirectPlay
+                val p2pTelemetryLabel = if (activeEntry != null && !activeEntry.complete) {
+                    "↓ ${formatSpeed(dlSpeed)} · $numPeers fuentes"
+                } else {
+                    null
+                }
+                val topBar: @Composable (Modifier) -> Unit = { barModifier ->
                     PlayerTopBar(
                         formattedTitle = formattedTitle,
                         castConnected = castState.isConnected,
                         isLandscape = isLandscape,
                         isSavedInLibrary = activeEntry != null && !activeEntry.directPlay,
                         p2pTelemetryLabel = p2pTelemetryLabel,
-                        onSaveToLibrary = if (canSaveDirectPlay) {
+                        onSaveToLibrary = if (saveDirectPlayEntry != null && saveDirectPlayFn != null) {
                             {
                                 interactTick++
-                                onSaveDirectPlay!!(activeEntry!!)
+                                saveDirectPlayFn(saveDirectPlayEntry)
                             }
                         } else null,
                         onBack = onBack,
                         onOpenCast = {
                             interactTick++
-                            activeSheet = PlayerSheet.Cast
+                            onOpenCastDevices()
                         },
+                        onMenuOpenChange = { topMenuOpen = it },
                         onRequestPip = {
                             interactTick++
                             onRequestPip()
@@ -772,64 +700,205 @@ fun CinemaPlayerScreen(
                             interactTick++
                             desiredLandscape = !isLandscape
                         },
-                        modifier = Modifier.align(Alignment.TopCenter),
+                        modifier = barModifier,
+                        isInMyList = isInMyList,
+                        onToggleMyList = onToggleMyList?.let { toggle ->
+                            {
+                                interactTick++
+                                toggle()
+                            }
+                        },
+                        isSavedTorrent = isSavedTorrent,
+                        onToggleSaveTorrent = onToggleSaveTorrent?.let { toggle ->
+                            {
+                                interactTick++
+                                toggle()
+                            }
+                        },
+                        downloadProgressPercent = downloadProgressPercent,
+                        onOpenSheet = { sheet ->
+                            interactTick++
+                            activeSheet = sheet
+                        },
+                        onLock = { controller.setLocked(true) },
                     )
+                }
+                val centerTransport: @Composable (Modifier) -> Unit = { transportModifier ->
+                    PlayerCenterTransport(
+                        state = state,
+                        onPreviousEpisode = {
+                            interactTick++
+                            onSelectPlaylistIndex(state.currentPlaylistIndex - 1)
+                        },
+                        onSeekBy = { delta ->
+                            interactTick++
+                            controller.seekBy(delta)
+                        },
+                        onTogglePlayPause = {
+                            interactTick++
+                            controller.togglePlayPause()
+                        },
+                        onNextEpisode = {
+                            interactTick++
+                            onSelectPlaylistIndex(state.currentPlaylistIndex + 1)
+                        },
+                        modifier = transportModifier,
+                    )
+                }
+                val bottomBar: @Composable (Modifier) -> Unit = { barModifier ->
+                    PlayerBottomBar(
+                        state = state,
+                        scrubPositionMs = scrubPositionMs,
+                        isScrubbing = isScrubbing,
+                        showSkipIntro = showSkipIntro,
+                        bufferingStatus = p2pBufferingStatus,
+                        onScrubStart = { targetMs ->
+                            scrubPositionMs = targetMs
+                            isScrubbing = true
+                        },
+                        onScrubMove = { targetMs ->
+                            scrubPositionMs = targetMs
+                        },
+                        onScrubFinish = { targetMs ->
+                            controller.seekTo(targetMs)
+                            isScrubbing = false
+                            interactTick++
+                        },
+                        onSkipIntro = {
+                            interactTick++
+                            controller.seekBy(CinemaPlayerUiLogic.SKIP_INTRO_DELTA_MS)
+                        },
+                        onLock = { controller.setLocked(true) },
+                        onOpenSheet = { sheet ->
+                            interactTick++
+                            activeSheet = sheet
+                        },
+                        modifier = barModifier,
+                        isLandscape = isLandscape,
+                        onToggleOrientation = {
+                            interactTick++
+                            desiredLandscape = !isLandscape
+                        },
+                        onJumpDialogOpenChange = { jumpDialogOpen = it },
+                    )
+                }
 
-                    if (nextPromptMode != NextEpisodePromptMode.AutoCountdown && state.errorMessage == null) {
-                        PlayerCenterTransport(
-                            state = state,
-                            onPreviousEpisode = {
-                                interactTick++
-                                onSelectPlaylistIndex(state.currentPlaylistIndex - 1)
-                            },
-                            onSeekBy = { delta ->
-                                interactTick++
-                                controller.seekBy(delta)
-                            },
-                            onTogglePlayPause = {
-                                interactTick++
-                                controller.togglePlayPause()
-                            },
-                            onNextEpisode = {
-                                interactTick++
-                                onSelectPlaylistIndex(state.currentPlaylistIndex + 1)
-                            },
-                            modifier = Modifier.align(Alignment.Center),
-                        )
+                val showCenterTransport = nextPromptMode != NextEpisodePromptMode.AutoCountdown &&
+                    state.errorMessage == null &&
+                    !(p2pBufferingStatus != null && stalledSeconds >= 15)
+
+                if (isLandscape) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0x5A000000)),
+                    ) {
+                        topBar(Modifier.align(Alignment.TopCenter))
+                        if (showCenterTransport) {
+                            centerTransport(Modifier.align(Alignment.Center))
+                        }
+                        if (nextPromptMode != NextEpisodePromptMode.AutoCountdown) {
+                            bottomBar(Modifier.align(Alignment.BottomCenter))
+                        }
                     }
+                } else {
+                    // In portrait, anchor top and bottom bars to the video viewport edges without clipping
+                    Layout(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0x5A000000)),
+                        content = {
+                            topBar(Modifier.layoutId("topBar"))
+                            if (showCenterTransport) {
+                                centerTransport(Modifier.layoutId("centerTransport"))
+                            }
+                            if (nextPromptMode != NextEpisodePromptMode.AutoCountdown) {
+                                bottomBar(Modifier.layoutId("bottomBar"))
+                            }
+                        },
+                    ) { measurables, constraints ->
+                        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+                        val topPlaceable = measurables.firstOrNull { it.layoutId == "topBar" }?.measure(loose)
+                        val centerPlaceable = measurables.firstOrNull { it.layoutId == "centerTransport" }?.measure(loose)
+                        val bottomPlaceable = measurables.firstOrNull { it.layoutId == "bottomBar" }?.measure(loose)
 
-                    if (nextPromptMode != NextEpisodePromptMode.AutoCountdown) {
-                        PlayerBottomBar(
-                            state = state,
-                            scrubPositionMs = scrubPositionMs,
-                            isScrubbing = isScrubbing,
-                            showSkipIntro = showSkipIntro,
-                            bufferingStatus = p2pBufferingStatus,
-                            onScrubStart = { targetMs ->
-                                scrubPositionMs = targetMs
-                                isScrubbing = true
-                            },
-                            onScrubMove = { targetMs ->
-                                scrubPositionMs = targetMs
-                            },
-                            onScrubFinish = { targetMs ->
-                                controller.seekTo(targetMs)
-                                isScrubbing = false
-                                interactTick++
-                            },
-                            onSkipIntro = {
-                                interactTick++
-                                controller.seekBy(CinemaPlayerUiLogic.SKIP_INTRO_DELTA_MS)
-                            },
-                            onLock = { controller.setLocked(true) },
-                            onOpenSheet = { sheet ->
-                                interactTick++
-                                activeSheet = sheet
-                            },
-                            modifier = Modifier.align(Alignment.BottomCenter),
-                        )
+                        val videoH = computePortraitVideoHeightPx(
+                            containerWidth = constraints.maxWidth.toFloat(),
+                            containerHeight = constraints.maxHeight.toFloat(),
+                            aspectMode = state.aspectMode,
+                            videoWidth = state.videoWidth,
+                            videoHeight = state.videoHeight,
+                        ).roundToInt()
+                        val videoTop = ((constraints.maxHeight - videoH) / 2).coerceAtLeast(0)
+                        val videoBottom = (videoTop + videoH).coerceAtMost(constraints.maxHeight)
+
+                        layout(constraints.maxWidth, constraints.maxHeight) {
+                            topPlaceable?.let { bar ->
+                                val y = (videoTop - bar.height).coerceAtLeast(0)
+                                bar.placeRelative(0, y)
+                            }
+                            bottomPlaceable?.let { bar ->
+                                val y = videoBottom.coerceAtMost((constraints.maxHeight - bar.height).coerceAtLeast(0))
+                                bar.placeRelative(0, y)
+                            }
+                            centerPlaceable?.let { transport ->
+                                val y = ((constraints.maxHeight - transport.height) / 2).coerceAtLeast(0)
+                                transport.placeRelative(0, y)
+                            }
+                        }
                     }
                 }
+            }
+
+            // Render stalled buffering & error cards ABOVE the controls scrim so their buttons are always tappable
+            if (p2pBufferingStatus != null && stalledSeconds >= 15) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xD80B0D12),
+                    border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
+                    modifier = Modifier.align(Alignment.Center),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                color = CinemaColors.Primary,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(24.dp),
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = p2pBufferingStatus.headline,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = CinemaColors.TextPrimary,
+                                )
+                                Text(
+                                    text = p2pBufferingStatus.detail,
+                                    style = MaterialTheme.typography.bodySmall.tabular(),
+                                    color = CinemaColors.Secondary,
+                                )
+                            }
+                        }
+                        OutlinedButton(onClick = onBack) {
+                            Text("Cambiar fuente / Salir")
+                        }
+                    }
+                }
+            }
+
+            state.errorMessage?.let { err ->
+                PlayerErrorCard(
+                    errorMessage = err,
+                    onRetry = { controller.retry() },
+                    onOpenExternal = onOpenExternalCast,
+                    onBack = onBack,
+                )
             }
 
             state.nextPlaylistItem?.let { nextItem ->
@@ -854,35 +923,6 @@ fun CinemaPlayerScreen(
                     modifier = Modifier.align(promptAlign),
                 )
             }
-        } else if (!state.isInPipMode && castState.isConnected) {
-            CastRemoteOverlay(
-                title = castState.mediaTitle.ifBlank { state.title },
-                castState = castState,
-                subtitleStyle = state.subtitleStyle,
-                onUpdateSubtitleStyle = onUpdateSubtitleStyle,
-                onBack = onBack,
-                onOpenCastDevices = { activeSheet = PlayerSheet.Cast },
-                onTogglePlayPause = onCastTogglePlayPause,
-                onSeekTo = onCastSeekTo,
-                onSeekBy = { delta -> onCastSeekTo((castState.positionMs + delta).coerceAtLeast(0L)) },
-                onVolumeChange = onCastVolume,
-                onToggleMute = onCastToggleMute,
-                onSelectAudio = onCastSelectAudio,
-                onSelectSubtitle = onCastSelectSubtitle,
-                onToggleTvSubtitles = onCastToggleTvSubtitles,
-                onPickLocalSubtitle = onPickLocalSubtitle,
-                onSelectPlaylistIndex = onCastSelectPlaylistIndex,
-                onSelectWebOsMode = onSelectWebOsMode,
-                onSendRemoteKey = onCastSendRemoteKey,
-                onRetryCast = onRetryCast,
-                onStopPlaybackKeepTv = onCastStopPlaybackKeepTv,
-                onStopCastingToPhone = onStopCastingToPhone,
-                onDisconnectTv = onCastDisconnectTv,
-                isSavedInLibrary = activeEntry != null && !activeEntry.directPlay,
-                onSaveToLibrary = if (activeEntry != null && activeEntry.directPlay && onSaveDirectPlay != null) {
-                    { onSaveDirectPlay(activeEntry) }
-                } else null,
-            )
         } else if (state.isInPipMode && castState.isConnected) {
             Column(
                 modifier = Modifier
@@ -976,43 +1016,31 @@ fun CinemaPlayerScreen(
                         onSelectPlaylistIndex(idx)
                     },
                 )
-                PlayerSheet.Cast -> CastDeviceSheetContent(
-                    castState = castState,
-                    onRefreshDiscovery = onRefreshCastDiscovery,
-                    onSelectDevice = { dev ->
-                        activeSheet = PlayerSheet.None
-                        onSelectCastDevice(dev)
-                    },
-                    onConnectByIp = { ip, onError, onSuccess ->
-                        onConnectCastByIp(ip, onError) {
-                            onSuccess()
-                            activeSheet = PlayerSheet.None
-                        }
-                    },
-                    onSelectWebOsMode = onSelectWebOsMode,
-                    onTogglePlayPause = onCastTogglePlayPause,
-                    onVolumeChange = onCastVolume,
-                    onToggleMute = onCastToggleMute,
-                    onSelectSubtitle = onCastSelectSubtitle,
-                    onToggleTvSubtitles = onCastToggleTvSubtitles,
-                    onSelectAudio = onCastSelectAudio,
-                    onStopPlaybackKeepTv = onCastStopPlaybackKeepTv?.let { stopFn ->
-                        {
-                            activeSheet = PlayerSheet.None
-                            stopFn()
-                        }
-                    },
-                    onStopCasting = {
-                        activeSheet = PlayerSheet.None
-                        onStopCastingToPhone()
-                    },
-                    onOpenExternalFallback = {
-                        activeSheet = PlayerSheet.None
-                        onOpenExternalCast()
-                    },
-                )
-                PlayerSheet.None -> Unit
+                PlayerSheet.Cast, PlayerSheet.None -> Unit
             }
+        }
+    }
+}
+
+private fun computePortraitVideoHeightPx(
+    containerWidth: Float,
+    containerHeight: Float,
+    aspectMode: PlayerAspectMode,
+    videoWidth: Int,
+    videoHeight: Int,
+): Float {
+    if (containerWidth <= 0f || containerHeight <= 0f) return containerHeight
+    return when (aspectMode) {
+        PlayerAspectMode.Fill, PlayerAspectMode.Zoom -> containerHeight
+        PlayerAspectMode.Ratio16x9, PlayerAspectMode.Ratio4x3 ->
+            CinemaPlayerUiLogic.computeAspectViewportSize(containerWidth, containerHeight, aspectMode).height
+        PlayerAspectMode.Fit -> {
+            val ratio = if (videoWidth > 0 && videoHeight > 0) {
+                videoWidth.toFloat() / videoHeight.toFloat()
+            } else {
+                16f / 9f
+            }
+            (containerWidth / ratio).coerceAtMost(containerHeight)
         }
     }
 }

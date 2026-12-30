@@ -7,6 +7,8 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -16,6 +18,7 @@ import webtor.app.SavedFile
 import webtor.core.EngineClient
 import webtor.core.EngineResponse
 import webtor.core.EngineTransport
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
 class AudioTrackProbeRepositoryTest {
@@ -346,5 +349,109 @@ class AudioTrackProbeRepositoryTest {
         assertEquals(null, result)
         assertFalse(calls.any { it.contains("/add") })
         assertEquals("Solo Wi-Fi activo", repo.failureReasons.value[AudioTrackProbeRepository.hashPrimaryKey(hash)])
+    }
+
+    @Test
+    fun lookupFromMapWithFileIndexDoesNotFallBackToOtherFileOfSameTorrent() {
+        val hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val otherFile = ContainerProbeResult("MKV", listOf(ProbedTrack(ProbeTrackKind.Audio, "spa", "es-419", "Latino", "EAC3", AudioLanguageTag.Latino)))
+        val map = mapOf(AudioTrackProbeRepository.hashPrimaryKey(hash) to otherFile)
+
+        assertNull(AudioTrackProbeRepository.lookupFromMap(map, null, hash, 3))
+        assertSame(otherFile, AudioTrackProbeRepository.lookupFromMap(map, null, hash, null))
+    }
+
+    @Test
+    fun deferredProbeIsNeitherStoredNorPersistedNorMarkedUnavailable() = runTest {
+        val cacheDir = tempFolder.newFolder("audio_probes_deferred")
+        val hash = "cccccccccccccccccccccccccccccccccccccccc"
+        val dummySource = object : ProbeByteSource {
+            override val length: Long = 1024L
+            override fun readAt(offset: Long, buffer: ByteArray, size: Int): Int = -1
+            override fun close() = Unit
+        }
+        val runnerCalls = AtomicInteger(0)
+        val repo = AudioTrackProbeRepository(
+            cacheDir = cacheDir,
+            sourceOpener = { _, _, _, _ -> dummySource },
+            probeRunner = {
+                runnerCalls.incrementAndGet()
+                ContainerProbeResult("MP4", emptyList(), isFastStartMp4 = false, isDeferred = true)
+            },
+            magnetDriver = null,
+        )
+
+        val result = repo.probeFile(
+            entryKey = "e-deferred",
+            infoHash = hash,
+            fileIndex = 0,
+            fileName = "Ep1.mp4",
+            fileLength = 500_000_000L,
+            engineId = null,
+            contentUri = "content://media/deferred/0",
+        )
+
+        assertNull(result)
+        assertEquals(1, runnerCalls.get())
+        assertNull(repo.cachedForEntry("e-deferred", 0))
+        assertNull(repo.cachedForHash(hash, 0))
+        assertTrue(repo.unavailableKeys.value.isEmpty())
+        assertFalse(File(cacheDir, "audio_track_probes_v1.json").exists())
+    }
+
+    @Test
+    fun deferredProbeIsNotReprobedInsideCooldown() = runTest {
+        val cacheDir = tempFolder.newFolder("audio_probes_deferred_cooldown")
+        val dummySource = object : ProbeByteSource {
+            override val length: Long = 1024L
+            override fun readAt(offset: Long, buffer: ByteArray, size: Int): Int = -1
+            override fun close() = Unit
+        }
+        val runnerCalls = AtomicInteger(0)
+        val repo = AudioTrackProbeRepository(
+            cacheDir = cacheDir,
+            sourceOpener = { _, _, _, _ -> dummySource },
+            probeRunner = {
+                runnerCalls.incrementAndGet()
+                ContainerProbeResult("MP4", emptyList(), isFastStartMp4 = false, isDeferred = true)
+            },
+            magnetDriver = null,
+        )
+
+        repeat(2) {
+            assertNull(
+                repo.probeFile(
+                    entryKey = "e-cooldown",
+                    infoHash = "dddddddddddddddddddddddddddddddddddddddd",
+                    fileIndex = 1,
+                    fileName = "Ep2.mp4",
+                    fileLength = 500_000_000L,
+                    engineId = null,
+                    contentUri = "content://media/deferred/1",
+                ),
+            )
+        }
+
+        assertEquals(1, runnerCalls.get())
+        assertTrue(repo.unavailableKeys.value.isEmpty())
+    }
+
+    @Test
+    fun dropsPersistedMp4ProbesWithoutTracksSoTheyAreReprobed() {
+        val cacheDir = tempFolder.newFolder("audio_probes_migrate")
+        File(cacheDir, "audio_track_probes_v1.json").writeText(
+            """{"version":1,"entries":{""" +
+                """"entry:e-old:0":{"containerFormat":"MP4","tracks":[]},""" +
+                """"entry:e-mkv:0":{"containerFormat":"MKV","tracks":[]}}}""",
+        )
+
+        val repo = AudioTrackProbeRepository(
+            cacheDir = cacheDir,
+            sourceOpener = { _, _, _, _ -> null },
+            magnetDriver = null,
+        )
+
+        assertNull(repo.cachedForEntry("e-old", 0))
+        assertNotNull(repo.cachedForEntry("e-mkv", 0))
     }
 }

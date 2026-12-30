@@ -221,6 +221,8 @@ class CinemaPlayerController(
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
         if (inferredLang != null) {
             paramsBuilder.setPreferredTextLanguage(inferredLang)
+        } else {
+            paramsBuilder.setPreferredTextLanguages()
         }
         exo.trackSelectionParameters = paramsBuilder.build()
         exo.setMediaItem(mediaItem, resumePos)
@@ -252,8 +254,12 @@ class CinemaPlayerController(
     }
 
     fun seekTo(positionMs: Long) {
-        val exo = player ?: return
+        val exo = player ?: run {
+            android.util.Log.w("PlayerGesture", "seekTo ignored: no player target=$positionMs")
+            return
+        }
         val clamped = if (exo.duration > 0L) positionMs.coerceIn(0L, exo.duration) else positionMs.coerceAtLeast(0L)
+        android.util.Log.i("PlayerGesture", "seekTo target=$positionMs clamped=$clamped exoDur=${exo.duration} exoPos=${exo.currentPosition}")
         exo.seekTo(clamped)
         _state.update { it.copy(positionMs = clamped, isEnded = false) }
     }
@@ -427,7 +433,11 @@ class CinemaPlayerController(
                     val now = System.currentTimeMillis()
                     if (exo.isPlaying && dur > 0L && now - lastBookmarkPersistAtMs >= 3_000L && currentUriNonEmpty()) {
                         lastBookmarkPersistAtMs = now
-                        onProgressBookmark(_state.value.mediaUri, pos, dur)
+                        PlaybackBookmarkRecorder.recordBestEffort(
+                            onError = { err -> android.util.Log.w("CinemaPlayer", "bookmark save failed pos=$pos dur=$dur", err) },
+                        ) {
+                            onProgressBookmark(_state.value.mediaUri, pos, dur)
+                        }
                     }
                 }
                 delay(250L)
@@ -442,7 +452,12 @@ class CinemaPlayerController(
         val uri = _state.value.mediaUri
         val dur = exo.duration.coerceAtLeast(0L)
         if (uri.isBlank() || dur <= 0L) return
-        onProgressBookmark(uri, exo.currentPosition.coerceAtLeast(0L), dur)
+        val pos = exo.currentPosition.coerceAtLeast(0L)
+        PlaybackBookmarkRecorder.recordBestEffort(
+            onError = { err -> android.util.Log.w("CinemaPlayer", "persistProgressNow failed pos=$pos dur=$dur", err) },
+        ) {
+            onProgressBookmark(uri, pos, dur)
+        }
     }
 
     private fun buildMediaItem(
@@ -500,14 +515,10 @@ class CinemaPlayerController(
                     for (ti in 0 until group.length) {
                         if (!group.isTrackSupported(ti)) continue
                         val format = group.getTrackFormat(ti)
-                        val langName = TrackLanguageFormatter.formatLanguage(format.language)
-                        val titlePart = format.label?.takeIf {
-                            it.isNotBlank() && !it.equals(langName, ignoreCase = true)
-                        }
                         val codec = TrackLanguageFormatter.formatAudioCodec(format.sampleMimeType, format.codecs)
                         val channels = TrackLanguageFormatter.formatChannels(format.channelCount)
                         val kbps = format.bitrate.takeIf { it > 0 }?.div(1000)
-                        val baseLabel = listOfNotNull(langName, titlePart).joinToString(" — ")
+                        val baseLabel = TrackLabels.playerAudioLabel(format.language, format.label)
                         audioList += AudioTrackOption(
                             id = "aud:$gi:$ti",
                             groupIndex = gi,
@@ -530,15 +541,8 @@ class CinemaPlayerController(
                             fmtId.startsWith("sidecar_") || sidecarUris.any { it in fmtId } -> SubtitleSource.TorrentSidecar
                             else -> SubtitleSource.Embedded
                         }
-                        val langName = TrackLanguageFormatter.formatLanguage(format.language)
                         val label = format.label?.takeIf { it.isNotBlank() }
-                        val display = when {
-                            label != null && !label.equals(langName, ignoreCase = true) && format.language != null ->
-                                "$langName — $label"
-                            label != null -> label
-                            format.language != null -> langName
-                            else -> "Subtítulo ${subList.size + 1}"
-                        }
+                        val display = TrackLabels.playerSubtitleLabel(format.language, label, subList.size)
                         subList += SubtitleTrackOption(
                             id = "sub:$gi:$ti",
                             source = source,
@@ -595,6 +599,7 @@ class CinemaPlayerController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            android.util.Log.e("CinemaPlayer", "onPlayerError code=${error.errorCodeName}", error)
             _state.update {
                 it.copy(
                     isBuffering = false,

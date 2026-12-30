@@ -352,9 +352,9 @@ fun readableError(message: String?): String {
         "enospc" in lower || "no space" in lower || "not enough storage" in lower ->
             msg
         "unavailable" in lower || "cannot access this folder" in lower || "folder access" in lower || "revoked" in lower ->
-            "Folder access was revoked. Choose the folder again, or delete the files from your file manager."
+            "Se perdió el acceso a la carpeta. Elígela de nuevo o borra los archivos desde tu gestor de archivos."
         "permission" in lower && "folder" in lower ->
-            "Folder access was revoked. Re-grant access to the download folder."
+            "Se perdió el acceso a la carpeta. Vuelve a darle acceso a la carpeta de descargas."
         "no peer" in lower || "no seeds" in lower ->
             "No peers found. The torrent may have no seeds right now. Try again later."
         "timed out" in lower || "timeout" in lower || "504" in lower ->

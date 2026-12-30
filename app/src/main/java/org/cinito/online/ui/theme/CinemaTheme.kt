@@ -20,6 +20,8 @@ object CinemaColors {
     val Primary = Color(0xFFD63B30)
     val PrimarySoft = Color(0xFFFF857A)
     val PrimaryMuted = Color(0xFF33181C)
+    /** Text/icons ON [Primary]: white gives 4.64:1; [TextPrimary] on Primary is only 4.29:1 (WCAG AA needs 4.5). */
+    val OnPrimary = Color.White
     val Secondary = Color(0xFF34D399) // Swarm healthy / seeders
     val Gold = Color(0xFFF5B942)
     val Danger = Color(0xFFFF4D6D)
@@ -33,7 +35,7 @@ object CinemaColors {
 
 private val CinemaDarkColorScheme = darkColorScheme(
     primary = CinemaColors.Primary,
-    onPrimary = Color.White,
+    onPrimary = CinemaColors.OnPrimary,
     primaryContainer = CinemaColors.PrimaryMuted,
     onPrimaryContainer = CinemaColors.TextPrimary,
     secondary = CinemaColors.Secondary,

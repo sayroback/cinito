@@ -1,0 +1,106 @@
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background-color: #090b10;
+  color: #f3f5f8;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  overflow: hidden;
+}
+
+cast-media-player {
+  --theme-hue: 210;
+  --progress-color: #e50914;
+  --splash-color: #090b10;
+  --background-color: #090b10;
+  --playback-logo-image: none;
+  width: 100%;
+  height: 100%;
+}
+
+.hud {
+  position: fixed;
+  left: 48px;
+  right: 48px;
+  bottom: 48px;
+  padding: 18px 24px;
+  border-radius: 14px;
+  background: rgba(12, 15, 22, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  z-index: 20;
+  pointer-events: none;
+  transition: opacity 0.25s ease;
+}
+
+.hud.hidden {
+  opacity: 0;
+}
+
+.hud-brand {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #e50914;
+  margin-bottom: 6px;
+}
+
+.hud-status {
+  font-size: 24px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.hud-detail {
+  margin-top: 6px;
+  font-size: 16px;
+  color: #b7c0ce;
+}
+
+.cinito-subs {
+  position: fixed;
+  left: 6%;
+  right: 6%;
+  bottom: 8%;
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+  pointer-events: none;
+  z-index: 15;
+  text-align: center;
+}
+
+.cinito-subs.hidden {
+  display: none;
+}
+
+.cinito-subs-text {
+  display: inline-block;
+  max-width: 90%;
+  padding: 6px 16px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #ffffff;
+  font-size: 3.6vh;
+  font-weight: 600;
+  line-height: 1.32;
+  white-space: pre-line;
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.95), 0 0 2px #000000;
+}
+
+.cinito-subs-text.hidden,
+.cinito-subs-img.hidden {
+  display: none;
+}
+
+.cinito-subs-img {
+  display: block;
+  max-width: 88vw;
+  max-height: 22vh;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.9));
+}

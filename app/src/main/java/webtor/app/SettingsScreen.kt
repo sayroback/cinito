@@ -360,39 +360,6 @@ fun SettingsScreen(
                     }
                 }
             }
-            item(key = "appearance") {
-                SettingsGroup("Appearance") {
-                    SwitchSetting("Dark mode", null, state.darkTheme, onDarkTheme)
-                    GroupDivider()
-                    SwitchSetting(
-                        title = "Wallpaper colors",
-                        supporting = "Android 12 and newer. Off uses the palette below.",
-                        checked = state.dynamicColors,
-                        onCheckedChange = onDynamicColors,
-                    )
-                    GroupDivider()
-                    ChoiceSetting(
-                        title = "Palette",
-                        supporting = when {
-                            state.dynamicColors -> "Turn off wallpaper colors to choose one."
-                            state.appTheme == AppTheme.WADA ->
-                                "Grenadine Pink, Naples Yellow and Deep Slate Green, combination 166 in Sanzo Wada's A Dictionary of Color Combinations."
-                            else -> null
-                        },
-                        options = listOf(
-                            AppTheme.AERO to "Aero",
-                            AppTheme.ANTIQUITY to "Antiquity",
-                            AppTheme.RETRO to "Retro",
-                            AppTheme.WADA to "Wada",
-                        ),
-                        selected = state.appTheme.takeIf { !state.dynamicColors },
-                        enabled = !state.dynamicColors,
-                        onSelect = onAppTheme,
-                    )
-                    GroupDivider()
-                    SwitchSetting("Reduce motion", "Fewer animations.", state.reducedEffects, onReducedEffects)
-                }
-            }
             item(key = "data") {
                 SettingsGroup("Data") {
                     // One button clears everything that is safe to clear.
@@ -420,7 +387,7 @@ fun SettingsScreen(
                     SettingRow(
                         title = "Delete downloaded files",
                         titleColor = colors.error,
-                        supporting = "Erases every saved download from the phone. The library list stays.",
+                        supporting = "Erases every download CiniTo saved. The library list stays and the pinned versions are forgotten. Videos from your own folder are never touched.",
                     ) {
                         OutlinedButton(
                             onClick = onClearAll,

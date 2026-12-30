@@ -34,8 +34,14 @@ object MediaTitleParser {
     private val RELEASE_GROUP_PREFIX = Regex("""^\[[^\]]{1,32}\]\s*""")
     private val BRACKET_NOISE = Regex("""\[[^\]]*\]|\((?!(?:19|20)\d{2}\))[^)]*\)""")
     private val SEASON_EPISODE = Regex("""(?i)\bS(\d{1,2})[.\-_ ]?E(\d{1,3})(?:[.\-_ ]?E\d{1,3})?\b|\b(\d{1,2})x(\d{1,3})\b""")
-    private val SEASON_ONLY = Regex("""(?i)\b(?:S(\d{1,2})|Season\s*(\d{1,2})|Temporada\s*(\d{1,2}))\b""")
+    private val SEASON_ONLY = Regex("""(?i)\b(?:S(\d{1,2})|Season\s*(\d{1,2})|Temporada\s*(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)\s+Season)\b""")
+    private val EPISODE_WORD = Regex("""(?i)\b(?:Cap[ií]tulo|Episodio|Episode|Ep\.?|Cap\.?)\s*(\d{1,3})\b""")
     private val ANIME_EPISODE = Regex("""\s[-–]\s(\d{1,3})(?:v\d+)?(?=\s|\(|\[|$)""")
+    /** Número suelto de episodio ("Frieren 12 ESP 1080p"): solo si va seguido de idioma o calidad. */
+    private val BARE_EPISODE = Regex(
+        """\s(\d{1,3})(?=\s+(?:🇲🇽|🇪🇸|ESP|LAT|Latino|Castellano|Espa[nñ]ol|Spanish|2160p|1080p|720p|480p|\[|\(|$))""",
+        RegexOption.IGNORE_CASE,
+    )
     private val YEAR_PATTERN = Regex("""\b(19[2-9]\d|20[0-3]\d)\b""")
     private val EXTENSION_PATTERN = Regex("""\.(mkv|mp4|m4v|avi|webm|mov|ts|m2ts)$""", RegexOption.IGNORE_CASE)
 
@@ -74,11 +80,24 @@ object MediaTitleParser {
 
         val seasonOnlyMatch = if (seMatch == null) SEASON_ONLY.find(withoutExt) else null
         val seasonOnly = seasonOnlyMatch?.let {
-            (it.groupValues[1].ifEmpty { it.groupValues[2] }.ifEmpty { it.groupValues[3] }).toIntOrNull()
+            (it.groupValues[1].ifEmpty { it.groupValues[2] }.ifEmpty { it.groupValues[3] }.ifEmpty { it.groupValues[4] })
+                .toIntOrNull()
         }
 
         val animeEpMatch = if (seMatch == null) ANIME_EPISODE.find(withoutExt) else null
         val animeEpisode = animeEpMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+        // "Capítulo 5", "Episode 3", "Ep 12": número de episodio con marcador textual (sin SxEy).
+        val episodeWordMatch = if (seMatch == null) EPISODE_WORD.find(withoutExt) else null
+        val episodeWord = episodeWordMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+        // Número suelto tras el marcador de temporada (si lo hay), para no leer "Season 01" como episodio.
+        val bareStart = seasonOnlyMatch?.range?.last?.plus(1) ?: 0
+        val bareEpisode = if (seMatch == null && animeEpisode == null && episodeWord == null) {
+            BARE_EPISODE.find(withoutExt.substring(bareStart))?.groupValues?.getOrNull(1)?.toIntOrNull()
+        } else {
+            null
+        }
+        val episodeAny = episodeFromSe ?: episodeWord ?: animeEpisode ?: bareEpisode
 
         var working = RELEASE_GROUP_PREFIX.replace(withoutExt, "")
         working = BRACKET_NOISE.replace(working, " ")
@@ -89,6 +108,7 @@ object MediaTitleParser {
         SEASON_EPISODE.find(working)?.let { cutPositions.add(it.range.first) }
         SEASON_ONLY.find(working)?.let { cutPositions.add(it.range.first) }
         ANIME_EPISODE.find(working)?.let { cutPositions.add(it.range.first) }
+        EPISODE_WORD.find(working)?.let { cutPositions.add(it.range.first) }
         NOISE_CUTOFF.find(working)?.let { cutPositions.add(it.range.first) }
 
         val earliestCut = cutPositions.minOrNull()
@@ -107,7 +127,7 @@ object MediaTitleParser {
         }
 
         val cleanTitle = titleCandidate
-            .replace(Regex("""[-–:\s]+$"""), "")
+            .replace(Regex("""[-–:\s(\[{]+$"""), "")
             .replace(Regex("""\s{2,}"""), " ")
             .trim()
             .ifEmpty { raw.trim() }
@@ -126,8 +146,9 @@ object MediaTitleParser {
             year = year,
             kind = kind,
             season = seasonFromSe ?: seasonOnly,
-            episode = episodeFromSe ?: animeEpisode,
-            isSeasonPack = seasonFromSe == null && seasonOnly != null,
+            episode = episodeAny,
+            // Pack = temporada sin episodio. "S2 - 01" o "Season 1 Episode 1" traen episodio: no son pack.
+            isSeasonPack = seasonOnly != null && episodeAny == null,
             qualityBadges = badges,
         )
     }

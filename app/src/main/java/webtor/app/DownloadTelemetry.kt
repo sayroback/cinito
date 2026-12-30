@@ -21,7 +21,7 @@ fun DownloadEntry.selectedEta(): Long? {
 }
 
 fun transferTelemetry(entry: DownloadEntry): String? {
-    if (entry.liveStatus()?.seeding == true) return "Seeding · ↑ ${formatSpeed(entry.liveStatus()?.uploadSpeed ?: 0L)} · ratio ${"%.2f".format(entry.liveStatus()?.seedRatio ?: 0.0)}"
+    if (entry.liveStatus()?.seeding == true) return "Compartiendo · ↑ ${formatSpeed(entry.liveStatus()?.uploadSpeed ?: 0L)} · ratio ${"%.2f".format(entry.liveStatus()?.seedRatio ?: 0.0)}"
     if (!entry.hasActiveTransfer() || entry.checking) return null
     return buildList {
         add(entry.liveDownloadSpeed()?.let(::formatSpeed) ?: "—")
@@ -32,7 +32,7 @@ fun transferTelemetry(entry: DownloadEntry): String? {
 
 fun entryTelemetry(entry: DownloadEntry): String = buildString {
     append(when {
-        entry.directPlay -> "Direct Play · ${formatBytes(entry.downloaded)} cached"
+        entry.directPlay -> "Por internet · ${formatBytes(entry.downloaded)} en caché"
         entry.metadataReady -> "${formatBytes(entry.downloaded)} of ${formatBytes(entry.total)}"
         else -> entry.stateLabel()
     })
@@ -47,8 +47,8 @@ fun downloadNotification(entries: List<DownloadEntry>, playbackKeys: Set<String>
     if (active.isEmpty()) {
         val seeds = entries.filter { !it.paused && !it.isDeleting && it.liveStatus()?.seeding == true }
         if (seeds.isNotEmpty()) return DownloadNotification(
-            title = if (seeds.size == 1) seeds.first().title else "${seeds.size} torrents seeding",
-            text = "Seeding · ↑ ${formatSpeed(seeds.sumOf { it.liveStatus()?.uploadSpeed ?: 0L })}", progress = 100, multiple = seeds.size > 1)
+            title = if (seeds.size == 1) seeds.first().title else "${seeds.size} descargas compartiéndose",
+            text = "Compartiendo · ↑ ${formatSpeed(seeds.sumOf { it.liveStatus()?.uploadSpeed ?: 0L })}", progress = 100, multiple = seeds.size > 1)
         val playing = entries.filter { it.key in playbackKeys && !it.isDeleting }
         return if (playing.isEmpty()) null else DownloadNotification(
             title = if (playing.size == 1) playing.first().title else "Video playback",
@@ -63,7 +63,7 @@ fun downloadNotification(entries: List<DownloadEntry>, playbackKeys: Set<String>
     val progress = if (total <= 0) 0 else (100.0 * got / total).toInt().coerceIn(0, 100)
     val text = when {
         streaming.isNotEmpty() && downloading.isEmpty() -> buildString {
-            append("Direct Play · ↓ " + formatSpeed(streaming.sumOf { it.liveDownloadSpeed() ?: 0L }))
+            append("Por internet · ↓ " + formatSpeed(streaming.sumOf { it.liveDownloadSpeed() ?: 0L }))
             val statuses = streaming.mapNotNull { it.liveStatus() }
             if (statuses.size == streaming.size) append(" · ${formatPeers(statuses.sumOf { it.numPeers.coerceAtLeast(0) })}")
         }
@@ -82,7 +82,7 @@ fun downloadNotification(entries: List<DownloadEntry>, playbackKeys: Set<String>
             if (streaming.isNotEmpty()) append(" · ${streaming.size} playing")
             if (waiting > 0) append(" · $waiting waiting")
         }
-        else -> "Waiting for peers"
+        else -> "Esperando fuentes"
     }
     return DownloadNotification(
         title = if (active.size == 1) active.first().title else "${active.size} downloads",

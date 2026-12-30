@@ -5,6 +5,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.cinito.online.metadata.AudioLanguageTag
@@ -467,9 +468,10 @@ class CastManagerTest {
 
         fakeClient.failSubtitleSelection = true
         manager.selectSubtitleIndex(null)
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(2, manager.session.value.activeSubtitleIndex)
-        assertNotNull(manager.session.value.errorMessage)
+        assertNotNull(manager.session.value.commandNotice)
+        assertNull(manager.session.value.errorMessage)
 
         manager.shutdown()
     }
@@ -523,21 +525,23 @@ class CastManagerTest {
         assertEquals(true, manager.session.value.subtitlesEnabledOnTv)
         assertNull(manager.session.value.errorMessage)
 
-        // False return reverts to previous state and sets errorMessage
+        // False return reverts to previous state and sets commandNotice (not errorMessage)
         fakeClient.nativeSubtitlesResult = false
         manager.setTvSubtitlesEnabled(false)
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(false, fakeClient.lastNativeSubtitlesEnabled)
         assertEquals(true, manager.session.value.subtitlesEnabledOnTv)
-        assertNotNull(manager.session.value.errorMessage)
+        assertNotNull(manager.session.value.commandNotice)
+        assertNull(manager.session.value.errorMessage)
 
-        // Exception reverts to previous state and sets errorMessage
+        // Exception reverts to previous state and sets commandNotice
         manager.clearError()
         fakeClient.throwOnNativeSubtitles = true
         manager.setTvSubtitlesEnabled(false)
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(true, manager.session.value.subtitlesEnabledOnTv)
-        assertNotNull(manager.session.value.errorMessage)
+        assertNotNull(manager.session.value.commandNotice)
+        assertNull(manager.session.value.errorMessage)
 
         manager.shutdown()
     }

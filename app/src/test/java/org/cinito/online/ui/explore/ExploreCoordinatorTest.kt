@@ -11,6 +11,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import org.cinito.online.metadata.AudioLanguageTag
 import org.cinito.online.metadata.CatalogRegion
 import org.cinito.online.metadata.MediaMetadata
 import org.cinito.online.metadata.MetadataRepository
@@ -23,11 +24,13 @@ import org.cinito.online.search.SearchCategory
 import org.cinito.online.search.SearchLanguageFilter
 import org.cinito.online.search.SearchProviderInfo
 import org.cinito.online.search.SearchService
+import org.cinito.online.search.SearchSortOrder
 import org.cinito.online.search.SearchTitleResolution
 import org.cinito.online.search.SearchUtils
 import org.cinito.online.search.TorrentSearchProvider
 import org.cinito.online.search.TorrentSearchResult
 import org.cinito.online.search.TorznabConfig
+import org.cinito.online.search.core.SearchRanker
 import org.cinito.online.settings.AppPreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -230,8 +233,15 @@ class ExploreCoordinatorTest {
             // Switching language filter keeps existing results instead of wiping to empty
             coordinator.setSearchLanguageFilter(SearchLanguageFilter.OnlyLatino)
             assertTrue(coordinator.search.value.rawResults.isNotEmpty())
-            awaitState(coordinator.search) { !it.isSearching }
-            assertTrue(coordinator.search.value.rawResults.isNotEmpty())
+            val latinoSettled = awaitState(coordinator.search) { !it.isSearching }
+            // La lista visible es la filtrada por idioma, no los crudos (D18).
+            val latinoVisible = SearchRanker.evaluate(
+                results = latinoSettled.rawResults,
+                sortOrder = SearchSortOrder.BestPlayability,
+                languageFilter = SearchLanguageFilter.OnlyLatino,
+            ).first
+            assertTrue(latinoVisible.isNotEmpty())
+            assertTrue(latinoVisible.all { it.languageTag == AudioLanguageTag.Latino })
 
             // Return from Search back to Catalog Details
             assertTrue(coordinator.returnFromSearchToCatalog())
@@ -836,7 +846,7 @@ class ExploreCoordinatorTest {
             // 1. LocalOnly -> skips scrape & active probe
             coordinator.submitSearch("Dune Local")
             awaitState(coordinator.search) { !it.isSearching && it.rawResults.isNotEmpty() }
-            kotlinx.coroutines.delay(50L)
+            // LocalOnly no lanza scrape: no hay corrutina pendiente que esperar.
             assertEquals(0, scrapeCalls)
             assertEquals(0, addCalls)
 
@@ -848,7 +858,7 @@ class ExploreCoordinatorTest {
             awaitState(coordinator.search) {
                 !it.isSearching && !it.isScrapingSwarm && it.swarmStatsByHash.containsKey(h1)
             }
-            kotlinx.coroutines.delay(50L)
+            // scrapeCalls se incrementa antes de publicar swarmStatsByHash: el conteo ya es final.
             assertEquals(1, scrapeCalls)
             assertEquals(0, addCalls)
 

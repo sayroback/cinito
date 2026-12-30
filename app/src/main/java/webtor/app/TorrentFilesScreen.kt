@@ -33,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -46,11 +47,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.cinito.online.R
 import org.cinito.online.metadata.AudioTrackProbeRepository
 import org.cinito.online.metadata.ContainerProbeResult
 import org.cinito.online.ui.library.InlineTrackBreakdownPanel
 import org.cinito.online.ui.library.VerifiedAudioSummaryPill
 import org.cinito.online.ui.library.isInspectableContainerName
+import org.cinito.online.ui.theme.CinemaSizes
+import org.cinito.online.ui.theme.CinemaSpacing
 import webtor.core.PieceTelemetry
 
 enum class DetailFileFilter { ALL, VIDEOS, SUBTITLES }
@@ -174,36 +178,20 @@ fun TorrentFilesScreen(
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets.statusBars,
         topBar = {
             TopAppBar(
-                title = { Text("Detalles", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)) },
+                title = {
+                    Text(
+                        "Detalles",
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Volver")
-                    }
-                },
-                actions = {
-                    if (!busy && entry.directPlay && entry.engineId != null) {
-                        TextButton(onClick = onDrop) {
-                            Text("Detener streaming")
-                        }
-                    }
-                    if (!busy && !entry.complete) {
-                        if (entry.paused || (entry.engineId == null && entry.lifecycleState != EntryLifecycleState.DOWNLOADING)) {
-                            TextButton(onClick = onResume) {
-                                Text("Reanudar")
-                            }
-                        } else {
-                            TextButton(onClick = onPause) {
-                                Text("Pausar")
-                            }
-                        }
-                    }
-                    IconButton(onClick = onDelete, enabled = !busy) {
-                        Icon(
-                            Icons.Default.Delete,
-                            contentDescription = "Eliminar descarga",
-                        )
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.a11y_back))
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -218,13 +206,19 @@ fun TorrentFilesScreen(
         LazyColumn(
             state = rememberLazyListState(),
             modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(horizontal = CinemaSpacing.screen, vertical = CinemaSpacing.xs),
+            verticalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
         ) {
             item {
                 DownloadSummary(
-                    entry, error,
+                    entry = entry,
+                    error = error,
+                    busy = busy,
                     onPlay = onPlay,
+                    onPause = onPause,
+                    onResume = onResume,
+                    onDrop = onDrop,
+                    onDelete = onDelete,
                     magnetAvailable = magnetUri != null,
                     copiedMagnet = copiedMagnet,
                     onShareMagnet = { magnetUri?.let { shareMagnetUri(context, it) } },
@@ -381,11 +375,17 @@ fun TorrentFilesScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DownloadSummary(
     entry: DownloadEntry,
     error: String?,
+    busy: Boolean,
     onPlay: (Int) -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onDrop: () -> Unit,
+    onDelete: () -> Unit,
     magnetAvailable: Boolean,
     copiedMagnet: Boolean,
     onShareMagnet: () -> Unit,
@@ -454,18 +454,60 @@ private fun DownloadSummary(
                 Button(
                     onClick = { onPlay(playIndex) },
                     enabled = !entry.checking || completedPlayFile(entry, playIndex) != null,
-                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp).heightIn(min = 48.dp),
+                    modifier = Modifier.fillMaxWidth().padding(top = CinemaSpacing.xxs).heightIn(min = CinemaSizes.buttonPrimary),
                 ) {
                     Icon(Icons.Default.PlayArrow, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(CinemaSpacing.xs))
                     Text(
                         when {
                             resume != null -> "Continuar en ${playbackTime(resume.playbackPositionMs)}"
-                            isVideo -> "Reproducir"
+                            isVideo -> stringResource(R.string.detail_play)
                             else -> "Abrir"
                         },
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                }
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
+            ) {
+                if (!busy && entry.directPlay && entry.engineId != null) {
+                    OutlinedButton(
+                        onClick = onDrop,
+                        modifier = Modifier.heightIn(min = CinemaSizes.touchMin),
+                    ) {
+                        Text("Detener streaming", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (!busy && !entry.complete) {
+                    if (entry.paused || (entry.engineId == null && entry.lifecycleState != EntryLifecycleState.DOWNLOADING)) {
+                        OutlinedButton(
+                            onClick = onResume,
+                            modifier = Modifier.heightIn(min = CinemaSizes.touchMin),
+                        ) {
+                            Text(stringResource(R.string.detail_resume), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = onPause,
+                            modifier = Modifier.heightIn(min = CinemaSizes.touchMin),
+                        ) {
+                            Text(stringResource(R.string.detail_pause), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+                TextButton(
+                    onClick = onDelete,
+                    enabled = !busy,
+                    modifier = Modifier.heightIn(min = CinemaSizes.touchMin),
+                    colors = ButtonDefaults.textButtonColors(contentColor = colors.error),
+                ) {
+                    Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(CinemaSpacing.xxs))
+                    Text(stringResource(R.string.detail_delete_download), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             Row(
@@ -581,14 +623,14 @@ private fun TrackerDetailsSection(status: webtor.core.TorrentStatus?) {
                 if (trackers.isEmpty()) {
                     Text(
                         "El estado de los trackers aún no está disponible.",
-                        modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+                        modifier = Modifier.padding(start = CinemaSpacing.md, end = CinemaSpacing.md, bottom = CinemaSpacing.sm),
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant,
                     )
                 } else {
                     Column(
-                        modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(start = CinemaSpacing.md, end = CinemaSpacing.md, bottom = CinemaSpacing.sm),
+                        verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                     ) {
                         trackers.take(MAX_TRACKERS_SHOWN).forEach { tracker ->
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -693,20 +735,20 @@ private fun TorrentFileRow(
             if (priorityDownload) colors.primary else colors.outlineVariant.copy(alpha = 0.6f),
         ),
     ) {
-        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.fillMaxWidth().padding(CinemaSpacing.sm), verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs)) {
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
             ) {
                 Checkbox(
                     checked = isSelected,
                     onCheckedChange = { if (canToggle) onToggle() },
                     enabled = canToggle,
-                    modifier = Modifier.size(48.dp),
+                    modifier = Modifier.size(CinemaSizes.touchMin),
                 )
-                Column(Modifier.weight(1f).padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.weight(1f).padding(top = CinemaSpacing.xxs), verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs)) {
                         Text(
                             file.name,
                             modifier = Modifier.weight(1f),
@@ -715,14 +757,30 @@ private fun TorrentFileRow(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Text(
-                            detailTypeLabel(file.name, file.path),
-                            modifier = Modifier.padding(top = 2.dp),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.onSurfaceVariant,
-                            maxLines = 1,
-                        )
+                        if (canPlayVideo || canOpenOther) {
+                            IconButton(
+                                onClick = onPlay,
+                                enabled = canPlay,
+                                modifier = Modifier.size(CinemaSizes.touchMin),
+                            ) {
+                                Icon(
+                                    Icons.Default.PlayArrow,
+                                    contentDescription = if (isVideo) stringResource(R.string.prepare_play) else "Abrir",
+                                    tint = if (canPlay) colors.primary else colors.onSurfaceVariant,
+                                )
+                            }
+                        }
                     }
+                    val typeLabel = detailTypeLabel(file.name, file.path)
+                    val sizeText = if (directPlay) formatBytes(file.length)
+                    else "${formatBytes((file.length * file.progress).toLong())} de ${formatBytes(file.length)}"
+                    Text(
+                        "$typeLabel · $sizeText · $statusText",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                     folder?.let {
                         Text(
                             it,
@@ -752,12 +810,6 @@ private fun TorrentFileRow(
                             )
                         }
                     }
-                    Text(
-                        if (directPlay) "${formatBytes(file.length)} · $statusText"
-                        else "${formatBytes((file.length * file.progress).toLong())} de ${formatBytes(file.length)} · $statusText",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant,
-                    )
                     if (isVideo && (verifiedProbe != null || isProbingAudio)) {
                         VerifiedAudioSummaryPill(
                             probe = verifiedProbe,
@@ -822,27 +874,6 @@ private fun TorrentFileRow(
             AnimatedVisibility(visible = tracksExpanded && verifiedProbe != null) {
                 verifiedProbe?.let { probe ->
                     InlineTrackBreakdownPanel(probe = probe)
-                }
-            }
-            if (canPlayVideo || canOpenOther) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-                    FilledTonalButton(
-                        onClick = onPlay,
-                        enabled = canPlay,
-                        shape = MaterialTheme.shapes.small,
-                        modifier = Modifier.height(36.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                    ) {
-                        if (isVideo) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                        }
-                        Text(
-                            if (isVideo) "Reproducir" else "Abrir",
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
-                        )
-                    }
                 }
             }
         }

@@ -1,6 +1,5 @@
 package org.cinito.online.search
 
-import org.cinito.online.cast.WebOsCastMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -94,7 +93,7 @@ class PlayabilityScorerTest {
             hevc,
             PlayabilityContext(
                 isCastingToTv = true,
-                activeWebOsMode = WebOsCastMode.Browser,
+                tvCodecProfile = TvCodecProfile.BrowserConstrained,
                 requestedSeason = 1,
                 requestedEpisode = 3,
             ),
@@ -322,8 +321,10 @@ class PlayabilityScorerTest {
             activePeers = 3,
             targetFileSizeBytes = 1_500_000_000L,
         )
+        // Corrección: peers activos sin flujo ya no es Dead; es Risky con razón "Peers sin datos de flujo".
         val headerEval = PlayabilityScorer.evaluate(result, PlayabilityContext(), probe = connectedHeaderOnlyProbe)
-        assertTrue("Probe with connected peers/resolved file must not be marked Dead", headerEval.verdict != PlayabilityVerdict.Dead)
+        assertEquals(PlayabilityVerdict.Risky, headerEval.verdict)
+        assertTrue(headerEval.reasons.any { it.contains("peers sin datos de flujo", ignoreCase = true) })
 
         val policyBlockedProbe = deadProbe.copy(isPolicyBlocked = true)
         val blockedEval = PlayabilityScorer.evaluate(result, PlayabilityContext(), probe = policyBlockedProbe)
