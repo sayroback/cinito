@@ -45,6 +45,7 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Brightness6
 import androidx.compose.material.icons.filled.Cast
@@ -73,6 +74,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -154,8 +156,12 @@ fun PlayerTopBar(
     downloadProgressPercent: Int? = null,
     onOpenSheet: ((PlayerSheet) -> Unit)? = null,
     onLock: (() -> Unit)? = null,
+    onMenuOpenChange: (Boolean) -> Unit = {},
+    isSavedTorrent: Boolean = false,
+    onToggleSaveTorrent: (() -> Unit)? = null,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    LaunchedEffect(menuExpanded) { onMenuOpenChange(menuExpanded) }
     val haptic = LocalHapticFeedback.current
     val bookmarkScale = remember { Animatable(1f) }
     var previousInMyList by remember { mutableStateOf(isInMyList) }
@@ -284,9 +290,10 @@ fun PlayerTopBar(
             }
         }
 
+        val hasSaveTorrentItem = onToggleSaveTorrent != null
         val hasDownloadItem = downloadProgressPercent != null || isSavedInLibrary || onSaveToLibrary != null
         val hasPortraitItems = !isLandscape
-        if (hasDownloadItem || hasPortraitItems) {
+        if (hasSaveTorrentItem || hasDownloadItem || hasPortraitItems) {
             Box {
                 IconButton(
                     onClick = { menuExpanded = true },
@@ -303,54 +310,32 @@ fun PlayerTopBar(
                     onDismissRequest = { menuExpanded = false },
                     containerColor = CinemaColors.Surface,
                 ) {
-                    when {
-                        downloadProgressPercent != null -> {
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = stringResource(R.string.player_menu_downloading, downloadProgressPercent),
-                                        color = CinemaColors.TextSecondary,
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(Icons.Default.CloudDownload, contentDescription = null, tint = CinemaColors.PrimarySoft)
-                                },
-                                enabled = false,
-                                onClick = {},
-                            )
-                        }
-                        isSavedInLibrary -> {
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = stringResource(R.string.player_menu_in_downloads),
-                                        color = CinemaColors.Secondary,
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(Icons.Default.Check, contentDescription = null, tint = CinemaColors.Secondary)
-                                },
-                                enabled = false,
-                                onClick = {},
-                            )
-                        }
-                        onSaveToLibrary != null -> {
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = stringResource(R.string.player_menu_download),
-                                        color = CinemaColors.TextPrimary,
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(Icons.Default.CloudDownload, contentDescription = null, tint = CinemaColors.PrimarySoft)
-                                },
-                                onClick = {
-                                    menuExpanded = false
-                                    onSaveToLibrary()
-                                },
-                            )
-                        }
+                    if (onToggleSaveTorrent != null) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = stringResource(
+                                        if (isSavedTorrent) {
+                                            R.string.player_menu_saved_torrent
+                                        } else {
+                                            R.string.player_menu_save_torrent
+                                        },
+                                    ),
+                                    color = if (isSavedTorrent) CinemaColors.Secondary else CinemaColors.TextPrimary,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Bolt,
+                                    contentDescription = null,
+                                    tint = if (isSavedTorrent) CinemaColors.Secondary else CinemaColors.PrimarySoft,
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onToggleSaveTorrent()
+                            },
+                        )
                     }
 
                     if (!isLandscape) {
@@ -397,6 +382,61 @@ fun PlayerTopBar(
                                     onLock()
                                 },
                             )
+                        }
+                    }
+
+                    if (hasDownloadItem) {
+                        if (hasSaveTorrentItem || hasPortraitItems) {
+                            HorizontalDivider(color = CinemaColors.HairlineBorder)
+                        }
+                        when {
+                            downloadProgressPercent != null -> {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = stringResource(R.string.player_menu_downloading, downloadProgressPercent),
+                                            color = CinemaColors.TextSecondary,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.CloudDownload, contentDescription = null, tint = CinemaColors.PrimarySoft)
+                                    },
+                                    enabled = false,
+                                    onClick = {},
+                                )
+                            }
+                            isSavedInLibrary -> {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = stringResource(R.string.player_menu_in_downloads),
+                                            color = CinemaColors.Secondary,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.Check, contentDescription = null, tint = CinemaColors.Secondary)
+                                    },
+                                    enabled = false,
+                                    onClick = {},
+                                )
+                            }
+                            onSaveToLibrary != null -> {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = stringResource(R.string.detail_download_offline),
+                                            color = CinemaColors.TextPrimary,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.CloudDownload, contentDescription = null, tint = CinemaColors.PrimarySoft)
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onSaveToLibrary()
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -541,6 +581,7 @@ fun PlayerBottomBar(
     modifier: Modifier = Modifier,
     isLandscape: Boolean = false,
     onToggleOrientation: () -> Unit = {},
+    onJumpDialogOpenChange: (Boolean) -> Unit = {},
 ) {
     Column(
         modifier = modifier
@@ -618,6 +659,7 @@ fun PlayerBottomBar(
             onScrubStart = onScrubStart,
             onScrubMove = onScrubMove,
             onScrubFinish = onScrubFinish,
+            onJumpDialogOpenChange = onJumpDialogOpenChange,
         )
 
         val audioBase = stringResource(R.string.player_audio)

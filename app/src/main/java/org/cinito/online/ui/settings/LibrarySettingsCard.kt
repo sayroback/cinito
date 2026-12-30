@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -31,9 +33,14 @@ import androidx.compose.ui.unit.dp
 import org.cinito.online.settings.AppPreferences
 import org.cinito.online.ui.theme.CinemaColors
 import org.cinito.online.ui.theme.tabular
+import webtor.app.PinMode
+import webtor.app.PinModeCopy
 import webtor.app.UiState
 import webtor.app.formatBytes
+import webtor.app.local.ExtraRootInfo
 import webtor.app.local.LocalItem
+import webtor.app.local.LocalPickCopy
+import webtor.app.local.MAX_EXTRA_ROOTS
 
 /**
  * «Biblioteca y carpeta» in Ajustes (docs/LIBRARY_FLOW_V2.md §5–§7): folder, scan, hidden videos and
@@ -50,6 +57,11 @@ internal fun LibrarySettingsContent(
     onScanNow: () -> Unit,
     onAcknowledgeVolume: () -> Unit,
     onRestoreLocal: (LocalItem) -> Unit,
+    onAddExtraFolder: () -> Unit = {},
+    onRemoveExtraFolder: (String) -> Unit = {},
+    onAcknowledgeExtraVolume: (String) -> Unit = {},
+    onPickLocalFiles: () -> Unit = {},
+    onDefaultPinMode: (PinMode) -> Unit = {},
 ) {
     val scan = engineState.localScan
     val hidden = engineState.hiddenLocals
@@ -115,6 +127,33 @@ internal fun LibrarySettingsContent(
         ) { Text(if (scan.scanning) LibrarySettingsModel.SCANNING else LibrarySettingsModel.SCAN_NOW) }
     }
 
+    LibrarySettingsDivider()
+    ExtraFoldersSection(
+        extras = engineState.localExtraRoots,
+        onAdd = onAddExtraFolder,
+        onRemove = onRemoveExtraFolder,
+        onAcknowledgeVolume = onAcknowledgeExtraVolume,
+    )
+    LibrarySettingsDivider()
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(LibrarySettingsModel.PICK_FILES_TITLE, style = MaterialTheme.typography.bodyLarge, color = CinemaColors.TextPrimary)
+            Text(
+                text = LocalPickCopy.NO_RESCAN,
+                style = MaterialTheme.typography.bodySmall,
+                color = CinemaColors.TextSecondary,
+            )
+        }
+        OutlinedButton(onClick = onPickLocalFiles, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text(LibrarySettingsModel.PICK_FILES_ACTION)
+        }
+    }
+    LibrarySettingsDivider()
+    PinModeDefaultSection(current = engineState.pinModeDefault, onSelect = onDefaultPinMode)
     LibrarySettingsDivider()
     HiddenLocalsSection(hidden, onRestoreLocal)
     LibrarySettingsDivider()
@@ -207,6 +246,92 @@ private fun A11ySwitchRow(title: String, subtitle: String, checked: Boolean, onC
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = CinemaColors.TextSecondary)
         }
         Switch(checked = checked, onCheckedChange = null)
+    }
+}
+
+@Composable
+private fun ExtraFoldersSection(
+    extras: List<ExtraRootInfo>,
+    onAdd: () -> Unit,
+    onRemove: (String) -> Unit,
+    onAcknowledgeVolume: (String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(LibrarySettingsModel.EXTRA_FOLDERS_TITLE, style = MaterialTheme.typography.bodyLarge, color = CinemaColors.TextPrimary)
+                Text(LibrarySettingsModel.EXTRA_FOLDERS_NOTE, style = MaterialTheme.typography.bodySmall, color = CinemaColors.TextSecondary)
+            }
+            OutlinedButton(
+                onClick = onAdd,
+                enabled = extras.size < MAX_EXTRA_ROOTS,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) { Text(LibrarySettingsModel.ADD_EXTRA_FOLDER) }
+        }
+        extras.forEach { extra ->
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = extra.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = CinemaColors.TextPrimary,
+                        maxLines = 2,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(
+                        onClick = { onRemove(extra.id) },
+                        colors = ButtonDefaults.textButtonColors(contentColor = CinemaColors.Danger),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .semantics { contentDescription = "${LibrarySettingsModel.REMOVE_EXTRA_FOLDER} ${extra.label}" },
+                    ) { Text(LibrarySettingsModel.REMOVE_EXTRA_FOLDER) }
+                }
+                if (extra.needsVolumeAck) {
+                    Text(
+                        text = LibrarySettingsModel.VOLUME_WARNING,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CinemaColors.TextPrimary,
+                    )
+                    OutlinedButton(
+                        onClick = { onAcknowledgeVolume(extra.id) },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) { Text(LibrarySettingsModel.VOLUME_CONFIRM) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PinModeDefaultSection(current: PinMode, onSelect: (PinMode) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(LibrarySettingsModel.PIN_MODE_TITLE, style = MaterialTheme.typography.bodyLarge, color = CinemaColors.TextPrimary)
+        Text(LibrarySettingsModel.PIN_MODE_NOTE, style = MaterialTheme.typography.bodySmall, color = CinemaColors.TextSecondary)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            PinMode.entries.forEach { mode ->
+                val selected = current == mode
+                val label = if (mode == PinMode.PREFERENCE) PinModeCopy.PREFERENCE_LABEL else PinModeCopy.EXACT_LABEL
+                FilterChip(
+                    selected = selected,
+                    onClick = { onSelect(mode) },
+                    label = { Text(label, maxLines = 2) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .semantics { stateDescription = if (selected) "Seleccionado" else "No seleccionado" },
+                )
+            }
+        }
     }
 }
 

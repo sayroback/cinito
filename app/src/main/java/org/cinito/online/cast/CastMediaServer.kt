@@ -56,6 +56,8 @@ data class CastPublishedMedia(
     val watchUrl: String,
     val sessionUrl: String,
     val subtitles: List<CastSubtitleTrack>,
+    val mkvSubtitleTracks: List<MkvEmbeddedSubtitleTrack> = emptyList(),
+    val mkvAudioTrackCount: Int = 0,
 )
 
 data class TvBridgeReport(
@@ -125,12 +127,19 @@ class CastMediaServer(
         val audioTracks: List<CastAudioTrack>,
         val activeAudioIndex: Int?,
         val subtitleStyle: SubtitleStyleConfig,
+        val mkvHeaderIndex: MkvHeaderIndex? = null,
+        val enableMkvAudioPatch: Boolean = false,
         val commands: List<PendingCommand> = emptyList(),
     )
 
     private data class ScopedListener(
         val mediaId: Long,
         val listener: (TvBridgeReport) -> Unit,
+    )
+
+    private data class ScopedCuesListener(
+        val mediaId: Long,
+        val listener: (List<LiveSubtitleCue>) -> Unit,
     )
 
     private val stateLock = Any()
@@ -143,6 +152,7 @@ class CastMediaServer(
     @Volatile private var idleDeviceName: String = ""
     @Volatile private var currentSnapshot: PublishedSnapshot? = null
     @Volatile private var boundListener: ScopedListener? = null
+    @Volatile private var liveCuesListener: ScopedCuesListener? = null
     @Volatile private var lastLoggedReportStatus: CastPlaybackStatus? = null
 
     override fun currentMediaId(): Long = currentSnapshot?.mediaId ?: mediaSeq.get()
@@ -167,6 +177,7 @@ class CastMediaServer(
     }
 
     fun clearMediaKeepSession(deviceName: String) {
+        liveCuesListener = null
         synchronized(stateLock) {
             idleDeviceName = deviceName
             currentSnapshot = null
@@ -186,6 +197,7 @@ class CastMediaServer(
         audioTracks: List<CastAudioTrack> = emptyList(),
         activeAudioIndex: Int? = null,
         subtitleKinds: Map<Int, CastSubtitleKind> = emptyMap(),
+        enableMkvAudioPatch: Boolean = false,
     ): CastPublishedMedia? {
         val lanIp = (if (context != null) CastDebugOverrides.hostOverride() else null) ?: hostIpProvider() ?: return null
         ensureStarted(lanIp)
@@ -194,7 +206,22 @@ class CastMediaServer(
 
         val resolvedMime = mimeType.ifBlank { "video/mp4" }
         val ext = CastProtocolUtils.mediaExtensionFor(title.ifBlank { sourceUri }, resolvedMime)
+        val isMkv = resolvedMime.contains("matroska", ignoreCase = true) || ext.equals(".mkv", ignoreCase = true)
+        val mkvHeaderIndex = if (isMkv) {
+            httpResponder.readRangeHead(sourceUri, 256 * 1024)?.let { headBytes ->
+                MkvLiveStreamProcessor.parseHeader(headBytes)?.also { idx ->
+                    CastLog.i("Server", "mkv.header_parsed audio=${idx.audioTracks.size} subs=${idx.subtitleTracks.size} bytes=${headBytes.size}")
+                }
+            }
+        } else {
+            null
+        }
         val baseUrl = "http://$lanIp:$port/$sessionTokenHex"
+        val audioQuery = if (enableMkvAudioPatch && mkvHeaderIndex != null && mkvHeaderIndex.audioTracks.size > 1 && activeAudioIndex != null) {
+            "?a=$activeAudioIndex"
+        } else {
+            ""
+        }
         val subTracks = subtitles.mapIndexed { idx, item ->
             val lang = TrackLanguageFormatter.inferLanguageFromFilename(item.name)
             CastSubtitleTrack(
@@ -214,7 +241,7 @@ class CastMediaServer(
                 mediaId = mediaSeq.incrementAndGet(),
                 deviceName = deviceName.ifBlank { idleDeviceName },
                 baseUrl = baseUrl,
-                mediaUrl = "$baseUrl/media$ext",
+                mediaUrl = "$baseUrl/media$ext$audioQuery",
                 sourceUri = sourceUri,
                 mimeType = resolvedMime,
                 title = title,
@@ -225,6 +252,8 @@ class CastMediaServer(
                 audioTracks = audioTracks,
                 activeAudioIndex = activeAudioIndex,
                 subtitleStyle = subtitleStyle,
+                mkvHeaderIndex = mkvHeaderIndex,
+                enableMkvAudioPatch = enableMkvAudioPatch,
                 commands = emptyList(),
             ).also { currentSnapshot = it }
         }
@@ -236,7 +265,30 @@ class CastMediaServer(
             watchUrl = "$baseUrl/watch",
             sessionUrl = "$baseUrl/tv/session.json",
             subtitles = snap.publishedSubtitles,
+            mkvSubtitleTracks = mkvHeaderIndex?.subtitleTracks.orEmpty(),
+            mkvAudioTrackCount = mkvHeaderIndex?.audioTracks?.size ?: 0,
         )
+    }
+
+    fun mediaUrlForAudio(audioIndex: Int): String? = synchronized(stateLock) {
+        val snap = currentSnapshot ?: return@synchronized null
+        "${snap.mediaUrl.substringBefore('?')}?a=$audioIndex"
+    }
+
+    fun canPatchMkvAudio(): Boolean = synchronized(stateLock) {
+        val snap = currentSnapshot ?: return@synchronized false
+        snap.enableMkvAudioPatch && (snap.mkvHeaderIndex?.audioTracks?.size ?: 0) > 1
+    }
+
+    fun setLiveSubtitleCuesListener(expectedMediaId: Long, listener: ((List<LiveSubtitleCue>) -> Unit)?) {
+        liveCuesListener = if (listener == null) null else ScopedCuesListener(expectedMediaId, listener)
+    }
+
+    fun clearLiveSubtitleCuesListener(expectedMediaId: Long) {
+        val current = liveCuesListener
+        if (current != null && current.mediaId == expectedMediaId) {
+            liveCuesListener = null
+        }
     }
 
     /** Attaches a local subtitle file to the active Cast session without restarting the HTTP server. */
@@ -269,6 +321,14 @@ class CastMediaServer(
         synchronized(stateLock) {
             currentSnapshot = currentSnapshot?.copy(activeAudioIndex = index)
         }
+    }
+
+    override fun readSubtitleAsWebVtt(index: Int): Pair<CastSubtitleTrack, String>? {
+        val snap = synchronized(stateLock) { currentSnapshot } ?: return null
+        val item = snap.subtitles.getOrNull(index) ?: return null
+        val track = snap.publishedSubtitles.firstOrNull { it.index == index } ?: return null
+        val vtt = httpResponder.readSubtitleAsWebVtt(item) ?: return null
+        return track to vtt
     }
 
     fun updateSubtitleStyle(style: SubtitleStyleConfig) {
@@ -423,6 +483,7 @@ class CastMediaServer(
             return
         }
         boundListener = null
+        liveCuesListener = null
         synchronized(stateLock) {
             currentSnapshot = null
             lastLoggedReportStatus = null
@@ -499,8 +560,9 @@ class CastMediaServer(
                 val snap = currentSnapshot
                 when {
                     segments.size == 2 && segments[1].startsWith("media") -> {
-                        CastLog.i("HTTP", "media $method range=${headers["range"] ?: "-"}")
-                        serveMedia(out, snap, isHead, headers["range"])
+                        val requestedAudio = parseQueryLong(rawQuery, "a")?.toInt()
+                        CastLog.i("HTTP", "media $method range=${headers["range"] ?: "-"}${if (requestedAudio != null) " a=$requestedAudio" else ""}")
+                        serveMedia(out, snap, isHead, headers["range"], requestedAudio)
                     }
                     segments.size == 3 && segments[1] == "sub" -> {
                         val filePart = segments[2]
@@ -760,9 +822,37 @@ class CastMediaServer(
     private fun serveAsset(out: OutputStream, isHead: Boolean, assetPath: String, contentType: String) =
         httpResponder.serveAsset(out, isHead, assetPath, contentType)
 
-    private fun serveMedia(out: OutputStream, snap: PublishedSnapshot?, isHead: Boolean, rangeHeader: String?) {
+    private fun serveMedia(
+        out: OutputStream,
+        snap: PublishedSnapshot?,
+        isHead: Boolean,
+        rangeHeader: String?,
+        requestedAudioIndex: Int? = null,
+    ) {
         val activeSrtUrl = snap?.activeSubtitleIndex?.let { idx ->
             snap.publishedSubtitles.getOrNull(idx)?.srtUrl
+        }
+        val mkvHook = snap?.mkvHeaderIndex?.let { headerIdx ->
+            val selectedAudio = if (snap.enableMkvAudioPatch) {
+                requestedAudioIndex ?: snap.activeAudioIndex
+            } else {
+                null
+            }
+            val expectedId = snap.mediaId
+            MkvStreamHook(
+                headerIndex = headerIdx,
+                selectedAudioIndex = selectedAudio,
+                onSubtitleCues = if (headerIdx.subtitleTracks.isNotEmpty()) {
+                    { cues ->
+                        val listener = liveCuesListener
+                        if (listener != null && (listener.mediaId == 0L || listener.mediaId == expectedId)) {
+                            listener.listener(cues)
+                        }
+                    }
+                } else {
+                    null
+                },
+            )
         }
         httpResponder.serveMedia(
             out = out,
@@ -771,6 +861,7 @@ class CastMediaServer(
             activeSubtitleSrtUrl = activeSrtUrl,
             isHead = isHead,
             rangeHeader = rangeHeader,
+            mkvHook = mkvHook,
         )
     }
 

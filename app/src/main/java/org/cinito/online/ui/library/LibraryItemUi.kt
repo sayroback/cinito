@@ -61,6 +61,7 @@ import org.cinito.online.ui.theme.CinemaSpacing
 import webtor.app.Availability
 import webtor.app.BytesPhase
 import webtor.app.DownloadEntry
+import webtor.app.isVideoName
 import webtor.app.DownloadShelfState
 import webtor.app.Intent
 import webtor.app.ItemFacts
@@ -112,6 +113,7 @@ data class LocalItemCallbacks(
     val onCast: (LocalItem) -> Unit = {},
     val onSearchData: (LocalItem) -> Unit = {},
     val onToggleMyList: (LocalItem) -> Unit = {},
+    val onOpenDetails: (LocalItem) -> Unit = {},
     val onRemove: (LocalItem) -> Unit = {},
     val onCastEntry: (DownloadEntry, SavedFile?) -> Unit = { _, _ -> },
     /** «Dar acceso a la carpeta» / «Elegir carpeta» / «Conectar carpeta»: opens the folder picker. */
@@ -152,7 +154,8 @@ internal fun DownloadEntry.toItemFacts(
     val bookmark = files
         .filter { it.completedAt == 0L && it.playbackPositionMs > 0L && it.playbackDurationMs > 0L }
         .maxByOrNull { it.bookmarkUpdatedAt }
-    val watched = bookmark == null && files.isNotEmpty() && files.any { it.completedAt > 0L }
+    val videoFiles = files.filter { it.name.isVideoName() || it.path.isVideoName() }.ifEmpty { files }
+    val watched = bookmark == null && videoFiles.isNotEmpty() && videoFiles.all { it.completedAt > 0L }
     val phase = shelfBytesPhase()
     return ItemFacts(
         ref = ItemRef.Torrent(key),
@@ -279,6 +282,7 @@ internal fun localCardActions(
             MenuAction.CastToTv -> callbacks.onCast(item)
             MenuAction.SearchData -> callbacks.onSearchData(item)
             MenuAction.ToggleMyList -> callbacks.onToggleMyList(item)
+            MenuAction.Details -> callbacks.onOpenDetails(item)
             MenuAction.RemoveFromLibrary -> callbacks.onRemove(item)
             MenuAction.GrantFolderAccess -> callbacks.onGrantFolderAccess()
             else -> Unit

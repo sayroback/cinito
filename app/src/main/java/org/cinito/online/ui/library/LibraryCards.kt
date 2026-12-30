@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.CheckCircle
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.DownloadDone
@@ -85,13 +87,16 @@ import webtor.app.ContinueWatchingTarget
 import webtor.app.DownloadEntry
 import webtor.app.DiskIndicator
 import webtor.app.DownloadShelfState
+import webtor.app.HistoryItem
 import webtor.app.ItemState
 import webtor.app.MenuAction
 import webtor.app.MenuEntry
 import webtor.app.WatchIndicator
 import webtor.app.SavedFile
+import webtor.app.SavedKind
 import webtor.app.SavedTitle
 import webtor.app.downloadShelfState
+import webtor.app.formatBytes
 import webtor.app.rememberVideoPreviews
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -173,6 +178,7 @@ fun LibraryPosterCard(
     isSeriesFallback: Boolean = false,
     itemState: ItemState? = actions?.itemState,
     onClickLabel: String? = null,
+    topStartBadge: (@Composable BoxScope.() -> Unit)? = null,
 ) {
     val moreOptionsLabel = stringResource(R.string.a11y_more_options_for, title)
     val customA11yActions = rememberLibraryCustomActions(actions)
@@ -226,6 +232,11 @@ fun LibraryPosterCard(
                     }
                 }
 
+                if (topStartBadge != null) {
+                    topStartBadge()
+                }
+
+                val discAlignment = if (topStartBadge != null) Alignment.BottomEnd else Alignment.TopStart
                 if (itemState != null) {
                     ItemStateIndicators(itemState)
                 } else when (indicator) {
@@ -234,7 +245,7 @@ fun LibraryPosterCard(
                         PosterTopStartBadge(
                             icon = Icons.Default.CheckCircle,
                             modifier = Modifier
-                                .align(Alignment.TopStart)
+                                .align(discAlignment)
                                 .padding(CinemaSpacing.xxs),
                         )
                     }
@@ -242,7 +253,7 @@ fun LibraryPosterCard(
                         PosterTopStartBadge(
                             icon = Icons.Default.DownloadDone,
                             modifier = Modifier
-                                .align(Alignment.TopStart)
+                                .align(discAlignment)
                                 .padding(CinemaSpacing.xxs),
                         )
                     }
@@ -250,7 +261,7 @@ fun LibraryPosterCard(
                         PosterTopStartBadge(
                             icon = Icons.Default.Pause,
                             modifier = Modifier
-                                .align(Alignment.TopStart)
+                                .align(discAlignment)
                                 .padding(CinemaSpacing.xxs),
                         )
                     }
@@ -258,7 +269,7 @@ fun LibraryPosterCard(
                         PosterTopStartBadge(
                             icon = Icons.Default.ErrorOutline,
                             modifier = Modifier
-                                .align(Alignment.TopStart)
+                                .align(discAlignment)
                                 .padding(CinemaSpacing.xxs),
                         )
                     }
@@ -314,6 +325,7 @@ fun LibraryPosterCard(
 
 /**
  * Convenience poster card for a [SavedTitle] in "Mi lista".
+ * Visually distinguishes [SavedKind.CATALOG] bookmarks from [SavedKind.TORRENT] concrete releases.
  */
 @Composable
 fun SavedTitlePosterCard(
@@ -329,12 +341,24 @@ fun SavedTitlePosterCard(
 ) {
     val isSeries = item.type.equals("series", ignoreCase = true) ||
         item.type.equals("anime", ignoreCase = true)
-    val subtitle = buildSavedTitleSubtitle(
-        year = item.year,
-        isSeries = isSeries,
-        watchedEpisodes = watchedEpisodes,
-        totalEpisodes = totalEpisodes,
-    )
+    val torrentSubtitle = if (item.kind == SavedKind.TORRENT) {
+        val tm = item.torrent
+        listOfNotNull(
+            tm?.quality?.takeIf { it.isNotBlank() },
+            tm?.languages?.firstOrNull()?.takeIf { it.isNotBlank() },
+            "0 GB",
+        ).joinToString(" · ")
+    } else {
+        ""
+    }
+    val subtitle = torrentSubtitle.ifBlank {
+        buildSavedTitleSubtitle(
+            year = item.year,
+            isSeries = isSeries,
+            watchedEpisodes = watchedEpisodes,
+            totalEpisodes = totalEpisodes,
+        )
+    }
     LibraryPosterCard(
         title = item.title,
         posterUrl = item.posterUrl,
@@ -346,7 +370,296 @@ fun SavedTitlePosterCard(
         a11yStateDescription = a11yStateDescription ?: defaultIndicatorStateDescription(indicator),
         actions = actions,
         isSeriesFallback = isSeries,
+        topStartBadge = {
+            SavedKindOriginPill(
+                kind = item.kind,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(
+                        start = CinemaSpacing.xxs,
+                        top = CinemaSpacing.xxs,
+                        end = CinemaSizes.chip + CinemaSpacing.xs,
+                    ),
+            )
+        },
     )
+}
+
+@Composable
+private fun SavedKindOriginPill(
+    kind: SavedKind,
+    modifier: Modifier = Modifier,
+) {
+    val isTorrent = kind == SavedKind.TORRENT
+    val containerColor = if (isTorrent) {
+        CinemaColors.PrimaryMuted.copy(alpha = 0.92f)
+    } else {
+        Color(0xD9171A23)
+    }
+    val borderColor = if (isTorrent) {
+        CinemaColors.PrimarySoft.copy(alpha = 0.45f)
+    } else {
+        CinemaColors.HairlineBorderStrong
+    }
+    val contentColor = if (isTorrent) CinemaColors.PrimarySoft else CinemaColors.TextPrimary
+    val iconTint = if (isTorrent) CinemaColors.PrimarySoft else CinemaColors.TextSecondary
+    val icon = if (isTorrent) Icons.Default.Bolt else Icons.Default.Explore
+    val label = stringResource(
+        if (isTorrent) R.string.library_badge_torrent else R.string.library_badge_catalog,
+    )
+
+    Surface(
+        modifier = modifier,
+        shape = CinemaRadius.pill,
+        color = containerColor,
+        border = BorderStroke(CinemaSpacing.hair / 2, borderColor),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = CinemaSpacing.xxs + CinemaSpacing.hair, vertical = CinemaSpacing.hair),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.hair),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier.size(CinemaSpacing.sm),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = contentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * Chronological playback history poster card for a single played episode or movie release.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun HistoryItemPosterCard(
+    item: HistoryItem,
+    onClick: () -> Unit,
+    onMoreClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    actions: LibraryCardActions? = null,
+) {
+    val moreOptionsLabel = stringResource(R.string.a11y_more_options_for, item.title)
+    val customA11yActions = rememberLibraryCustomActions(actions)
+
+    val season = item.season
+    val episode = item.episode
+    val hasEpisode = season != null && episode != null
+    val episodeShort = if (season != null && episode != null) {
+        stringResource(R.string.library_season_episode, season, episode)
+    } else {
+        null
+    }
+    val topStartPillLabel = episodeShort ?: item.quality?.takeIf { it.isNotBlank() }
+
+    val hasProgress = !item.completed && item.durationMs > 0L && item.positionMs > 0L
+    val progressFraction = if (hasProgress) {
+        (item.positionMs.toFloat() / item.durationMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val remainingMinutes = if (hasProgress) {
+        val remainingMs = (item.durationMs - item.positionMs).coerceAtLeast(0L)
+        ceil(remainingMs / 60_000.0).toInt().coerceAtLeast(1)
+    } else {
+        0
+    }
+    val remainingShort = if (remainingMinutes > 0) {
+        pluralStringResource(R.plurals.library_remaining_minutes, remainingMinutes, remainingMinutes)
+    } else {
+        null
+    }
+    val watchedLabel = stringResource(R.string.a11y_state_watched)
+
+    val detailSubtitle = when {
+        episodeShort != null && !item.episodeTitle.isNullOrBlank() ->
+            "$episodeShort · ${item.episodeTitle}"
+        episodeShort != null && remainingShort != null ->
+            stringResource(R.string.library_card_episode_remaining, episodeShort, remainingShort)
+        episodeShort != null -> episodeShort
+        !item.quality.isNullOrBlank() && remainingShort != null ->
+            "${item.quality} · $remainingShort"
+        !item.quality.isNullOrBlank() -> item.quality
+        remainingShort != null -> remainingShort
+        item.completed -> watchedLabel
+        item.year != null -> item.year.toString()
+        else -> ""
+    }
+
+    val a11yStateDesc = when {
+        item.completed -> watchedLabel
+        hasProgress -> {
+            val pct = (progressFraction * 100f).roundToInt().coerceIn(0, 100)
+            val a11yRem = pluralStringResource(R.plurals.a11y_remaining_minutes, remainingMinutes, remainingMinutes)
+            stringResource(R.string.a11y_state_watched_progress, pct, a11yRem)
+        }
+        else -> null
+    }
+
+    val fallbackKind = when {
+        item.type.equals("anime", ignoreCase = true) -> MediaKind.ANIME
+        item.type.equals("series", ignoreCase = true) || hasEpisode -> MediaKind.SERIES
+        else -> MediaKind.MOVIE
+    }
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(CinemaRadius.poster))
+            .semantics(mergeDescendants = true) {
+                if (!a11yStateDesc.isNullOrBlank()) {
+                    stateDescription = a11yStateDesc
+                }
+                if (customA11yActions.isNotEmpty()) {
+                    customActions = customA11yActions
+                }
+            }
+            .combinedClickable(
+                role = Role.Button,
+                onClick = onClick,
+                onLongClick = onMoreClick,
+                onLongClickLabel = moreOptionsLabel,
+            ),
+        shape = RoundedCornerShape(CinemaRadius.poster),
+        color = CinemaColors.Surface,
+        border = BorderStroke(CinemaSpacing.hair / 2, CinemaColors.HairlineBorder),
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(2f / 3f)
+                    .background(CinemaColors.SurfaceElevated),
+            ) {
+                if (!item.posterUrl.isNullOrBlank()) {
+                    AsyncImage(
+                        model = item.posterUrl,
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                    )
+                } else {
+                    PosterFallbackTile(
+                        title = item.title,
+                        kind = fallbackKind,
+                    )
+                }
+
+                if (!topStartPillLabel.isNullOrBlank()) {
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(
+                                start = CinemaSpacing.xxs,
+                                top = CinemaSpacing.xxs,
+                                end = CinemaSizes.chip + CinemaSpacing.xs,
+                            ),
+                        shape = CinemaRadius.pill,
+                        color = PosterBadgeDiscColor,
+                        border = BorderStroke(CinemaSpacing.hair / 2, CinemaColors.HairlineBorderStrong),
+                    ) {
+                        Text(
+                            text = topStartPillLabel,
+                            style = MaterialTheme.typography.labelSmall.tabular(),
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(
+                                horizontal = CinemaSpacing.xxs + CinemaSpacing.hair,
+                                vertical = CinemaSpacing.hair,
+                            ),
+                        )
+                    }
+                }
+
+                PosterMoreButton(
+                    contentDescription = moreOptionsLabel,
+                    onClick = onMoreClick,
+                    modifier = Modifier.align(Alignment.TopEnd),
+                )
+
+                when {
+                    item.completed -> {
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(CinemaSpacing.xxs),
+                            shape = CinemaRadius.pill,
+                            color = PosterBadgeDiscColor,
+                            border = BorderStroke(CinemaSpacing.hair / 2, CinemaColors.HairlineBorderStrong),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(
+                                    horizontal = CinemaSpacing.xxs + CinemaSpacing.hair,
+                                    vertical = CinemaSpacing.hair,
+                                ),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.hair),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = null,
+                                    tint = CinemaColors.Secondary,
+                                    modifier = Modifier.size(CinemaSpacing.sm),
+                                )
+                                Text(
+                                    text = watchedLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    hasProgress -> {
+                        LinearProgressIndicator(
+                            progress = { progressFraction },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(CinemaSpacing.xxs),
+                            color = CinemaColors.Primary,
+                            trackColor = CinemaColors.SurfaceBright,
+                        )
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = CinemaSpacing.xs, vertical = CinemaSpacing.xs),
+                verticalArrangement = Arrangement.spacedBy(CinemaSpacing.hair),
+            ) {
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                    color = CinemaColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (detailSubtitle.isNotBlank()) {
+                    Text(
+                        text = detailSubtitle,
+                        style = MaterialTheme.typography.labelSmall.tabular(),
+                        color = CinemaColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -776,16 +1089,6 @@ fun LibraryCardOptionsSheet(
                     },
                 )
             }
-            actions.onDownload?.let { onDownload ->
-                LibrarySheetActionRow(
-                    icon = Icons.Default.Download,
-                    label = stringResource(R.string.release_download),
-                    onClick = {
-                        onDismiss()
-                        onDownload()
-                    },
-                )
-            }
             actions.onOpenDetails?.let { onOpenDetails ->
                 LibrarySheetActionRow(
                     icon = Icons.Default.Info,
@@ -793,6 +1096,16 @@ fun LibraryCardOptionsSheet(
                     onClick = {
                         onDismiss()
                         onOpenDetails()
+                    },
+                )
+            }
+            actions.onDownload?.let { onDownload ->
+                LibrarySheetActionRow(
+                    icon = Icons.Default.Download,
+                    label = stringResource(R.string.detail_download_offline),
+                    onClick = {
+                        onDismiss()
+                        onDownload()
                     },
                 )
             }
@@ -908,19 +1221,23 @@ private fun ItemStateMenuRows(
             },
         )
     }
-    actions.onDownload?.let { onDownload ->
-        LibrarySheetActionRow(
-            icon = Icons.Default.Download,
-            label = stringResource(R.string.release_download),
-            onClick = {
-                onDismiss()
-                onDownload()
-            },
-        )
-    }
     var dividerDone = false
+    var offlineDownloadRendered = false
     itemState.menu.forEach { entry ->
         if (entry.destructive && !dividerDone) {
+            if (!offlineDownloadRendered) {
+                offlineDownloadRendered = true
+                actions.onDownload?.let { onDownload ->
+                    LibrarySheetActionRow(
+                        icon = Icons.Default.Download,
+                        label = stringResource(R.string.detail_download_offline),
+                        onClick = {
+                            onDismiss()
+                            onDownload()
+                        },
+                    )
+                }
+            }
             dividerDone = true
             HorizontalDivider(
                 modifier = Modifier.padding(vertical = CinemaSpacing.xs),
@@ -939,6 +1256,18 @@ private fun ItemStateMenuRows(
                 }
             },
         )
+    }
+    if (!offlineDownloadRendered) {
+        actions.onDownload?.let { onDownload ->
+            LibrarySheetActionRow(
+                icon = Icons.Default.Download,
+                label = stringResource(R.string.detail_download_offline),
+                onClick = {
+                    onDismiss()
+                    onDownload()
+                },
+            )
+        }
     }
 }
 
@@ -1062,6 +1391,7 @@ private fun rememberLibraryCustomActions(
     val onAction = actions.onAction
     if (itemState != null && onAction != null) {
         val playLabel = stringResource(R.string.detail_play)
+        val offlineDownloadLabel = stringResource(R.string.detail_download_offline)
         return buildList {
             if (itemState.menu.none { it.action == MenuAction.Play }) {
                 actions.onPlay?.let { cb -> add(CustomAccessibilityAction(playLabel) { cb(); true }) }
@@ -1069,10 +1399,22 @@ private fun rememberLibraryCustomActions(
             actions.onRemoveFromContinue?.let { cb ->
                 add(CustomAccessibilityAction(stringResource(R.string.library_menu_remove_continue_watching)) { cb(); true })
             }
+            var offlineAdded = false
             itemState.menu.forEach { entry ->
+                if (entry.destructive && !offlineAdded) {
+                    offlineAdded = true
+                    actions.onDownload?.let { cb ->
+                        add(CustomAccessibilityAction(offlineDownloadLabel) { cb(); true })
+                    }
+                }
                 // A blocked action keeps its row but does nothing; the sheet explains why.
                 if (entry.blockedReason == null) {
                     add(CustomAccessibilityAction(entry.label) { onAction(entry.action); true })
+                }
+            }
+            if (!offlineAdded) {
+                actions.onDownload?.let { cb ->
+                    add(CustomAccessibilityAction(offlineDownloadLabel) { cb(); true })
                 }
             }
         }
@@ -1085,7 +1427,7 @@ private fun rememberLibraryCustomActions(
     val watchedLabel = stringResource(
         if (actions.isWatched) R.string.library_menu_mark_unwatched else R.string.library_menu_mark_watched,
     )
-    val downloadLabel = stringResource(R.string.release_download)
+    val downloadLabel = stringResource(R.string.detail_download_offline)
     val detailsLabel = stringResource(R.string.library_menu_details)
     val removeHistoryLabel = stringResource(R.string.library_menu_remove_history)
     val deleteDownloadLabel = stringResource(R.string.library_menu_delete_download)

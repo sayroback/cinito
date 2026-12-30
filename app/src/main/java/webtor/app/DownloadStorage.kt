@@ -130,6 +130,13 @@ data class DownloadEntry(
         directPlay -> "Por internet"
         else -> "Descargando"
     }
+
+    /** User-visible state label aware of saved streaming torrents ("En vivo · 0 GB"). */
+    fun streamingStateLabel(isSavedTorrent: Boolean): String = when {
+        isSavedTorrent && directPlay && engineId == null && error == null && !controlsBusy() ->
+            "En vivo · 0 GB"
+        else -> stateLabel()
+    }
 }
 
 fun shouldSkipStartupRestore(entry: DownloadEntry): Boolean =

@@ -198,7 +198,7 @@ private fun CastTransportRow(
     val isPlaying = castState.status == CastPlaybackStatus.Playing
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs, Alignment.CenterHorizontally),
+        horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (castState.hasPreviousEpisode) {
@@ -213,11 +213,12 @@ private fun CastTransportRow(
             description = stringResource(R.string.cast_seek_back),
             forward = false,
             onStep = onStep,
+            size = 56.dp,
         )
         FilledIconButton(
             onClick = onTogglePlayPause,
             modifier = Modifier
-                .size(CinemaSizes.transportPrimary)
+                .size(64.dp)
                 .semantics { role = Role.Button },
             shape = CircleShape,
             colors = IconButtonDefaults.filledIconButtonColors(
@@ -229,7 +230,7 @@ private fun CastTransportRow(
                 imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                 contentDescription = stringResource(if (isPlaying) R.string.cast_pause else R.string.cast_play),
                 modifier = Modifier
-                    .size(28.dp)
+                    .size(30.dp)
                     .then(if (!isPlaying) Modifier.offset(x = 2.dp) else Modifier),
             )
         }
@@ -238,6 +239,7 @@ private fun CastTransportRow(
             description = stringResource(R.string.cast_seek_forward),
             forward = true,
             onStep = onStep,
+            size = 56.dp,
         )
         if (castState.hasNextEpisode) {
             TransportButton(
@@ -257,7 +259,7 @@ private fun TransportButton(
 ) {
     IconButton(
         onClick = onClick,
-        modifier = Modifier.size(CinemaSizes.touchMin),
+        modifier = Modifier.size(56.dp),
     ) {
         Icon(
             imageVector = icon,

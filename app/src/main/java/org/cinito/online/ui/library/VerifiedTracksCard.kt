@@ -805,10 +805,13 @@ fun VerifiedTracksCard(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = if (canProbeNow) {
-                                "Cabecera de pistas aún no descargada del enjambre."
-                            } else {
-                                "Reanuda el torrent para leer las pistas reales del video."
+                            text = when {
+                                engineId.isNullOrBlank() && !contentUri.isNullOrBlank() ->
+                                    "No se pudieron leer las pistas de audio de este archivo."
+                                canProbeNow ->
+                                    "Cabecera de pistas aún no descargada del enjambre."
+                                else ->
+                                    "Reanuda el torrent para leer las pistas reales del video."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = CinemaColors.TextSecondary,

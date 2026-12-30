@@ -148,6 +148,17 @@ object CastDeviceProfileResolver {
             }
         }
         if (device.protocol == CastProtocol.GoogleCast) {
+            val isSmartTvBuiltInCast = combined.contains("webos") ||
+                combined.contains("[lg]") ||
+                combined.contains("lg tv") ||
+                combined.contains("samsung") ||
+                combined.contains("hisense") ||
+                combined.contains("tcl") ||
+                combined.contains("philips") ||
+                combined.contains("vizio")
+            if (isSmartTvBuiltInCast) {
+                return CastDeviceProfileKind.AndroidTvGeneric
+            }
             val isGoogleDongle = device.vendor == CastVendor.Google ||
                 LEGACY_CHROMECAST_MODELS.any { combined.contains(it) }
             if (isGoogleDongle) {

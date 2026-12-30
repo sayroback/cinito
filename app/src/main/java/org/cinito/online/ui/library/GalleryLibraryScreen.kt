@@ -75,6 +75,7 @@ import org.cinito.online.ui.theme.CinemaSizes
 import org.cinito.online.ui.theme.CinemaSpacing
 import webtor.app.ContinueWatchingTarget
 import webtor.app.DownloadEntry
+import webtor.app.HistoryItem
 import webtor.app.PinScope
 import webtor.app.DownloadShelfState
 import webtor.app.ItemState
@@ -85,12 +86,17 @@ import webtor.app.local.continueTargetsWithLocals
 import webtor.app.transferRows
 import webtor.app.LibraryFilter
 import webtor.app.LibrarySort
+import webtor.app.SAVED_TITLE_BT_PREFIX
 import webtor.app.SavedFile
+import webtor.app.SavedKind
 import webtor.app.SavedTitle
 import webtor.app.downloadShelfState
 import webtor.app.episodeProgressCounts
+import webtor.app.historyItems as deriveChronologicalHistoryItems
 import webtor.app.historyRows
+import webtor.app.isVideoName
 import webtor.app.myList
+import webtor.app.resumeFile
 import webtor.app.titleKey
 
 private const val ROOT_ROW_LIMIT = 15
@@ -149,12 +155,20 @@ fun GalleryLibraryScreen(
     onSeeAllOnPhone: (() -> Unit)? = null,
     /** «Buscar videos nuevos» of the «En este teléfono» See-All menu; null hides the entry. */
     onScanLocalFolder: (() -> Unit)? = null,
+    // ---- Chronological per-episode/per-file playback history ----
+    historyItems: List<HistoryItem> = emptyList(),
+    onPlayHistoryItem: ((HistoryItem) -> Unit)? = null,
+    onOpenHistoryItem: ((HistoryItem) -> Unit)? = null,
+    onRemoveHistoryItem: ((HistoryItem) -> Unit)? = null,
 ) {
     val continueTargets = remember(rawEntries, localShelf.items, hideAdult) {
         continueTargetsWithLocals(rawEntries, localShelf.items, hideAdult = hideAdult, limit = CONTINUE_ROW_LIMIT)
     }
     val myListTitles = remember(savedTitles, hideAdult) {
         savedTitles.myList(hideAdult = hideAdult, limit = ROOT_ROW_LIMIT)
+    }
+    val chronologicalHistory = remember(historyItems, hideAdult) {
+        historyItems.deriveChronologicalHistoryItems(hideAdult = hideAdult, limit = ROOT_ROW_LIMIT)
     }
     val historyEntries = remember(rawEntries, hideAdult) {
         rawEntries.historyRows(hideAdult = hideAdult, limit = ROOT_ROW_LIMIT)
@@ -181,11 +195,16 @@ fun GalleryLibraryScreen(
     }
 
     val cardsByKey = remember(cards) { cards.associateBy { it.entry.key } }
+    val localsByKey = remember(localShelf.items) { localShelf.items.associateBy { it.key } }
     val entriesByTitleKey = remember(rawEntries) { rawEntries.groupBy(::titleKey) }
+    val entriesByInfoHash = remember(rawEntries) { rawEntries.associateBy { it.key.lowercase() } }
     val savedTitleKeys = remember(savedTitles) { savedTitles.map { it.key }.toSet() }
 
     var activeMenuTarget by remember { mutableStateOf<LibraryCardMenuTarget?>(null) }
     var phoneSeeAll by rememberSaveable { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(phoneItems.isEmpty()) {
+        if (phoneItems.isEmpty()) phoneSeeAll = false
+    }
 
     val openEntryDetails: (DownloadEntry) -> Unit = { entry ->
         if (onOpenEntry != null) {
@@ -204,11 +223,24 @@ fun GalleryLibraryScreen(
         }
     }
 
+    val resolveSavedTitleEntries: (SavedTitle) -> List<DownloadEntry> = { saved ->
+        if (saved.kind == SavedKind.TORRENT) {
+            val hash = saved.torrent?.infohash?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                ?: saved.key.removePrefix(SAVED_TITLE_BT_PREFIX)
+                    .lowercase()
+                    .takeIf { saved.key.startsWith(SAVED_TITLE_BT_PREFIX) }
+            val byHash = hash?.let { entriesByInfoHash[it] }
+            if (byHash != null) listOf(byHash) else entriesByTitleKey[saved.key].orEmpty()
+        } else {
+            entriesByTitleKey[saved.key].orEmpty()
+        }
+    }
+
     val openSavedTitleDetails: (SavedTitle) -> Unit = { saved ->
         if (onOpenSavedTitle != null) {
             onOpenSavedTitle(saved)
         } else {
-            entriesByTitleKey[saved.key]?.firstOrNull()?.let(openEntryDetails)
+            resolveSavedTitleEntries(saved).firstOrNull()?.let(openEntryDetails)
         }
     }
 
@@ -237,7 +269,9 @@ fun GalleryLibraryScreen(
         { entry, continueFile, includeRemoveContinue ->
             val playFile = continueFile
                 ?: cardsByKey[entry.key]?.primaryPlayFile
-                ?: entry.files.firstOrNull { it.index in entry.selected || it.isVerifiedComplete }
+                ?: entry.resumeFile()
+                ?: entry.files.firstOrNull { (it.name.isVideoName() || it.path.isVideoName()) && (it.index in entry.selected || it.isVerifiedComplete) }
+                ?: entry.files.firstOrNull { it.name.isVideoName() || it.path.isVideoName() }
             // The delete action follows the ORIGIN of the bytes (ItemState), not `!directPlay` alone:
             // a sample («directPlay») has nothing to delete, a transfer or finished download does.
             entryCardActions(
@@ -261,11 +295,13 @@ fun GalleryLibraryScreen(
         }
 
     val buildSavedTitleActions: (SavedTitle) -> LibraryCardActions = { saved ->
-        val matchingEntries = entriesByTitleKey[saved.key].orEmpty()
+        val matchingEntries = resolveSavedTitleEntries(saved)
         val primaryEntry = matchingEntries.firstOrNull()
         val playFile = primaryEntry?.let { entry ->
             cardsByKey[entry.key]?.primaryPlayFile
-                ?: entry.files.firstOrNull { it.index in entry.selected || it.isVerifiedComplete }
+                ?: entry.resumeFile()
+                ?: entry.files.firstOrNull { (it.name.isVideoName() || it.path.isVideoName()) && (it.index in entry.selected || it.isVerifiedComplete) }
+                ?: entry.files.firstOrNull { it.name.isVideoName() || it.path.isVideoName() }
         }
         val videoFiles = matchingEntries.flatMap { e ->
             e.files.filter { it.name.isVideoName() || it.path.isVideoName() }
@@ -310,7 +346,10 @@ fun GalleryLibraryScreen(
             onOpenEntry = openEntryDetails,
             callbacks = localCallbacks,
             onBack = { phoneSeeAll = false },
-            onScanFolder = onScanLocalFolder,
+            onScanFolder = onScanLocalFolder?.takeIf {
+                localShelf.scan.folder != LocalFolderStatus.NoFolder &&
+                    localShelf.scan.folder != LocalFolderStatus.NeedsVolumeAck
+            },
             onOpenMenu = { title, subtitle, actions ->
                 activeMenuTarget = LibraryCardMenuTarget(title = title, subtitle = subtitle, actions = actions)
             },
@@ -362,8 +401,8 @@ fun GalleryLibraryScreen(
             )
         }
 
-        val allRowsEmpty = continueTargets.isEmpty() &&
-            myListTitles.isEmpty() &&
+        val allRowsEmpty = myListTitles.isEmpty() &&
+            chronologicalHistory.isEmpty() &&
             historyEntries.isEmpty() &&
             activeOrErrorDownloads.isEmpty() &&
             phoneItems.isEmpty() &&
@@ -408,22 +447,59 @@ fun GalleryLibraryScreen(
                     }
                 }
 
-                if (continueTargets.isNotEmpty()) {
-                    item(key = "row_continue_watching") {
-                        ContinueWatchingRowSection(
-                            targets = continueTargets,
-                            metadataMap = metadataMap,
-                            onPlay = onQuickPlay,
-                            buildActions = { target ->
-                                buildEntryActions(target.entry, target.file, true)
+                if (chronologicalHistory.isNotEmpty()) {
+                    item(key = "row_history") {
+                        HistoryItemRowSection(
+                            items = chronologicalHistory,
+                            onSeeAll = onSeeAllHistory,
+                            onClick = { item ->
+                                if (onPlayHistoryItem != null) {
+                                    onPlayHistoryItem(item)
+                                } else {
+                                    onOpenHistoryItem?.invoke(item)
+                                }
                             },
-                            onOpenMenu = { target, actions ->
-                                val parsed = MediaTitleParser.parse(target.entry.title)
-                                val displayTitle = target.entry.media?.title?.takeIf { it.isNotBlank() }
+                            buildActions = { item ->
+                                LibraryCardActions(
+                                    isWatched = item.completed,
+                                    onPlay = onPlayHistoryItem?.let { cb -> { cb(item) } },
+                                    onOpenDetails = onOpenHistoryItem?.let { cb -> { cb(item) } },
+                                    onRemoveFromHistory = onRemoveHistoryItem?.let { cb -> { cb(item) } },
+                                )
+                            },
+                            onOpenMenu = { item, actions ->
+                                val epSubtitle = if (item.season != null && item.episode != null) {
+                                    val ep = "T${item.season} E${item.episode}"
+                                    if (!item.episodeTitle.isNullOrBlank()) "$ep · ${item.episodeTitle}" else ep
+                                } else {
+                                    item.quality ?: item.year?.toString()
+                                }
+                                activeMenuTarget = LibraryCardMenuTarget(
+                                    title = item.title,
+                                    subtitle = epSubtitle,
+                                    actions = actions,
+                                )
+                            },
+                        )
+                    }
+                } else if (historyEntries.isNotEmpty()) {
+                    item(key = "row_history") {
+                        EntryPosterRowSection(
+                            sectionTitle = stringResource(R.string.library_row_history),
+                            entries = historyEntries,
+                            rawEntries = rawEntries,
+                            metadataMap = metadataMap,
+                            hideAdult = hideAdult,
+                            onSeeAll = onSeeAllHistory,
+                            onClick = openEntryDetails,
+                            buildActions = { entry -> buildEntryActions(entry, null, false) },
+                            onOpenMenu = { entry, actions ->
+                                val parsed = MediaTitleParser.parse(entry.title)
+                                val displayTitle = entry.media?.title?.takeIf { it.isNotBlank() }
                                     ?: parsed.cleanTitle
                                 activeMenuTarget = LibraryCardMenuTarget(
                                     title = displayTitle,
-                                    subtitle = target.file.name.takeIf { it.isNotBlank() },
+                                    subtitle = (entry.media?.year ?: parsed.year)?.toString(),
                                     actions = actions,
                                 )
                             },
@@ -435,9 +511,7 @@ fun GalleryLibraryScreen(
                     item(key = "row_my_list") {
                         MyListRowSection(
                             titles = myListTitles,
-                            rawEntries = rawEntries,
-                            hideAdult = hideAdult,
-                            entriesByTitleKey = entriesByTitleKey,
+                            resolveEntries = resolveSavedTitleEntries,
                             onSeeAll = onSeeAllMyList,
                             onClick = openSavedTitleDetails,
                             buildActions = buildSavedTitleActions,
@@ -503,31 +577,6 @@ fun GalleryLibraryScreen(
                                 activeMenuTarget = LibraryCardMenuTarget(
                                     title = title,
                                     subtitle = subtitle,
-                                    actions = actions,
-                                )
-                            },
-                        )
-                    }
-                }
-
-                if (historyEntries.isNotEmpty()) {
-                    item(key = "row_history") {
-                        EntryPosterRowSection(
-                            sectionTitle = stringResource(R.string.library_row_history),
-                            entries = historyEntries,
-                            rawEntries = rawEntries,
-                            metadataMap = metadataMap,
-                            hideAdult = hideAdult,
-                            onSeeAll = onSeeAllHistory,
-                            onClick = openEntryDetails,
-                            buildActions = { entry -> buildEntryActions(entry, null, false) },
-                            onOpenMenu = { entry, actions ->
-                                val parsed = MediaTitleParser.parse(entry.title)
-                                val displayTitle = entry.media?.title?.takeIf { it.isNotBlank() }
-                                    ?: parsed.cleanTitle
-                                activeMenuTarget = LibraryCardMenuTarget(
-                                    title = displayTitle,
-                                    subtitle = (entry.media?.year ?: parsed.year)?.toString(),
                                     actions = actions,
                                 )
                             },
@@ -675,27 +724,6 @@ private fun LibraryRootTopBar(
                     }
                     DropdownMenuItem(
                         leadingIcon = {
-                            Icon(Icons.Default.Download, contentDescription = null)
-                        },
-                        text = {
-                            val label = if (activeOrErrorDownloadCount > 0) {
-                                "${stringResource(R.string.library_row_downloads)} ($activeOrErrorDownloadCount)"
-                            } else {
-                                stringResource(R.string.library_row_downloads)
-                            }
-                            Text(
-                                text = label,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        onClick = {
-                            overflowExpanded = false
-                            onSeeAllDownloads()
-                        },
-                    )
-                    DropdownMenuItem(
-                        leadingIcon = {
                             Icon(Icons.Default.Add, contentDescription = null)
                         },
                         text = {
@@ -710,6 +738,27 @@ private fun LibraryRootTopBar(
                             onOpenAddSheet()
                         },
                     )
+                    DropdownMenuItem(
+                        leadingIcon = {
+                            Icon(Icons.Default.Download, contentDescription = null)
+                        },
+                        text = {
+                            val label = if (activeOrErrorDownloadCount > 0) {
+                                "${stringResource(R.string.library_menu_offline_downloads)} ($activeOrErrorDownloadCount)"
+                            } else {
+                                stringResource(R.string.library_menu_offline_downloads)
+                            }
+                            Text(
+                                text = label,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        onClick = {
+                            overflowExpanded = false
+                            onSeeAllDownloads()
+                        },
+                    )
                 }
             }
         } else {
@@ -721,20 +770,20 @@ private fun LibraryRootTopBar(
                         compact = true,
                     )
                 }
-                IconButton(
-                    onClick = onSeeAllDownloads,
-                    modifier = Modifier
-                        .sizeIn(
-                            minWidth = CinemaSizes.touchMin,
-                            minHeight = CinemaSizes.touchMin,
-                        )
-                        .semantics {
-                            contentDescription = downloadsDescription
-                        },
-                ) {
-                    BadgedBox(
-                        badge = {
-                            if (activeOrErrorDownloadCount > 0) {
+                if (activeOrErrorDownloadCount > 0) {
+                    IconButton(
+                        onClick = onSeeAllDownloads,
+                        modifier = Modifier
+                            .sizeIn(
+                                minWidth = CinemaSizes.touchMin,
+                                minHeight = CinemaSizes.touchMin,
+                            )
+                            .semantics {
+                                contentDescription = downloadsDescription
+                            },
+                    ) {
+                        BadgedBox(
+                            badge = {
                                 Badge(
                                     containerColor = if (hasErrorDownload) {
                                         CinemaColors.Danger
@@ -745,14 +794,14 @@ private fun LibraryRootTopBar(
                                 ) {
                                     Text(text = activeOrErrorDownloadCount.toString())
                                 }
-                            }
-                        },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Download,
-                            contentDescription = null,
-                            tint = CinemaColors.TextPrimary,
-                        )
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = null,
+                                tint = CinemaColors.TextPrimary,
+                            )
+                        }
                     }
                 }
                 IconButton(
@@ -864,9 +913,7 @@ private fun ContinueWatchingRowSection(
 @Composable
 private fun MyListRowSection(
     titles: List<SavedTitle>,
-    rawEntries: List<DownloadEntry>,
-    hideAdult: Boolean,
-    entriesByTitleKey: Map<String, List<DownloadEntry>>,
+    resolveEntries: (SavedTitle) -> List<DownloadEntry>,
     onSeeAll: () -> Unit,
     onClick: (SavedTitle) -> Unit,
     buildActions: (SavedTitle) -> LibraryCardActions,
@@ -886,10 +933,10 @@ private fun MyListRowSection(
                 items = titles,
                 key = { it.key },
             ) { saved ->
-                val matchingEntries = entriesByTitleKey[saved.key].orEmpty()
-                val counts = remember(matchingEntries, hideAdult) {
+                val matchingEntries = resolveEntries(saved)
+                val counts = remember(matchingEntries) {
                     if (matchingEntries.isNotEmpty()) {
-                        rawEntries.episodeProgressCounts(saved.key, hideAdult = hideAdult)
+                        episodeProgressCounts(matchingEntries)
                     } else {
                         null
                     }
@@ -906,6 +953,41 @@ private fun MyListRowSection(
                     indicator = indicator,
                     watchedEpisodes = counts?.watched ?: 0,
                     totalEpisodes = counts?.total ?: 0,
+                    actions = actions,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HistoryItemRowSection(
+    items: List<HistoryItem>,
+    onSeeAll: () -> Unit,
+    onClick: (HistoryItem) -> Unit,
+    buildActions: (HistoryItem) -> LibraryCardActions,
+    onOpenMenu: (HistoryItem, LibraryCardActions) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs)) {
+        LibrarySectionHeader(
+            title = stringResource(R.string.library_row_history),
+            itemCount = items.size,
+            onSeeAll = onSeeAll,
+        )
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = CinemaSpacing.screen),
+            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
+        ) {
+            items(
+                items = items,
+                key = { it.id },
+            ) { item ->
+                val actions = buildActions(item)
+                HistoryItemPosterCard(
+                    item = item,
+                    onClick = { onClick(item) },
+                    onMoreClick = { onOpenMenu(item, actions) },
+                    modifier = Modifier.width(CinemaSizes.posterRow),
                     actions = actions,
                 )
             }

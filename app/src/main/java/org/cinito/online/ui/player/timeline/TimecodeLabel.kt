@@ -41,6 +41,7 @@ internal fun TimecodeLabel(
     style: TextStyle,
     color: Color,
     modifier: Modifier = Modifier,
+    onDialogOpenChange: (Boolean) -> Unit = {},
 ) {
     var dialogOpen by remember { mutableStateOf(false) }
     val jumpLabel = stringResource(R.string.timeline_jump_click)
@@ -52,7 +53,10 @@ internal fun TimecodeLabel(
                 enabled = durationMs > 0L,
                 role = Role.Button,
                 onClickLabel = jumpLabel,
-                onClick = { dialogOpen = true },
+                onClick = {
+                    dialogOpen = true
+                    onDialogOpenChange(true)
+                },
             ),
         contentAlignment = Alignment.CenterStart,
     ) {
@@ -64,9 +68,13 @@ internal fun TimecodeLabel(
             durationMs = durationMs,
             onConfirm = { targetMs ->
                 dialogOpen = false
+                onDialogOpenChange(false)
                 onJumpTo(targetMs)
             },
-            onDismiss = { dialogOpen = false },
+            onDismiss = {
+                dialogOpen = false
+                onDialogOpenChange(false)
+            },
         )
     }
 }

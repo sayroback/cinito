@@ -127,7 +127,7 @@ object MediaTitleParser {
         }
 
         val cleanTitle = titleCandidate
-            .replace(Regex("""[-–:\s]+$"""), "")
+            .replace(Regex("""[-–:\s(\[{]+$"""), "")
             .replace(Regex("""\s{2,}"""), " ")
             .trim()
             .ifEmpty { raw.trim() }

@@ -55,6 +55,7 @@ class CastManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mediaServer = CastMediaServer(context, hostIpProvider = hostIpProvider)
     private val mediaPublisher = CastMediaPublisher(context, mediaServer, ioDispatcher)
+    private val remuxService: CastAudioRemuxService? = context?.let(::CastAudioRemuxService)
     private val discovery: CastDiscoveryManager? = context?.let { CastDiscoveryManager(it, networkClient) }
     private val ssapKeyStore: SsapKeyStore = context?.let(::SharedPrefsSsapKeyStore) ?: InMemorySsapKeyStore()
     private val driverRegistry = CastDriverRegistry(
@@ -214,6 +215,7 @@ class CastManager(
             }
             activeClient = client
             activeDeviceId = device.id
+            mediaServer.setLiveSubtitleCuesListener(0L, null)
 
             var failError: String? = null
             val ok = try {
@@ -361,9 +363,45 @@ class CastManager(
             }
             prevTeardown?.cancel()
 
-            val prepared = mediaPublisher.prepareAndPublish(
+            val deliveryPlan = CastRemuxPlanner.plan(
                 device = device,
                 media = media,
+                requestedAudioIndex = defaultAudioIdx,
+                advice = compat,
+            )
+            val effectiveMedia = if (deliveryPlan is CastDeliveryPlan.RemuxSelectedAudio && remuxService != null) {
+                CastLog.event(
+                    "Remux",
+                    "plan.execute",
+                    "audioIndex" to deliveryPlan.audioTrackIndex,
+                    "aac" to deliveryPlan.transcodeAudioToAac,
+                    "reason" to deliveryPlan.reason,
+                )
+                showCommandNotice("Preparando pista de audio compatible para ${device.name}…")
+                val remuxedFile = withContext(ioDispatcher) {
+                    remuxService.remux(
+                        sourceUri = media.sourceUri,
+                        audioTrackIndex = deliveryPlan.audioTrackIndex,
+                        transcodeAudioToAac = deliveryPlan.transcodeAudioToAac,
+                    )
+                }
+                if (sessionGeneration.get() != gen) return@launch
+                if (remuxedFile != null) {
+                    media.copy(
+                        sourceUri = android.net.Uri.fromFile(remuxedFile).toString(),
+                        mimeType = "video/mp4",
+                    )
+                } else {
+                    CastLog.w("Remux", "falling back to direct stream after remux returned null")
+                    media
+                }
+            } else {
+                media
+            }
+
+            val prepared = mediaPublisher.prepareAndPublish(
+                device = device,
+                media = effectiveMedia,
                 prefs = prefs,
                 defaultAudioIndex = defaultAudioIdx,
                 isStillCurrent = { sessionGeneration.get() == gen },
@@ -394,6 +432,18 @@ class CastManager(
             }
             activeClient = client
             activeDeviceId = device.id
+            if (client is GoogleCastClient && published.mkvSubtitleTracks.isNotEmpty()) {
+                val expectedMediaId = published.mediaId
+                mediaServer.setLiveSubtitleCuesListener(expectedMediaId) { cues ->
+                    if (connectionGeneration.get() == connGen && activeClient === client) {
+                        scope.launch(ioDispatcher) {
+                            CastCommandResult.run { client.sendLiveSubtitleCues(cues) }
+                        }
+                    }
+                }
+            } else {
+                mediaServer.setLiveSubtitleCuesListener(published.mediaId, null)
+            }
 
             val initialSubtitleCap = CastCapabilityPolicy.subtitleCapability(
                 device = device,
@@ -423,7 +473,7 @@ class CastManager(
                 client.connectAndLoad(
                     device = device,
                     mediaUrl = published.mediaUrl,
-                    mimeType = media.mimeType,
+                    mimeType = effectiveMedia.mimeType,
                     title = media.title,
                     positionMs = media.positionMs,
                     subtitles = published.subtitles,
@@ -744,6 +794,41 @@ class CastManager(
 
     fun selectAudioIndex(index: Int) {
         val snapshot = _session.value
+        val dev = snapshot.connectedDevice
+        val src = currentSource
+        if (snapshot.audioControlCapability != CastAudioControlCapability.NativeSwitch &&
+            dev != null &&
+            dev.protocol == CastProtocol.GoogleCast &&
+            snapshot.audioTracks.size > 1
+        ) {
+            if (src != null && mediaServer.canPatchMkvAudio()) {
+                CastLog.i("Manager", "selectAudioIndex($index): reloading Chromecast via in-place MKV track patch at ${snapshot.positionMs}ms")
+                showCommandNotice("Cambiando pista de audio…")
+                castMedia(
+                    device = dev,
+                    media = src.copy(
+                        positionMs = snapshot.positionMs,
+                        initialAudioIndex = index,
+                        initialSubtitleIndex = snapshot.activeSubtitleIndex,
+                        preserveInitialSubtitle = true,
+                    ),
+                )
+            } else if (src != null && src.isSourceFileComplete && remuxService != null) {
+                CastLog.i("Manager", "selectAudioIndex($index): reloading via phone-side remux at ${snapshot.positionMs}ms")
+                castMedia(
+                    device = dev,
+                    media = src.copy(
+                        positionMs = snapshot.positionMs,
+                        initialAudioIndex = index,
+                        initialSubtitleIndex = snapshot.activeSubtitleIndex,
+                        preserveInitialSubtitle = true,
+                    ),
+                )
+            } else {
+                showCommandNotice("Para cambiar la pista de audio en Chromecast, descarga el video completo.")
+            }
+            return
+        }
         when (snapshot.audioControlCapability) {
             CastAudioControlCapability.SingleTrack,
             CastAudioControlCapability.None,

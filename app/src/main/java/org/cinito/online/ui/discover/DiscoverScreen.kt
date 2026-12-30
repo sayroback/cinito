@@ -251,7 +251,9 @@ fun DiscoverScreen(
                     searchExpanded = true
                 }
             },
-            onRefresh = onRefresh,
+            onRefresh = {
+                if (isSearchMode) onSubmitCatalogSearch() else onRefresh()
+            },
         )
 
         if (!metadataEnabled) {

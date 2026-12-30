@@ -11,6 +11,9 @@ enum class DiagSubsystem {
     WEBOS,
     MEDIA_SERVER,
     ENGINE,
+    LIBRARY,
+    LOCAL_STORAGE,
+    PLAYER,
     APP,
 }
 

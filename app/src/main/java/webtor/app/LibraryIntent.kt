@@ -48,6 +48,27 @@ fun extractQuality(name: String): String? {
     return if (raw.equals("4k", ignoreCase = true)) "4K" else raw.lowercase(java.util.Locale.ROOT)
 }
 
+fun savedTorrentFromEntry(entry: DownloadEntry, now: Long): SavedTitle = SavedTitle(
+    key = savedTorrentKey(entry.key),
+    mediaId = entry.media?.id?.takeIf { it.isNotBlank() },
+    type = entry.media?.type,
+    title = entry.media?.title?.takeIf { it.isNotBlank() } ?: entry.title,
+    year = entry.media?.year,
+    posterUrl = entry.media?.posterUrl,
+    savedAt = now,
+    kind = SavedKind.TORRENT,
+    torrent = SavedTorrentMeta(
+        infohash = entry.key,
+        magnet = entry.source.takeIf { it.startsWith("magnet:", ignoreCase = true) }.orEmpty(),
+        releaseName = entry.title,
+        quality = extractQuality(entry.title),
+        sizeBytes = entry.total.takeIf { it > 0L },
+        season = entry.media?.season,
+        episode = entry.media?.episode,
+        fileCount = entry.files.size.takeIf { it > 0 },
+    ),
+)
+
 /**
  * The pin that "Descargar" / "＋ durante una muestra" create from [entry]: the exact release in use.
  * Null when the entry has no valid infohash.

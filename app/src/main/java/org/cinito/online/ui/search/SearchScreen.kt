@@ -132,6 +132,7 @@ fun SearchScreen(
     onChooseFilesResult: (TorrentSearchResult) -> Unit,
     /** All pinned versions (a free-text result is pinned under `bt:<infohash>`). */
     pins: List<PinnedSource> = emptyList(),
+    activeMediaId: String? = null,
     onTogglePin: ((TorrentSearchResult) -> Unit)? = null,
     onDownloadResult: ((TorrentSearchResult) -> Unit)? = null,
     onRemoveRecentQuery: (String) -> Unit,
@@ -139,6 +140,8 @@ fun SearchScreen(
     onReturnToCatalog: () -> Unit,
     onOpenMagnetSheet: () -> Unit,
     onScrollChanged: (Int, Int) -> Unit,
+    savedTorrentHashes: Set<String> = emptySet(),
+    onToggleSaveTorrent: ((TorrentSearchResult) -> Unit)? = null,
 ) {
     BackHandler(enabled = state.originCatalogTitle != null, onBack = onReturnToCatalog)
 
@@ -788,10 +791,13 @@ fun SearchScreen(
             items(displayResults, key = { it.id }) { res ->
                 val canInspect = res.description == null && !res.sourceRecordId.isNullOrBlank()
                 val isDownloaded = isResultInLibrary(res, library)
-                val pinKey = releaseTitleKey(null, res)
+                val isSavedTorrent = (res.normalizedInfoHash ?: res.infoHash)
+                    ?.lowercase(Locale.ROOT)
+                    ?.let { it in savedTorrentHashes } == true
+                val pinKey = releaseTitleKey(activeMediaId, res)
                 val pinState = releasePinState(
                     res,
-                    pinKey?.let { pinFor(pins, it, null, null) },
+                    pinKey?.let { pinFor(pins, it, state.activeSeasonHint, state.activeEpisodeHint) },
                     assessmentsById[res.id],
                 )
                 TorrentReleaseCard(
@@ -802,6 +808,8 @@ fun SearchScreen(
                     onTogglePin = onTogglePin?.let { fn -> { fn(res) } },
                     onDownload = onDownloadResult?.let { fn -> { fn(res) } },
                     onSearchOther = onRetrySearch,
+                    isSavedTorrent = isSavedTorrent,
+                    onToggleSaveTorrent = onToggleSaveTorrent?.let { cb -> { cb(res) } },
                     isEnriching = res.id in state.enrichingIds,
                     assessment = assessmentsById[res.id],
                     isTopRecommended = res.id == topRecommendedId,

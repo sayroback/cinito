@@ -8,8 +8,10 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -21,6 +23,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -43,6 +46,7 @@ fun AddSheet(
     destination: String = "Downloads/Webtor",
     existingEntry: DownloadEntry? = null, onOpenExisting: (() -> Unit)? = null,
     sourceFileName: String? = null,
+    onSaveTorrent: (() -> Unit)? = null,
 ) {
     val busy = draft?.busy == true
     BackHandler(enabled = !busy, onBack = onDismiss)
@@ -60,9 +64,11 @@ fun AddSheet(
     val hiddenByVideosOnly = if (videosOnly) files.count { !it.name.isVideoName() } else 0
     val storageKnown = freeBytes >= 0
     val insufficientSpace = storageKnown && freeBytes < selectedBytes
-    // Only a magnet can be saved before its file list arrives.
-    val canAddPending = !ready && draft != null && isMagnetLink(draft.source.trim()) && !busy && existingEntry == null && onDownload != null && engineReady
-    val canDownload = !busy && (ready && selection.isNotEmpty() && !insufficientSpace || canAddPending) && existingEntry == null && onDownload != null
+    // Pending magnets without peers can only be saved for live streaming (0 GB), never queued as offline downloads.
+    val canAddPending = !ready && draft != null && isMagnetLink(draft.source.trim()) && !busy && existingEntry == null && onSaveTorrent != null && engineReady
+    val canSaveTorrent = !busy && existingEntry == null && onSaveTorrent != null && (ready || (draft != null && isMagnetLink(draft.source.trim())))
+    val canStream = !busy && ready && selection.isNotEmpty() && existingEntry == null && onDirectPlay != null
+    val canDownload = !busy && ready && selection.isNotEmpty() && !insufficientSpace && existingEntry == null && onDownload != null
     Scaffold(
         modifier = Modifier.imePadding(),
         containerColor = MaterialTheme.colorScheme.background,
@@ -82,7 +88,7 @@ fun AddSheet(
             )
         },
         bottomBar = {
-            if (ready || existingEntry != null || canAddPending) Surface(
+            if (ready || existingEntry != null || canAddPending || canSaveTorrent) Surface(
                 color = MaterialTheme.colorScheme.background,
                 tonalElevation = 2.dp,
             ) {
@@ -90,12 +96,10 @@ fun AddSheet(
                     Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 20.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("$destination · ${if (storageKnown) "${formatBytes(freeBytes)} libres" else "Espacio disponible desconocido"}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     when {
                         existingEntry != null -> Text("Este torrent ya está en tu biblioteca.", style = MaterialTheme.typography.bodyMedium)
-                        insufficientSpace -> Text("No hay espacio suficiente para descargar ${formatBytes(selectedBytes)}.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                         selection.isEmpty() && ready -> Text("Selecciona al menos un archivo para continuar.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        canAddPending -> Text("Sin peers por ahora. Guarda este magnet para seguir intentando en segundo plano.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        canAddPending -> Text("Sin peers por ahora. Puedes guardar este magnet sin ocupar espacio.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (existingEntry != null) {
                         Button(
@@ -106,27 +110,54 @@ fun AddSheet(
                             Text("Abrir torrent en biblioteca")
                         }
                     } else {
-                        if (ready) Text(
-                            "Descargar guarda los archivos en tu carpeta de destino. Direct Play reproduce en memoria RAM sin ocupar disco completo.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                         Button(
-                            onClick = { if (directPlayDefault && ready) onDirectPlay?.invoke() else onDownload?.invoke() },
-                            enabled = if (directPlayDefault && ready) selection.isNotEmpty() && !busy else canDownload,
+                            onClick = { onDirectPlay?.invoke() },
+                            enabled = canStream,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         ) {
-                            Text(if (canAddPending) "Guardar y esperar peers" else if (directPlayDefault) "Ver ahora (Direct Play)" else "Descargar para ver sin conexión", maxLines = 1)
-                        }
-                        if (ready) OutlinedButton(
-                            onClick = { if (directPlayDefault) onDownload?.invoke() else onDirectPlay?.invoke() },
-                            enabled = !busy && selection.isNotEmpty() && (!directPlayDefault || !insufficientSpace),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
                             Text(
-                                if (directPlayDefault) "Descargar para ver sin conexión" else "Ver ahora (Direct Play)",
+                                stringResource(R.string.add_sheet_stream_now),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (onSaveTorrent != null) {
+                            OutlinedButton(
+                                onClick = onSaveTorrent,
+                                enabled = !busy,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            ) {
+                                Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    stringResource(R.string.add_sheet_save_torrent),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (onDownload != null) {
+                            TextButton(
+                                onClick = onDownload,
+                                enabled = canDownload,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            ) {
+                                Text(
+                                    stringResource(R.string.add_sheet_download_offline),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Text(
+                                text = if (insufficientSpace) {
+                                    "No hay espacio suficiente para descargar ${formatBytes(selectedBytes)} ($destination · ${formatBytes(freeBytes)} libres)."
+                                } else {
+                                    "$destination · ${if (storageKnown) "${formatBytes(freeBytes)} libres" else "Espacio disponible desconocido"}"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (insufficientSpace) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }

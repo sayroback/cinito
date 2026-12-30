@@ -120,6 +120,8 @@ fun CinemaPlayerScreen(
     onOpenExternalCast: () -> Unit,
     isInMyList: Boolean = false,
     onToggleMyList: (() -> Unit)? = null,
+    isSavedTorrent: Boolean = false,
+    onToggleSaveTorrent: (() -> Unit)? = null,
     downloadProgressPercent: Int? = null,
 ) {
     BackHandler {
@@ -226,7 +228,10 @@ fun CinemaPlayerScreen(
         }
     }
 
-    // Auto-hide controls safely without vanishing during timeline scrub, 2x hold, sheets, or end screen
+    var jumpDialogOpen by remember { mutableStateOf(false) }
+    var topMenuOpen by remember { mutableStateOf(false) }
+
+    // Auto-hide controls safely without vanishing during timeline scrub, 2x hold, sheets, menus, or dialogs
     LaunchedEffect(
         controlsVisible,
         state.isPlaying,
@@ -236,6 +241,8 @@ fun CinemaPlayerScreen(
         isScrubbing,
         state.isTempSpeedBoost,
         state.isEnded,
+        jumpDialogOpen,
+        topMenuOpen,
         interactTick,
     ) {
         val blocked = !controlsVisible ||
@@ -243,7 +250,9 @@ fun CinemaPlayerScreen(
             state.isInPipMode ||
             isScrubbing ||
             state.isTempSpeedBoost ||
-            state.isEnded
+            state.isEnded ||
+            jumpDialogOpen ||
+            topMenuOpen
         if (blocked) return@LaunchedEffect
         if (state.isLocked) {
             delay(2_400L)
@@ -610,48 +619,8 @@ fun CinemaPlayerScreen(
                     base
                 }
             } else null
-            if (p2pBufferingStatus != null) {
-                if (stalledSeconds >= 15) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = Color(0xC80B0D12),
-                        border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                CircularProgressIndicator(
-                                    color = CinemaColors.Primary,
-                                    strokeWidth = 2.5.dp,
-                                    modifier = Modifier.size(24.dp),
-                                )
-                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        text = p2pBufferingStatus.headline,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = CinemaColors.TextPrimary,
-                                    )
-                                    Text(
-                                        text = p2pBufferingStatus.detail,
-                                        style = MaterialTheme.typography.bodySmall.tabular(),
-                                        color = CinemaColors.Secondary,
-                                    )
-                                }
-                            }
-                            OutlinedButton(onClick = onBack) {
-                                Text("Cambiar fuente / Salir")
-                            }
-                        }
-                    }
-                } else {
-                    PlayerBufferingOverlay(status = p2pBufferingStatus)
-                }
+            if (p2pBufferingStatus != null && stalledSeconds < 15) {
+                PlayerBufferingOverlay(status = p2pBufferingStatus)
             }
 
             PlayerGestureHud(
@@ -671,15 +640,6 @@ fun CinemaPlayerScreen(
                 visible = state.isTempSpeedBoost,
                 modifier = Modifier.align(Alignment.TopCenter),
             )
-
-            state.errorMessage?.let { err ->
-                PlayerErrorCard(
-                    errorMessage = err,
-                    onRetry = { controller.retry() },
-                    onOpenExternal = onOpenExternalCast,
-                    onBack = onBack,
-                )
-            }
 
             PlayerLockedPill(
                 visible = controlsVisible && state.isLocked,
@@ -731,6 +691,7 @@ fun CinemaPlayerScreen(
                             interactTick++
                             onOpenCastDevices()
                         },
+                        onMenuOpenChange = { topMenuOpen = it },
                         onRequestPip = {
                             interactTick++
                             onRequestPip()
@@ -742,6 +703,13 @@ fun CinemaPlayerScreen(
                         modifier = barModifier,
                         isInMyList = isInMyList,
                         onToggleMyList = onToggleMyList?.let { toggle ->
+                            {
+                                interactTick++
+                                toggle()
+                            }
+                        },
+                        isSavedTorrent = isSavedTorrent,
+                        onToggleSaveTorrent = onToggleSaveTorrent?.let { toggle ->
                             {
                                 interactTick++
                                 toggle()
@@ -811,8 +779,13 @@ fun CinemaPlayerScreen(
                             interactTick++
                             desiredLandscape = !isLandscape
                         },
+                        onJumpDialogOpenChange = { jumpDialogOpen = it },
                     )
                 }
+
+                val showCenterTransport = nextPromptMode != NextEpisodePromptMode.AutoCountdown &&
+                    state.errorMessage == null &&
+                    !(p2pBufferingStatus != null && stalledSeconds >= 15)
 
                 if (isLandscape) {
                     Box(
@@ -821,7 +794,7 @@ fun CinemaPlayerScreen(
                             .background(Color(0x5A000000)),
                     ) {
                         topBar(Modifier.align(Alignment.TopCenter))
-                        if (nextPromptMode != NextEpisodePromptMode.AutoCountdown && state.errorMessage == null) {
+                        if (showCenterTransport) {
                             centerTransport(Modifier.align(Alignment.Center))
                         }
                         if (nextPromptMode != NextEpisodePromptMode.AutoCountdown) {
@@ -836,7 +809,7 @@ fun CinemaPlayerScreen(
                             .background(Color(0x5A000000)),
                         content = {
                             topBar(Modifier.layoutId("topBar"))
-                            if (nextPromptMode != NextEpisodePromptMode.AutoCountdown && state.errorMessage == null) {
+                            if (showCenterTransport) {
                                 centerTransport(Modifier.layoutId("centerTransport"))
                             }
                             if (nextPromptMode != NextEpisodePromptMode.AutoCountdown) {
@@ -875,6 +848,57 @@ fun CinemaPlayerScreen(
                         }
                     }
                 }
+            }
+
+            // Render stalled buffering & error cards ABOVE the controls scrim so their buttons are always tappable
+            if (p2pBufferingStatus != null && stalledSeconds >= 15) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xD80B0D12),
+                    border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
+                    modifier = Modifier.align(Alignment.Center),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                color = CinemaColors.Primary,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(24.dp),
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = p2pBufferingStatus.headline,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = CinemaColors.TextPrimary,
+                                )
+                                Text(
+                                    text = p2pBufferingStatus.detail,
+                                    style = MaterialTheme.typography.bodySmall.tabular(),
+                                    color = CinemaColors.Secondary,
+                                )
+                            }
+                        }
+                        OutlinedButton(onClick = onBack) {
+                            Text("Cambiar fuente / Salir")
+                        }
+                    }
+                }
+            }
+
+            state.errorMessage?.let { err ->
+                PlayerErrorCard(
+                    errorMessage = err,
+                    onRetry = { controller.retry() },
+                    onOpenExternal = onOpenExternalCast,
+                    onBack = onBack,
+                )
             }
 
             state.nextPlaylistItem?.let { nextItem ->

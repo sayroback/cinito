@@ -201,7 +201,12 @@ fun buildLocalItems(
             year = s.year ?: parsed.year,
             season = parsed.season,
             episode = parsed.episode,
-            folderName = if (picked) PICKED_FOLDER_LABEL else folderNames[s.key],
+            folderName = if (picked) {
+                PICKED_FOLDER_LABEL
+            } else {
+                folderNames[s.key]?.takeIf { it.isNotBlank() }
+                    ?: root?.treeDocId?.substringAfterLast(':')?.substringAfterLast('/')?.trim()?.takeIf { it.isNotBlank() }
+            },
             sizeBytes = s.size,
             positionMs = s.positionMs,
             durationMs = s.durationMs,

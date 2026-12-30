@@ -24,6 +24,8 @@ import org.cinito.online.cast.CastDevice
 import org.cinito.online.cast.CastManager
 import org.cinito.online.di.AppContainer
 import org.cinito.online.diagnostics.DeviceFingerprint
+import org.cinito.online.diagnostics.DiagLevel
+import org.cinito.online.diagnostics.DiagSubsystem
 import org.cinito.online.diagnostics.DiagnosticsService
 import org.cinito.online.metadata.AudioTrackProbeRepository
 import org.cinito.online.metadata.MetadataRepository
@@ -90,7 +92,16 @@ class WebtorApp : Application(), SingletonImageLoader.Factory {
         appSettings.setBackupPinsEnabled(enabled)
         if (::container.isInitialized) {
             runCatching { pinnedStore.applyBackupPreference() }
-                .onFailure { Log.w(EngineHost.TAG, "Could not move pinned versions between backup files", it) }
+                .onFailure {
+                    Log.w(EngineHost.TAG, "Could not move pinned versions between backup files", it)
+                    diagnosticsService.recordException(
+                        DiagSubsystem.LIBRARY,
+                        "backup_pins",
+                        "Could not move pinned versions between backup files",
+                        it,
+                        mapOf("enabled" to enabled.toString()),
+                    )
+                }
         }
     }
 
@@ -174,6 +185,7 @@ class WebtorApp : Application(), SingletonImageLoader.Factory {
             playbackLeases = playbackLeases,
             isNetworkAllowed = { host -> isAppNetworkAllowed(host) },
         )
+        installCrashDiagnosticsHandler()
         engine.start()
         session.start()
         observeCastForService()
@@ -184,7 +196,31 @@ class WebtorApp : Application(), SingletonImageLoader.Factory {
             session.updateNetworkState(snapshot)
         }
         runCatching { networkMonitor!!.start() }
-            .onFailure { Log.e(EngineHost.TAG, "Could not monitor network changes", it) }
+            .onFailure {
+                Log.e(EngineHost.TAG, "Could not monitor network changes", it)
+                diagnosticsService.recordException(
+                    DiagSubsystem.APP,
+                    "network_monitor",
+                    "Could not monitor network changes",
+                    it,
+                )
+            }
+    }
+
+    private fun installCrashDiagnosticsHandler() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                diagnosticsService.recordException(
+                    subsystem = DiagSubsystem.APP,
+                    area = "uncaught_crash",
+                    message = "Uncaught exception on thread ${thread.name}",
+                    throwable = throwable,
+                    fields = mapOf("thread" to thread.name),
+                )
+            }
+            previous?.uncaughtException(thread, throwable)
+        }
     }
 
     private fun observeCastForService() {

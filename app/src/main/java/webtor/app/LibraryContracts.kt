@@ -24,11 +24,19 @@ sealed interface ContinueWatchingTarget {
 /** Stable title identity: `media.id` when known, otherwise `"bt:" + infohash`. Never `lookupKey`. */
 fun titleKey(entry: DownloadEntry): String = deriveTitleKey(entry)
 
-/** "Mi lista": saved titles, newest `savedAt` first. */
-fun List<SavedTitle>.myList(hideAdult: Boolean, limit: Int = Int.MAX_VALUE): List<SavedTitle> =
-    deriveMyList(hideAdult, limit)
+/** "Mi lista": saved titles, newest `savedAt` first. Optional [kindFilter] filters Catalog vs Torrent. */
+fun List<SavedTitle>.myList(
+    hideAdult: Boolean,
+    limit: Int = Int.MAX_VALUE,
+    kindFilter: SavedKind? = null,
+): List<SavedTitle> =
+    deriveMyList(hideAdult, limit, kindFilter)
 
-/** "Historial": qualified entries (`lastPlayedAt != null`), one per [titleKey], newest `lastPlayedAt` first. */
+/** "Historial" (chronological per-episode/per-file log, NEVER collapsed by titleKey), newest `watchedAt` first. */
+fun List<HistoryItem>.historyItems(hideAdult: Boolean, limit: Int = Int.MAX_VALUE): List<HistoryItem> =
+    deriveHistoryItems(hideAdult, limit)
+
+/** Legacy entry-level history derivation (kept for compatibility with existing callers/tests). */
 fun List<DownloadEntry>.historyRows(hideAdult: Boolean, limit: Int = Int.MAX_VALUE): List<DownloadEntry> =
     deriveHistoryRows(hideAdult, limit)
 

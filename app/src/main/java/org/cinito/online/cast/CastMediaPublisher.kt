@@ -99,12 +99,68 @@ internal class CastMediaPublisher(
                 audioTracks = media.audioTracks,
                 activeAudioIndex = defaultAudioIndex,
                 subtitleKinds = subtitleKinds,
+                enableMkvAudioPatch = device.protocol == CastProtocol.GoogleCast,
             )
         } ?: return null
 
+        // For Chromecast streaming MKVs where embedded subs were not extracted to sidecar files,
+        // expose the MKV header's text subtitle tracks as live-pushed tracks (no extra torrent reads).
+        val finalPublished: CastPublishedMedia
+        val finalDefaultSubIdx: Int?
+        if (device.protocol == CastProtocol.GoogleCast &&
+            extractedItems.isEmpty() &&
+            published.mkvSubtitleTracks.isNotEmpty()
+        ) {
+            val baseIdx = LIVE_MKV_SUBTITLE_INDEX_BASE
+            val liveTracks = published.mkvSubtitleTracks.map { mkvSub ->
+                val langLabel = mkvSub.language
+                    ?.takeIf { it.isNotBlank() && !it.equals("und", ignoreCase = true) }
+                    ?.let { TrackLanguageFormatter.formatLanguage(it) }
+                val label = when {
+                    !mkvSub.name.isNullOrBlank() && langLabel != null &&
+                        !mkvSub.name.contains(langLabel, ignoreCase = true) -> "$langLabel · ${mkvSub.name}"
+                    !mkvSub.name.isNullOrBlank() -> mkvSub.name
+                    langLabel != null -> langLabel
+                    else -> "Subtítulo ${mkvSub.subIndex + 1}"
+                }
+                CastSubtitleTrack(
+                    index = baseIdx + mkvSub.subIndex,
+                    name = label,
+                    language = mkvSub.language,
+                    vttUrl = "",
+                    srtUrl = "",
+                    kind = CastSubtitleKind.NativeEmbedded,
+                    isTextBased = !mkvSub.isPgs,
+                )
+            }
+            val mergedSubtitles = published.subtitles + liveTracks
+            finalPublished = published.copy(subtitles = mergedSubtitles)
+            finalDefaultSubIdx = when {
+                media.preserveInitialSubtitle -> media.initialSubtitleIndex?.takeIf { idx ->
+                    mergedSubtitles.any { it.index == idx }
+                }
+                defaultSubIdx != null -> defaultSubIdx
+                !prefs.subtitlesEnabledByDefault -> null
+                else -> {
+                    val matched = liveTracks.firstOrNull { tr ->
+                        tr.language != null &&
+                            TrackLanguageFormatter.matchesLanguage(prefs.preferredSubtitleLanguage, tr.language)
+                    }
+                    matched?.index ?: liveTracks.firstOrNull()?.index
+                }
+            }
+        } else {
+            finalPublished = published
+            finalDefaultSubIdx = defaultSubIdx
+        }
+
         return PublishedCastPreparation(
-            published = published,
-            defaultSubtitleIndex = defaultSubIdx,
+            published = finalPublished,
+            defaultSubtitleIndex = finalDefaultSubIdx,
         )
+    }
+
+    companion object {
+        private const val LIVE_MKV_SUBTITLE_INDEX_BASE = 10_000
     }
 }

@@ -20,6 +20,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Button
@@ -63,6 +64,7 @@ fun PrepareScreen(
     directPlayDefault: Boolean = false,
     onPlayFile: ((Int) -> Unit)? = null,
     onRetry: (() -> Unit)? = null,
+    onSaveTorrent: (() -> Unit)? = null,
 ) {
     BackHandler(onBack = onCancel)
     val torrent = draft.torrent
@@ -71,7 +73,6 @@ fun PrepareScreen(
     val storageKnown = freeBytes >= 0
     val insufficientSpace = storageKnown && freeBytes < selectedSize
     val canChoose = ready && !draft.busy && draft.selected.isNotEmpty()
-    val canStart = canChoose && (directPlayDefault || !insufficientSpace)
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -107,11 +108,48 @@ fun PrepareScreen(
                         .padding(horizontal = CinemaSpacing.screen, vertical = CinemaSpacing.sm),
                     verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                 ) {
-                    if (storageKnown) {
+                    draft.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                    Button(
+                        onClick = onDirectPlay,
+                        enabled = canChoose,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = CinemaSizes.buttonPrimary),
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(CinemaSpacing.xs))
                         Text(
-                            stringResource(R.string.prepare_free_space, formatBytes(freeBytes)),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            stringResource(R.string.add_sheet_stream_now),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (onSaveTorrent != null) {
+                        OutlinedButton(
+                            onClick = onSaveTorrent,
+                            enabled = !draft.busy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = CinemaSizes.buttonPrimary),
+                        ) {
+                            Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(CinemaSpacing.xs))
+                            Text(
+                                stringResource(R.string.add_sheet_save_torrent),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    TextButton(
+                        onClick = onStart,
+                        enabled = canChoose && !insufficientSpace,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = CinemaSizes.buttonPrimary),
+                    ) {
+                        Text(
+                            stringResource(R.string.add_sheet_download_offline),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -122,35 +160,11 @@ fun PrepareScreen(
                             color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodySmall,
                         )
-                    }
-                    draft.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                    val downloadLabel = if (selectedSize > 0L) {
-                        stringResource(R.string.prepare_download_size, formatBytes(selectedSize))
-                    } else {
-                        stringResource(R.string.prepare_download_to_phone)
-                    }
-                    Button(
-                        onClick = if (directPlayDefault) onDirectPlay else onStart,
-                        enabled = canStart,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = CinemaSizes.buttonPrimary),
-                    ) {
+                    } else if (storageKnown) {
                         Text(
-                            if (directPlayDefault) stringResource(R.string.prepare_play) else downloadLabel,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = if (directPlayDefault) onStart else onDirectPlay,
-                        enabled = canChoose && (!directPlayDefault || !insufficientSpace),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = CinemaSizes.buttonPrimary),
-                    ) {
-                        Text(
-                            if (directPlayDefault) downloadLabel else stringResource(R.string.prepare_play),
+                            stringResource(R.string.prepare_free_space, formatBytes(freeBytes)),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )

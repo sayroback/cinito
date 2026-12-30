@@ -14,6 +14,12 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.Locale
 
+internal data class MkvStreamHook(
+    val headerIndex: MkvHeaderIndex,
+    val selectedAudioIndex: Int?,
+    val onSubtitleCues: ((List<LiveSubtitleCue>) -> Unit)? = null,
+)
+
 /**
  * HTTP/1.1 media, subtitle, and static asset responder used by [CastMediaServer].
  * Centralizes DLNA + CORS headers, loopback HTTP relay, ContentResolver range streaming,
@@ -51,6 +57,7 @@ internal class CastMediaHttpResponder(
         activeSubtitleSrtUrl: String?,
         isHead: Boolean,
         rangeHeader: String?,
+        mkvHook: MkvStreamHook? = null,
     ) {
         val source = sourceUri.orEmpty()
         if (source.isBlank()) {
@@ -58,12 +65,100 @@ internal class CastMediaHttpResponder(
             return
         }
         val scheme = runCatching { java.net.URI(source).scheme }.getOrNull()?.lowercase(Locale.ROOT)
-        // `file://` is refused: a source must be the loopback relay or a SAF/MediaStore document.
+        // `file://` is refused EXCEPT for canonical app-owned remux cache files under `cacheDir/cast_remux`.
         when (scheme) {
-            "http" -> relayLoopbackHttp(out, source, mimeType, activeSubtitleSrtUrl, isHead, rangeHeader)
-            "content" -> serveContentUri(out, Uri.parse(source), mimeType, activeSubtitleSrtUrl, isHead, rangeHeader)
+            "http" -> relayLoopbackHttp(out, source, mimeType, activeSubtitleSrtUrl, isHead, rangeHeader, mkvHook)
+            "content" -> serveContentUri(out, Uri.parse(source), mimeType, activeSubtitleSrtUrl, isHead, rangeHeader, mkvHook)
+            "file" -> serveRemuxCacheFile(out, source, mimeType, activeSubtitleSrtUrl, isHead, rangeHeader, mkvHook)
             else -> writeSimpleResponse(out, 400, "Unsupported Source")
         }
+    }
+
+    private fun serveRemuxCacheFile(
+        out: OutputStream,
+        sourceUri: String,
+        mimeType: String,
+        activeSubtitleSrtUrl: String?,
+        isHead: Boolean,
+        rangeHeader: String?,
+        mkvHook: MkvStreamHook?,
+    ) {
+        val cacheDir = context?.cacheDir
+        val targetFile = runCatching { java.io.File(java.net.URI(sourceUri)).canonicalFile }.getOrNull()
+        val allowedRoot = runCatching { cacheDir?.let { java.io.File(it, "cast_remux").canonicalFile } }.getOrNull()
+        if (targetFile == null || allowedRoot == null || !targetFile.path.startsWith(allowedRoot.path + java.io.File.separator) || !targetFile.isFile) {
+            writeSimpleResponse(out, 400, "Unsupported Source")
+            return
+        }
+        val pfd = runCatching {
+            android.os.ParcelFileDescriptor.open(targetFile, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+        }.getOrNull()
+        if (pfd == null) {
+            writeSimpleResponse(out, 404, "File Unavailable")
+            return
+        }
+        pfd.use { descriptor ->
+            serveDescriptor(
+                out = out,
+                uri = Uri.fromFile(targetFile),
+                fd = descriptor.fileDescriptor,
+                declaredSize = targetFile.length(),
+                mimeType = mimeType,
+                activeSubtitleSrtUrl = activeSubtitleSrtUrl,
+                isHead = isHead,
+                rangeHeader = rangeHeader,
+                mkvHook = mkvHook,
+            )
+        }
+    }
+
+    fun readRangeHead(sourceUri: String, maxBytes: Int = 256 * 1024): ByteArray? {
+        val parsed = runCatching { java.net.URI(sourceUri) }.getOrNull() ?: return null
+        if (!CastSafety.isAllowedSourceScheme(parsed.scheme)) return null
+        return when (parsed.scheme?.lowercase(Locale.ROOT)) {
+            "http" -> {
+                if (parsed.host != "127.0.0.1" && parsed.host != "localhost") return null
+                val req = Request.Builder()
+                    .url(sourceUri)
+                    .header("Range", "bytes=0-${maxBytes - 1}")
+                    .header("Connection", "close")
+                    .get()
+                    .build()
+                runCatching {
+                    localClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        resp.body?.byteStream()?.use { readUpTo(it, maxBytes) }
+                    }
+                }.getOrNull()
+            }
+            "content" -> runCatching {
+                context?.contentResolver?.openInputStream(Uri.parse(sourceUri))?.use { readUpTo(it, maxBytes) }
+            }.getOrNull()
+            else -> null
+        }
+    }
+
+    private fun readUpTo(input: InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (total < maxBytes) {
+            val want = minOf(buf.size, maxBytes - total)
+            val n = input.read(buf, 0, want)
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
+    }
+
+    fun readSubtitleAsWebVtt(item: PlaybackItem): String? {
+        val rawBytes = runCatching { readSmallSourceBytes(item.uri) }.getOrNull() ?: return null
+        return SubtitlePipelineService.convertBytes(
+            rawBytes = rawBytes,
+            fileName = item.name,
+            asWebVtt = true,
+        )
     }
 
     fun serveSubtitle(
@@ -193,6 +288,13 @@ internal class CastMediaHttpResponder(
         append("Connection: close\r\n\r\n")
     }
 
+    private fun parseContentRangeStart(contentRange: String?): Long {
+        if (contentRange.isNullOrBlank()) return 0L
+        // Format: "bytes <start>-<end>/<total>"
+        val afterBytes = contentRange.trim().substringAfter("bytes ", "")
+        return afterBytes.substringBefore('-').trim().toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+    }
+
     private fun relayLoopbackHttp(
         out: OutputStream,
         sourceUrl: String,
@@ -200,6 +302,7 @@ internal class CastMediaHttpResponder(
         activeSubtitleSrtUrl: String?,
         isHead: Boolean,
         rangeHeader: String?,
+        mkvHook: MkvStreamHook? = null,
     ) {
         val parsed = runCatching { java.net.URI(sourceUrl) }.getOrNull()
         if (parsed?.host != "127.0.0.1" && parsed?.host != "localhost") {
@@ -245,11 +348,34 @@ internal class CastMediaHttpResponder(
                 val stream = upResp.body?.byteStream()
                 if (stream != null) {
                     val buf = ByteArray(64 * 1024)
+                    var fileOffset = if (statusCode == 206) parseContentRangeStart(contentRange) else 0L
+                    val sniffer = mkvHook?.takeIf {
+                        it.headerIndex.subtitleTracks.isNotEmpty() && it.onSubtitleCues != null
+                    }?.let { MkvLiveStreamProcessor.ClusterSubtitleSniffer(it.headerIndex) }
                     try {
                         while (true) {
                             val read = stream.read(buf)
                             if (read <= 0) break
+                            if (mkvHook != null && mkvHook.selectedAudioIndex != null) {
+                                val masked = MkvLiveStreamProcessor.patchAudioTracksInPlace(
+                                    index = mkvHook.headerIndex,
+                                    selectedAudioIndex = mkvHook.selectedAudioIndex,
+                                    chunkStartOffset = fileOffset,
+                                    buffer = buf,
+                                    length = read,
+                                )
+                                if (masked > 0) {
+                                    CastLog.i("Server", "mkv.audio_patch selected=${mkvHook.selectedAudioIndex} masked=$masked offset=$fileOffset")
+                                }
+                            }
                             out.write(buf, 0, read)
+                            if (sniffer != null) {
+                                val cues = sniffer.feed(buf, read)
+                                if (cues.isNotEmpty()) {
+                                    mkvHook?.onSubtitleCues?.invoke(cues)
+                                }
+                            }
+                            fileOffset += read
                         }
                     } catch (_: IOException) {
                         // TV aborted stream connection on seek or stop
@@ -267,6 +393,7 @@ internal class CastMediaHttpResponder(
         activeSubtitleSrtUrl: String?,
         isHead: Boolean,
         rangeHeader: String?,
+        mkvHook: MkvStreamHook? = null,
     ) {
         val resolver = context?.contentResolver
         if (resolver == null) {
@@ -285,6 +412,7 @@ internal class CastMediaHttpResponder(
                     activeSubtitleSrtUrl = activeSubtitleSrtUrl,
                     isHead = isHead,
                     rangeHeader = rangeHeader,
+                    mkvHook = mkvHook,
                 )
             }
             return
@@ -304,6 +432,7 @@ internal class CastMediaHttpResponder(
                 activeSubtitleSrtUrl = activeSubtitleSrtUrl,
                 isHead = isHead,
                 rangeHeader = rangeHeader,
+                mkvHook = mkvHook,
             )
         }
     }
@@ -317,6 +446,7 @@ internal class CastMediaHttpResponder(
         activeSubtitleSrtUrl: String?,
         isHead: Boolean,
         rangeHeader: String?,
+        mkvHook: MkvStreamHook? = null,
     ) {
         val totalLength = declaredSize.takeIf { it >= 0L } ?: queryContentSize(uri) ?: -1L
         if (totalLength <= 0L) {
@@ -336,7 +466,7 @@ internal class CastMediaHttpResponder(
             )
             out.write(header.toByteArray(Charsets.ISO_8859_1))
             if (!isHead) {
-                runCatching { FileInputStream(fd).use { fis -> copyBounded(fis, out, Long.MAX_VALUE) } }
+                runCatching { FileInputStream(fd).use { fis -> copyBounded(fis, out, Long.MAX_VALUE, 0L, mkvHook) } }
             }
             runCatching { out.flush() }
             return
@@ -366,7 +496,7 @@ internal class CastMediaHttpResponder(
                 runCatching {
                     FileInputStream(fd).use { fis ->
                         fis.channel.position(range.first)
-                        copyBounded(fis, out, len)
+                        copyBounded(fis, out, len, range.first, mkvHook)
                     }
                 }
             }
@@ -384,7 +514,7 @@ internal class CastMediaHttpResponder(
             )
             out.write(header.toByteArray(Charsets.ISO_8859_1))
             if (!isHead) {
-                runCatching { FileInputStream(fd).use { fis -> copyBounded(fis, out, totalLength) } }
+                runCatching { FileInputStream(fd).use { fis -> copyBounded(fis, out, totalLength, 0L, mkvHook) } }
             }
             runCatching { out.flush() }
         }
@@ -413,14 +543,43 @@ internal class CastMediaHttpResponder(
         }
     }.getOrNull()
 
-    private fun copyBounded(input: InputStream, out: OutputStream, bytesToCopy: Long) {
+    private fun copyBounded(
+        input: InputStream,
+        out: OutputStream,
+        bytesToCopy: Long,
+        startOffset: Long = 0L,
+        mkvHook: MkvStreamHook? = null,
+    ) {
         val buf = ByteArray(64 * 1024)
         var remaining = bytesToCopy
+        var fileOffset = startOffset
+        val sniffer = mkvHook?.takeIf {
+            it.headerIndex.subtitleTracks.isNotEmpty() && it.onSubtitleCues != null
+        }?.let { MkvLiveStreamProcessor.ClusterSubtitleSniffer(it.headerIndex) }
         while (remaining > 0L) {
             val chunk = minOf(buf.size.toLong(), remaining).toInt()
             val n = input.read(buf, 0, chunk)
             if (n <= 0) break
+            if (mkvHook != null && mkvHook.selectedAudioIndex != null) {
+                val masked = MkvLiveStreamProcessor.patchAudioTracksInPlace(
+                    index = mkvHook.headerIndex,
+                    selectedAudioIndex = mkvHook.selectedAudioIndex,
+                    chunkStartOffset = fileOffset,
+                    buffer = buf,
+                    length = n,
+                )
+                if (masked > 0) {
+                    CastLog.i("Server", "mkv.audio_patch selected=${mkvHook.selectedAudioIndex} masked=$masked offset=$fileOffset")
+                }
+            }
             out.write(buf, 0, n)
+            if (sniffer != null) {
+                val cues = sniffer.feed(buf, n)
+                if (cues.isNotEmpty()) {
+                    mkvHook?.onSubtitleCues?.invoke(cues)
+                }
+            }
+            fileOffset += n
             remaining -= n
         }
     }

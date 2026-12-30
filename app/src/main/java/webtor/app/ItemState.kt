@@ -277,6 +277,7 @@ data class ItemState(
                 }
                 safe += MenuEntry(MenuAction.SearchData, ItemStateText.SEARCH_DATA)
                 safe += myList
+                safe += MenuEntry(MenuAction.Details, ItemStateText.DETAILS)
                 destructive += MenuEntry(
                     MenuAction.RemoveFromLibrary,
                     ItemStateText.REMOVE_FROM_LIBRARY,

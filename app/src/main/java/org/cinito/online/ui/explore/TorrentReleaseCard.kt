@@ -16,12 +16,15 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.BookmarkAdded
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
@@ -35,10 +38,11 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -138,6 +142,10 @@ fun TorrentReleaseCard(
     onDownload: (() -> Unit)? = null,
     /** Moves focus to «Buscar otra» when the pinned release is dead (set by the host list, once). */
     onSearchOther: (() -> Unit)? = null,
+    /** True when this torrent is saved for 0 GB instant streaming. */
+    isSavedTorrent: Boolean = false,
+    /** Toggles saving this torrent for 0 GB instant streaming; null hides the Save button. */
+    onToggleSaveTorrent: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val app = remember(context) { context.applicationContext as WebtorApp }
@@ -271,6 +279,15 @@ fun TorrentReleaseCard(
                                 icon = Icons.Default.PushPin,
                                 text = stringResource(R.string.release_badge_pinned),
                                 tint = if (pinState == ReleasePinState.Dead) CinemaColors.Danger else CinemaColors.PrimarySoft,
+                            )
+                        }
+                    }
+                    if (isSavedTorrent) {
+                        item(key = "saved_torrent") {
+                            ReleaseStateBadge(
+                                icon = Icons.Default.Bolt,
+                                text = stringResource(R.string.release_badge_saved_torrent),
+                                tint = CinemaColors.PrimarySoft,
                             )
                         }
                     }
@@ -437,16 +454,9 @@ fun TorrentReleaseCard(
 
             Spacer(Modifier.height(CinemaSpacing.sm))
 
-            // Row D (v2): Reproducir · Descargar · Fijar versión · ⋮ — every target ≥ 48 dp (R-A11Y-13).
+            // Row D (streaming-first): Reproducir · Guardar (0 GB) · ⋮ (with Fijar & Descargar sin conexión) — every target ≥ 48 dp (R-A11Y-13).
             val largeFont = LocalDensity.current.fontScale > 1.15f
             val playText = stringResource(if (isCastingToTv) R.string.release_play_on_tv else R.string.release_play)
-            val downloadText = stringResource(
-                when {
-                    isDownloaded -> R.string.release_downloaded
-                    isDownloading -> R.string.release_downloading
-                    else -> R.string.release_download
-                },
-            )
             val canProbeAudio = verifiedProbe == null && result.magnetUri.isNotBlank()
             val audioTrackKey = resolvedHash?.let { AudioTrackProbeRepository.hashPrimaryKey(it) }
                 ?: "magnet:${result.magnetUri.hashCode()}"
@@ -474,31 +484,65 @@ fun TorrentReleaseCard(
                     )
                 }
             }
-            val downloadButton: @Composable (Modifier) -> Unit = { m ->
-                FilledTonalButton(
-                    onClick = actionDownload,
-                    modifier = m.heightIn(min = CinemaSizes.touchMin),
-                    shape = RoundedCornerShape(CinemaRadius.sm),
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = CinemaColors.SurfaceElevated,
-                        contentColor = CinemaColors.TextPrimary,
-                    ),
-                    border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
-                    contentPadding = PaddingValues(horizontal = CinemaSpacing.xs, vertical = CinemaSpacing.xs),
-                ) {
-                    Text(
-                        text = downloadText,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+            val saveButton: @Composable (Modifier) -> Unit = { m ->
+                val saveIcon = if (isSavedTorrent) Icons.Default.BookmarkAdded else Icons.Default.Bolt
+                val saveLabel = stringResource(
+                    if (isSavedTorrent) R.string.release_saved_torrent else R.string.release_save_torrent,
+                )
+                if (isSavedTorrent) {
+                    FilledTonalButton(
+                        onClick = { onToggleSaveTorrent?.invoke() },
+                        modifier = m.heightIn(min = CinemaSizes.touchMin),
+                        shape = RoundedCornerShape(CinemaRadius.sm),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = CinemaColors.PrimaryMuted,
+                            contentColor = CinemaColors.PrimarySoft,
+                        ),
+                        border = BorderStroke(1.dp, CinemaColors.Primary.copy(alpha = 0.45f)),
+                        contentPadding = PaddingValues(horizontal = CinemaSpacing.sm, vertical = CinemaSpacing.xs),
+                    ) {
+                        Icon(
+                            imageVector = saveIcon,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(CinemaSpacing.xxs))
+                        Text(
+                            text = saveLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = { onToggleSaveTorrent?.invoke() },
+                        modifier = m.heightIn(min = CinemaSizes.touchMin),
+                        shape = RoundedCornerShape(CinemaRadius.sm),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = CinemaColors.TextPrimary,
+                        ),
+                        border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
+                        contentPadding = PaddingValues(horizontal = CinemaSpacing.sm, vertical = CinemaSpacing.xs),
+                    ) {
+                        Icon(
+                            imageVector = saveIcon,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(CinemaSpacing.xxs))
+                        Text(
+                            text = saveLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
-            val trailing: @Composable () -> Unit = {
-                if (onTogglePin != null) {
-                    ReleasePinToggle(pinState = pinState, onToggle = onTogglePin)
-                }
+            val overflowMenu: @Composable () -> Unit = {
                 ReleaseOverflowMenu(
                     expanded = menuExpanded,
                     onExpandedChange = { menuExpanded = it },
@@ -520,6 +564,11 @@ fun TorrentReleaseCard(
                             }
                         }
                     },
+                    pinState = pinState,
+                    onTogglePin = onTogglePin,
+                    isDownloaded = isDownloaded,
+                    isDownloading = isDownloading,
+                    onDownload = actionDownload,
                 )
             }
 
@@ -530,13 +579,17 @@ fun TorrentReleaseCard(
                         horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                     ) {
                         playButton(Modifier.weight(1f))
-                        downloadButton(Modifier.weight(1f))
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.End,
-                    ) { trailing() }
+                        horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs, Alignment.End),
+                    ) {
+                        if (onToggleSaveTorrent != null) {
+                            saveButton(Modifier.weight(1f))
+                        }
+                        overflowMenu()
+                    }
                 }
             } else {
                 Row(
@@ -545,8 +598,10 @@ fun TorrentReleaseCard(
                     horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                 ) {
                     playButton(Modifier.weight(1f))
-                    downloadButton(Modifier.weight(1f))
-                    trailing()
+                    if (onToggleSaveTorrent != null) {
+                        saveButton(Modifier)
+                    }
+                    overflowMenu()
                 }
             }
 
@@ -554,42 +609,6 @@ fun TorrentReleaseCard(
                 ReleasePinDeadLine(onSearchOther = onSearchOther)
             }
         }
-    }
-}
-
-/** «Fijar versión» toggle: PushPin, its own state, 48 dp, never the Mi lista bookmark. */
-@Composable
-private fun ReleasePinToggle(pinState: ReleasePinState, onToggle: () -> Unit) {
-    val pinned = pinState != ReleasePinState.None
-    val label = stringResource(
-        when (pinState) {
-            ReleasePinState.None -> R.string.release_pin
-            ReleasePinState.Pinned -> R.string.release_pin_remove
-            ReleasePinState.Dead -> R.string.release_pin_remove
-        },
-    )
-    val stateText = stringResource(
-        if (pinned) R.string.release_pin_state_pinned else R.string.release_pin_state_none,
-    )
-    IconToggleButton(
-        checked = pinned,
-        onCheckedChange = { onToggle() },
-        modifier = Modifier
-            .sizeIn(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin)
-            .semantics {
-                contentDescription = label
-                stateDescription = stateText
-            },
-    ) {
-        Icon(
-            imageVector = if (pinned) Icons.Default.PushPin else Icons.Outlined.PushPin,
-            contentDescription = null,
-            tint = when (pinState) {
-                ReleasePinState.None -> CinemaColors.TextSecondary
-                ReleasePinState.Pinned -> CinemaColors.PrimarySoft
-                ReleasePinState.Dead -> CinemaColors.Danger
-            },
-        )
     }
 }
 
@@ -639,7 +658,18 @@ private fun ReleaseOverflowMenu(
     isProbingAudio: Boolean,
     audioProbeFailed: Boolean,
     onProbeAudio: () -> Unit,
+    pinState: ReleasePinState,
+    onTogglePin: (() -> Unit)?,
+    isDownloaded: Boolean,
+    isDownloading: Boolean,
+    onDownload: () -> Unit,
 ) {
+    val pinned = pinState != ReleasePinState.None
+    val downloadLabel = when {
+        isDownloaded -> "${stringResource(R.string.release_downloaded)} ✓"
+        isDownloading -> stringResource(R.string.release_downloading)
+        else -> stringResource(R.string.release_download_offline)
+    }
     Box {
         IconButton(
             onClick = { onExpandedChange(true) },
@@ -702,6 +732,46 @@ private fun ReleaseOverflowMenu(
                     },
                 )
             }
+            if (onTogglePin != null) {
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            stringResource(
+                                if (pinned) R.string.release_pin_remove else R.string.release_pin,
+                            ),
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = if (pinned) Icons.Default.PushPin else Icons.Outlined.PushPin,
+                            contentDescription = null,
+                            tint = when (pinState) {
+                                ReleasePinState.None -> CinemaColors.TextSecondary
+                                ReleasePinState.Pinned -> CinemaColors.PrimarySoft
+                                ReleasePinState.Dead -> CinemaColors.Danger
+                            },
+                        )
+                    },
+                    onClick = {
+                        onExpandedChange(false)
+                        onTogglePin()
+                    },
+                )
+            }
+            HorizontalDivider()
+            DropdownMenuItem(
+                text = { Text(downloadLabel) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (isDownloaded) Icons.Default.DownloadDone else Icons.Default.CloudDownload,
+                        contentDescription = null,
+                    )
+                },
+                onClick = {
+                    onExpandedChange(false)
+                    onDownload()
+                },
+            )
         }
     }
 }

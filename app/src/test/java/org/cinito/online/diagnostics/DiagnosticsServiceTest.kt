@@ -100,4 +100,41 @@ class DiagnosticsServiceTest {
         assertTrue(parsed.events.isNotEmpty())
         assertTrue(parsed.events.size < 100)
     }
+
+    @Test
+    fun sanitizerRedactsMagnetsAndContentUrisWhilePreservingAuthority() {
+        val raw = "Failed opening content://com.android.externalstorage.documents/tree/primary%3AMovies/document/Secret.mkv " +
+            "for magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=PrivateName"
+        val cleaned = DiagnosticsSanitizer.sanitize(raw)
+
+        assertTrue(cleaned.contains("content://com.android.externalstorage.documents/<redacted>"))
+        assertTrue(cleaned.contains("<magnet>"))
+        assertFalse(cleaned.contains("Secret.mkv"))
+        assertFalse(cleaned.contains("PrivateName"))
+        assertFalse(cleaned.contains("0123456789abcdef0123456789abcdef01234567"))
+    }
+
+    @Test
+    fun recordExceptionCapturesRootCauseAndAppFramesSanitized() {
+        val service = DiagnosticsService(maxEvents = 10, nowMs = { 12_345L })
+        val root = IllegalStateException("bad uri content://com.android.providers.downloads.documents/document/1234")
+        val outer = RuntimeException("wrapper failed", root)
+
+        service.recordException(
+            subsystem = DiagSubsystem.LOCAL_STORAGE,
+            area = "local_delete",
+            message = "Delete failed",
+            throwable = outer,
+            fields = mapOf("authority" to "com.android.providers.downloads.documents"),
+        )
+
+        val evt = service.recentEvents().single()
+        assertEquals(DiagSubsystem.LOCAL_STORAGE, evt.subsystem)
+        assertEquals(DiagLevel.ERROR, evt.level)
+        assertEquals("RuntimeException", evt.fields["exception"])
+        assertTrue(evt.fields["rootCause"].orEmpty().contains("IllegalStateException"))
+        assertTrue(evt.fields["rootCause"].orEmpty().contains("content://com.android.providers.downloads.documents/<redacted>"))
+        assertFalse(evt.fields["rootCause"].orEmpty().contains("/document/1234"))
+        assertTrue(evt.fields["frames"].orEmpty().contains("DiagnosticsServiceTest"))
+    }
 }

@@ -154,7 +154,7 @@ internal fun PlaybackTrack(
 
     Box(
         modifier = modifier
-            .height(48.dp)
+            .height(56.dp)
             .onSizeChanged { trackWidthPx = it.width }
             .semantics {
                 contentDescription = label

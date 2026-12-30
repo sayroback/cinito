@@ -160,4 +160,35 @@ class HistoryEvictionTest {
         val evicted = historyEvictionKeys(entries, emptySet(), emptySet(), maxHistoryEntries = 1)
         assertEquals(setOf(hexKey(3)), evicted)
     }
+
+    @Test
+    fun protectedTorrentHashesAreNeverEvictedAndDoNotCountAgainstCap() {
+        val saved1 = hexKey(1)
+        val saved2 = hexKey(2)
+        val entries = listOf(
+            entry(key = saved1, lastPlayedAt = 1_000L),
+            entry(key = saved2.uppercase(), lastPlayedAt = 2_000L),
+            entry(key = hexKey(3), lastPlayedAt = 3_000L),
+            entry(key = hexKey(4), lastPlayedAt = 4_000L),
+        )
+        // 4 qualified entries total, but 2 are protected saved torrents -> only 2 count toward cap=2 -> no eviction.
+        val atCap = historyEvictionKeys(
+            entries = entries,
+            leasedKeys = emptySet(),
+            castProtectedKeys = emptySet(),
+            maxHistoryEntries = 2,
+            protectedTorrentHashes = setOf(saved1.uppercase(), saved2),
+        )
+        assertTrue(atCap.isEmpty())
+
+        // With cap=1, only unprotected oldest (hexKey(3)) is evicted; saved torrents remain untouched.
+        val overCap = historyEvictionKeys(
+            entries = entries,
+            leasedKeys = emptySet(),
+            castProtectedKeys = emptySet(),
+            maxHistoryEntries = 1,
+            protectedTorrentHashes = setOf(saved1.uppercase(), saved2),
+        )
+        assertEquals(setOf(hexKey(3)), overCap)
+    }
 }

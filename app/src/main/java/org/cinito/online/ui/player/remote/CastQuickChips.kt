@@ -123,7 +123,7 @@ private fun CastQuickChip(
     Surface(
         onClick = onClick,
         modifier = Modifier
-            .defaultMinSize(minHeight = CinemaSizes.buttonCompact)
+            .defaultMinSize(minHeight = CinemaSizes.touchMin)
             .semantics { role = Role.Button },
         shape = RoundedCornerShape(CinemaRadius.md),
         color = if (highlighted) CinemaColors.PrimaryMuted else CinemaColors.SurfaceElevated,
@@ -133,7 +133,7 @@ private fun CastQuickChip(
         ),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = CinemaSpacing.sm, vertical = CinemaSpacing.xxs),
+            modifier = Modifier.padding(horizontal = CinemaSpacing.md, vertical = CinemaSpacing.xs),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
         ) {

@@ -15,7 +15,7 @@ data class ParsedLocalName(
  */
 object LocalFilenameParser {
     private val EXTENSION = Regex("\\.(mp4|m4v|mkv|webm|mov|avi)$", RegexOption.IGNORE_CASE)
-    private val BRACKET_GROUPS = Regex("\\[[^\\]]*]|\\{[^}]*}")
+    private val BRACKET_GROUPS = Regex("\\[[^\\]]*\\]|\\{[^\\}]*\\}")
     private val SEASON_EPISODE = Regex("(?i)^s(\\d{1,2})[ ._-]?e(\\d{1,3})(?:e\\d{1,3})*$")
     private val ALT_SEASON_EPISODE = Regex("(?i)^(\\d{1,2})x(\\d{2,3})$")
     private val YEAR = Regex("^(?:\\(?(19\\d{2}|20\\d{2})\\)?)$")
@@ -30,8 +30,9 @@ object LocalFilenameParser {
     private const val MAX_TITLE = 120
 
     fun parse(fileName: String): ParsedLocalName {
-        val stem = fileName.replace(EXTENSION, "").replace(BRACKET_GROUPS, " ")
-        val spaced = if (stem.contains(' ')) stem else stem.replace('.', ' ').replace('_', ' ')
+        val rawStem = fileName.replace(EXTENSION, "")
+        val stem = rawStem.replace(BRACKET_GROUPS, " ")
+        val spaced = if (rawStem.contains(' ')) stem else stem.replace('.', ' ').replace('_', ' ')
         val tokens = spaced.split(Regex("[\\s]+")).filter { it.isNotBlank() }
         if (tokens.isEmpty()) return ParsedLocalName(cleanFallback(fileName), null)
 

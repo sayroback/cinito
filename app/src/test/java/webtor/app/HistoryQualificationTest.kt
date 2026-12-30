@@ -124,4 +124,74 @@ class HistoryQualificationTest {
 
         assertNull(legacyQualifiedAt(entry))
     }
+
+    @Test fun shouldDiscardOnExitProtectsSavedStreamingTorrents() {
+        val sample = DownloadEntry(
+            key = "0123456789012345678901234567890123456789",
+            title = "Saved Stream",
+            source = "magnet:?xt=urn:btih:0123456789012345678901234567890123456789",
+            metadata = "",
+            engineId = null,
+            destination = "En vivo · 0 GB",
+            files = emptyList(),
+            selected = emptySet(),
+            directPlay = true,
+            lastPlayedAt = null,
+        )
+
+        assertTrue(shouldDiscardOnExit(sample, leased = false, protectedByCast = false, isSavedTorrent = false))
+        assertFalse(shouldDiscardOnExit(sample, leased = false, protectedByCast = false, isSavedTorrent = true))
+    }
+
+    @Test fun startupSweepKeysSkipsSavedTorrentsCaseInsensitively() {
+        val savedKey = "abcdef0123456789abcdef0123456789abcdef01"
+        val unsavedKey = "1111111111111111111111111111111111111111"
+        val entries = listOf(
+            DownloadEntry(
+                key = savedKey,
+                title = "Saved Stream",
+                source = "magnet:?xt=urn:btih:$savedKey",
+                metadata = "",
+                engineId = null,
+                destination = "En vivo · 0 GB",
+                files = emptyList(),
+                selected = emptySet(),
+                directPlay = true,
+                lastPlayedAt = null,
+            ),
+            DownloadEntry(
+                key = unsavedKey,
+                title = "Ephemeral Sample",
+                source = "magnet:?xt=urn:btih:$unsavedKey",
+                metadata = "",
+                engineId = null,
+                destination = "En vivo · 0 GB",
+                files = emptyList(),
+                selected = emptySet(),
+                directPlay = true,
+                lastPlayedAt = null,
+            ),
+        )
+
+        val swept = startupSweepKeys(entries, protectedTorrentHashes = setOf(savedKey.uppercase()))
+        assertEquals(setOf(unsavedKey), swept)
+    }
+
+    @Test fun isHiddenSampleReturnsFalseForSavedTorrents() {
+        val sample = DownloadEntry(
+            key = "0123456789012345678901234567890123456789",
+            title = "Saved Stream",
+            source = "magnet:?xt=urn:btih:0123456789012345678901234567890123456789",
+            metadata = "",
+            engineId = null,
+            destination = "En vivo · 0 GB",
+            files = emptyList(),
+            selected = emptySet(),
+            directPlay = true,
+            lastPlayedAt = null,
+        )
+
+        assertTrue(isHiddenSample(sample, isSavedTorrent = false))
+        assertFalse(isHiddenSample(sample, isSavedTorrent = true))
+    }
 }

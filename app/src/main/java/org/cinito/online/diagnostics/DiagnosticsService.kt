@@ -50,6 +50,36 @@ class DiagnosticsService(
         }
     }
 
+    /**
+     * Records an exception with sanitized class, message, root cause and top app stack frames.
+     * Useful across beta flows and uncaught crash handlers without leaking private paths or secrets.
+     */
+    fun recordException(
+        subsystem: DiagSubsystem,
+        area: String,
+        message: String,
+        throwable: Throwable,
+        fields: Map<String, String> = emptyMap(),
+    ) {
+        val cause = generateSequence(throwable) { it.cause }.last()
+        val appFrames = throwable.stackTrace
+            .filter { f -> f.className.startsWith("org.cinito.") || f.className.startsWith("webtor.") }
+            .take(4)
+            .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+        val enriched = LinkedHashMap<String, String>(fields.size + 4).apply {
+            putAll(fields)
+            put("exception", throwable.javaClass.simpleName)
+            if (cause !== throwable) {
+                put("rootCause", "${cause.javaClass.simpleName}: ${cause.message.orEmpty()}")
+            }
+            if (appFrames.isNotEmpty()) {
+                put("frames", appFrames)
+            }
+        }
+        val detail = throwable.message?.takeIf { it.isNotBlank() }?.let { "$message: $it" } ?: message
+        record(subsystem, DiagLevel.ERROR, area, detail, enriched)
+    }
+
     fun recordDeviceSnapshot(device: DeviceFingerprint) {
         val sanitized = device.copy(
             host = DiagnosticsSanitizer.sanitize(device.host, maxLen = 128),

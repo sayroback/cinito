@@ -514,11 +514,7 @@ class ExploreCoordinator(
         }
         catalogSearchJob = scope.launch {
             val found = runCatchingNonCancellation {
-                when (_discover.value.categoryTab) {
-                    DiscoverCategoryTab.Movies -> metadataRepository.searchCatalog(clean, "movie")
-                    DiscoverCategoryTab.Series -> metadataRepository.searchCatalog(clean, "series")
-                    DiscoverCategoryTab.All -> metadataRepository.searchCatalogAll(clean)
-                }
+                metadataRepository.searchCatalogAll(clean)
             }.getOrDefault(emptyList())
             coroutineContext.ensureActive()
             _discover.update { cur ->
@@ -1590,6 +1586,7 @@ class ExploreCoordinator(
         orderedResults: List<TorrentSearchResult>? = null,
     ) {
         lastScanBatchSize = batchSize.coerceIn(1, 10)
+        if (orderedResults != null) lastSearchScanOrdered = orderedResults
         val runBatch = lastScanBatchSize
         android.util.Log.i("ScanCoord", "search scan start batch=$runBatch ignoreCheckpoint=$ignoreCheckpoint")
         val prober = swarmDiagnostics ?: return
@@ -1785,8 +1782,15 @@ class ExploreCoordinator(
     }
 
     fun resumeSearchScan() {
-        if (_search.value.swarmScan.status == SwarmScanStatus.Paused) {
-            startProgressiveSearchScan(batchSize = lastScanBatchSize, ignoreCheckpoint = false)
+        val snap = _search.value
+        if (snap.swarmScan.status == SwarmScanStatus.Paused) {
+            val validIds = snap.rawResults.mapTo(HashSet()) { it.id }
+            val anchored = lastSearchScanOrdered?.filter { it.id in validIds }?.takeIf { it.isNotEmpty() }
+            startProgressiveSearchScan(
+                batchSize = lastScanBatchSize,
+                ignoreCheckpoint = false,
+                orderedResults = anchored,
+            )
         }
     }
 
@@ -1796,6 +1800,7 @@ class ExploreCoordinator(
         orderedResults: List<TorrentSearchResult>? = null,
     ) {
         lastScanBatchSize = batchSize.coerceIn(1, 10)
+        if (orderedResults != null) lastDetailScanOrdered = orderedResults
         val runBatch = lastScanBatchSize
         val prober = swarmDiagnostics ?: return
         if (!prober.isAvailable) return
@@ -2012,8 +2017,15 @@ class ExploreCoordinator(
     }
 
     fun resumeDetailScan() {
-        if (_discover.value.activeDetail?.swarmScan?.status == SwarmScanStatus.Paused) {
-            startProgressiveDetailScan(batchSize = lastScanBatchSize, ignoreCheckpoint = false)
+        val detail = _discover.value.activeDetail
+        if (detail != null && detail.swarmScan.status == SwarmScanStatus.Paused) {
+            val validIds = detail.rawResults.mapTo(HashSet()) { it.id }
+            val anchored = lastDetailScanOrdered?.filter { it.id in validIds }?.takeIf { it.isNotEmpty() }
+            startProgressiveDetailScan(
+                batchSize = lastScanBatchSize,
+                ignoreCheckpoint = false,
+                orderedResults = anchored,
+            )
         }
     }
 
@@ -2329,6 +2341,8 @@ class ExploreCoordinator(
     )
 
     private var lastScanBatchSize = 5
+    private var lastSearchScanOrdered: List<TorrentSearchResult>? = null
+    private var lastDetailScanOrdered: List<TorrentSearchResult>? = null
 
     companion object {
         private const val DISCOVER_IN_MEMORY_TTL_MS = 4L * 3600L * 1000L

@@ -340,7 +340,15 @@ class LocalController(
     }
 
     private fun folderStatusFor(uri: String?, ack: Boolean): LocalFolderStatus {
-        if (uri.isNullOrBlank()) return LocalFolderStatus.NoFolder
+        if (uri.isNullOrBlank()) {
+            val extras = extraRoots()
+            if (extras.isEmpty()) return LocalFolderStatus.NoFolder
+            return if (extras.any { !it.isVolumeRoot || it.volumeRootAcknowledged }) {
+                LocalFolderStatus.Ready
+            } else {
+                LocalFolderStatus.NeedsVolumeAck
+            }
+        }
         val root = localRootFromTreeUri(uri, ack) ?: return LocalFolderStatus.Unavailable
         return if (root.isVolumeRoot && !root.volumeRootAcknowledged) LocalFolderStatus.NeedsVolumeAck
         else LocalFolderStatus.Ready

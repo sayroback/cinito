@@ -126,7 +126,7 @@ fun CastPlayPauseIconButton(
 ) {
     IconButton(
         onClick = onClick,
-        modifier = modifier.defaultMinSize(minWidth = CinemaSizes.touchMin, minHeight = CinemaSizes.touchMin),
+        modifier = modifier.defaultMinSize(minWidth = 52.dp, minHeight = 52.dp),
     ) {
         Icon(
             imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
@@ -161,8 +161,8 @@ fun CastWebOsModeSelector(
             color = CinemaColors.TextSecondary,
         )
         FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
-            verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
+            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+            verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
         ) {
             WebOsCastMode.entries.forEach { mode ->
                 if (!CastUiPolicies.isWebOsModeVisible(mode, castState.hasCiniToTvApp, castState.activeWebOsMode)) {
@@ -174,6 +174,7 @@ fun CastWebOsModeSelector(
                     enabled = modeEnabled,
                     onClick = { onSelectMode(mode) },
                     label = { Text(mode.label, maxLines = 1) },
+                    modifier = Modifier.heightIn(min = CinemaSizes.touchMin),
                 )
             }
         }
@@ -292,11 +293,15 @@ fun CastSubtitleControlSection(
 
             when (layout) {
                 CastTrackLayout.CompactChips -> {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                        verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                    ) {
                         FilterChip(
                             selected = castState.activeSubtitleIndex == null,
                             onClick = { onSelectSubtitle(null) },
                             label = { Text(stringResource(R.string.cast_sheet_subtitles_off_short)) },
+                            modifier = Modifier.heightIn(min = CinemaSizes.touchMin),
                         )
                         castState.subtitles.forEach { sub ->
                             val chipLabel = when (sub.kind) {
@@ -310,6 +315,7 @@ fun CastSubtitleControlSection(
                                 selected = castState.activeSubtitleIndex == sub.index,
                                 onClick = { onSelectSubtitle(sub.index) },
                                 label = { Text(chipLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.heightIn(min = CinemaSizes.touchMin),
                             )
                         }
                     }

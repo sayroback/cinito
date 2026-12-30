@@ -85,6 +85,7 @@ class LibrarySession(
 ) {
     private val storage = DownloadStorage(app)
     private val savedTitleStore = SavedTitleStore(app)
+    private val historyStore = PlaybackHistoryStore(app)
     private val settings = app.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val io = Dispatchers.IO
@@ -102,6 +103,7 @@ class LibrarySession(
         java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     )
     private var lastPersistAt = 0L
+    @Volatile private var lastHistoryPersistAtMs = 0L
     private var debounceJob: Job? = null
     private var prefetchJob: Job? = null
     private var selectSyncJob: Job? = null
@@ -180,7 +182,14 @@ class LibrarySession(
         onNotice = ::onLocalNotice,
     )
 
-    private val localDeleter = SafLocalFileDeleter(app.contentResolver)
+    private val localDeleter = SafLocalFileDeleter(app.contentResolver) { authority, reason, error ->
+        val fields = mapOf("authority" to authority, "reason" to reason)
+        if (error != null) {
+            diagError(org.cinito.online.diagnostics.DiagSubsystem.LOCAL_STORAGE, "local_delete", "SAF delete failed", error, fields)
+        } else {
+            diag(org.cinito.online.diagnostics.DiagSubsystem.LOCAL_STORAGE, org.cinito.online.diagnostics.DiagLevel.WARN, "local_delete", "SAF delete rejected", fields)
+        }
+    }
     private val localLookup = LocalLookupRunner(
         resolve = { req -> resolveLocalTitle(req) },
         record = { key, title, year -> local.recordLookup(key, title, year) },
@@ -265,7 +274,8 @@ class LibrarySession(
                         },
                     )
                 }
-                val sweepKeys = startupSweepKeys(loadedRaw)
+                val rawSavedTitles = withContext(io) { savedTitleStore.load() }
+                val sweepKeys = startupSweepKeys(loadedRaw, savedTorrentHashes(rawSavedTitles))
                 val loaded = if (sweepKeys.isNotEmpty()) {
                     val swept = loadedRaw.filter { it.key in sweepKeys }
                     val remaining = loadedRaw.filterNot { it.key in sweepKeys }
@@ -289,8 +299,8 @@ class LibrarySession(
                     loadedRaw
                 }
                 val loadedSavedTitles = withContext(io) {
-                    val current = savedTitleStore.load()
-                    if (!savedTitleStore.savedTitlesMigrated) {
+                    val current = rawSavedTitles
+                    var titles = if (!savedTitleStore.savedTitlesMigrated) {
                         val legacyDownloads = loaded
                             .filter { !it.directPlay }
                             .map { Triple(titleKey(it), it.title, it.addedAt) }
@@ -299,6 +309,51 @@ class LibrarySession(
                             savedTitleStore.save(migrated)
                         }
                         savedTitleStore.savedTitlesMigrated = true
+                        migrated
+                    } else {
+                        current
+                    }
+                    if (!savedTitleStore.savedTorrentMetaMigrated) {
+                        var changed = false
+                        val backfilled = titles.map { saved ->
+                            if (saved.kind == SavedKind.TORRENT && saved.torrent == null) {
+                                val hash = saved.key.removePrefix(SAVED_TITLE_BT_PREFIX)
+                                val entry = loaded.firstOrNull { it.key.equals(hash, ignoreCase = true) }
+                                if (entry != null) {
+                                    changed = true
+                                    saved.copy(
+                                        torrent = SavedTorrentMeta(
+                                            infohash = entry.key,
+                                            magnet = entry.source.takeIf { it.startsWith("magnet:", ignoreCase = true) }.orEmpty(),
+                                            releaseName = entry.title,
+                                            quality = extractQuality(entry.title),
+                                            sizeBytes = entry.total.takeIf { it > 0L },
+                                            season = entry.media?.season,
+                                            episode = entry.media?.episode,
+                                            fileCount = entry.files.size.takeIf { it > 0 },
+                                        ),
+                                    )
+                                } else {
+                                    saved
+                                }
+                            } else {
+                                saved
+                            }
+                        }
+                        if (changed) {
+                            savedTitleStore.save(backfilled)
+                            titles = backfilled
+                        }
+                        savedTitleStore.savedTorrentMetaMigrated = true
+                    }
+                    titles
+                }
+                val loadedHistory = withContext(io) {
+                    val current = historyStore.load()
+                    if (!historyStore.historyMigrated) {
+                        val migrated = migrateLegacyHistory(current, loaded)
+                        historyStore.save(migrated)
+                        historyStore.historyMigrated = true
                         migrated
                     } else {
                         current
@@ -313,6 +368,7 @@ class LibrarySession(
                     it.copy(
                         library = loaded,
                         savedTitles = loadedSavedTitles,
+                        history = loadedHistory,
                         pins = loadedPins,
                         loadWarning = storage.loadWarning,
                         maxPeers = settings.getInt("maxPeers", 55).coerceIn(8, 500),
@@ -330,7 +386,7 @@ class LibrarySession(
                         appTheme = parseSavedTheme(settings.getString("appTheme", "AERO")),
                         dynamicColors = settings.getBoolean("dynamicColors", true),
                         reducedEffects = settings.getBoolean("reducedEffects", false),
-                        directPlayDefault = settings.getBoolean("directPlayDefault", false),
+                        directPlayDefault = settings.getBoolean("directPlayDefault", true),
                         playbackMethod = PlaybackMethod.entries.firstOrNull {
                             it.name == settings.getString("playbackMethod", PlaybackMethod.HTTP.name)
                         } ?: PlaybackMethod.HTTP,
@@ -643,14 +699,19 @@ class LibrarySession(
             return
         }
         val leased = isKeyLeased(key)
-        if (!shouldDiscardOnExit(entry, leased, isEntryUsedByCast(entry))) {
+        if (!shouldDiscardOnExit(entry, leased, isEntryUsedByCast(entry), isSavedTorrent = isSavedTorrentHash(entry.key))) {
             exitReasons.remove(key)
+            // Online-only hygiene: qualified History or saved streaming torrents must still disconnect
+            // from the P2P swarm once playback/Cast ends, preserving metadata & bookmarks at 0 GB.
+            if (entry.directPlay && entry.engineId != null && !leased && !isEntryUsedByCast(entry) && !entry.isDeleting) {
+                stop(entry)
+            }
             return
         }
         val reason = exitReasons.remove(key) ?: ExitReason.USER
         if (reason == ExitReason.USER) {
             nonUserDiscardJobs.remove(key)?.cancel()
-            watchAccumulators.remove(key)
+            clearWatchAccumulatorsForEntry(key)
             deleteBatch(setOf(key), eraseFiles = true)
         } else {
             stop(entry)
@@ -662,8 +723,8 @@ class LibrarySession(
                     if (nonUserDiscardJobs[key] !== discardJob) return@launchCommand
                     nonUserDiscardJobs.remove(key)
                     val current = _ui.value.library.find { it.key == key } ?: return@launchCommand
-                    if (shouldDiscardOnExit(current, isKeyLeased(key), isEntryUsedByCast(current))) {
-                        watchAccumulators.remove(key)
+                    if (shouldDiscardOnExit(current, isKeyLeased(key), isEntryUsedByCast(current), isSavedTorrent = isSavedTorrentHash(current.key))) {
+                        clearWatchAccumulatorsForEntry(key)
                         deleteBatch(setOf(key), eraseFiles = true)
                     }
                 }
@@ -912,10 +973,38 @@ class LibrarySession(
         _notices.trySend(LibraryNotice.Info(text))
     }
 
+    private fun diag(
+        subsystem: org.cinito.online.diagnostics.DiagSubsystem,
+        level: org.cinito.online.diagnostics.DiagLevel,
+        area: String,
+        message: String,
+        fields: Map<String, String> = emptyMap(),
+    ) {
+        (app as? WebtorApp)?.diagnosticsService?.record(subsystem, level, area, message, fields)
+    }
+
+    private fun diagError(
+        subsystem: org.cinito.online.diagnostics.DiagSubsystem,
+        area: String,
+        message: String,
+        throwable: Throwable,
+        fields: Map<String, String> = emptyMap(),
+    ) {
+        (app as? WebtorApp)?.diagnosticsService?.recordException(subsystem, area, message, throwable, fields)
+    }
+
     /** Persists READ only, never WRITE: what survives a restart is read-only whatever the picker granted for the session. */
     private fun takeReadGrant(uri: Uri): Boolean =
         runCatching {
             app.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }.onFailure { err ->
+            diagError(
+                org.cinito.online.diagnostics.DiagSubsystem.LOCAL_STORAGE,
+                "saf_grant",
+                "Failed to persist read grant",
+                err,
+                mapOf("authority" to uri.authority.orEmpty()),
+            )
         }.isSuccess
 
     /** Releases the persisted grant of [uri] unless the main folder, an extra folder or a picked file still needs it. */
@@ -1020,8 +1109,14 @@ class LibrarySession(
                         }
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (_: Exception) {
-                        // Unreadable file: reported as «vacío» by the classifier.
+                    } catch (e: Exception) {
+                        diagError(
+                            org.cinito.online.diagnostics.DiagSubsystem.LOCAL_STORAGE,
+                            "pick_query",
+                            "Failed to query picked document",
+                            e,
+                            mapOf("authority" to ref.authority),
+                        )
                     }
                     picked += PickedFile(text, ref.authority, ref.docId, name.orEmpty(), size, mime)
                 }
@@ -1051,7 +1146,16 @@ class LibrarySession(
         if (!isLocalKey(key)) return
         scope.launch {
             when (val plan = local.planDelete(key, localUse(key))) {
-                is LocalDeletePlan.Blocked -> _ui.update { it.copy(message = LocalDeleteCopy.blocked(plan.reason)) }
+                is LocalDeletePlan.Blocked -> {
+                    diag(
+                        org.cinito.online.diagnostics.DiagSubsystem.LOCAL_STORAGE,
+                        org.cinito.online.diagnostics.DiagLevel.INFO,
+                        "local_delete_plan",
+                        "Local delete blocked",
+                        mapOf("reason" to plan.reason.name),
+                    )
+                    _ui.update { it.copy(message = LocalDeleteCopy.blocked(plan.reason)) }
+                }
                 is LocalDeletePlan.Allowed ->
                     _ui.update { it.copy(localDeleteRequest = LocalDeleteRequest(key, LocalDeleteCopy.dialog(plan.target))) }
             }
@@ -1138,8 +1242,21 @@ class LibrarySession(
     /** Only the parsed title/year of [req] reaches the provider (see [LocalLookupRequest.toParsed]). */
     private suspend fun resolveLocalTitle(req: webtor.app.local.LocalLookupRequest): LocalLookupAnswer? {
         val repo = (app as? WebtorApp)?.metadataRepository ?: return null
-        val meta = repo.resolveForParsedTitle(req.toParsed()) ?: return null
-        return LocalLookupAnswer(meta.title, meta.year)
+        return try {
+            val meta = repo.resolveForParsedTitle(req.toParsed()) ?: return null
+            LocalLookupAnswer(meta.title, meta.year)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            diagError(
+                org.cinito.online.diagnostics.DiagSubsystem.LOCAL_STORAGE,
+                "local_lookup",
+                "Local metadata lookup failed",
+                e,
+                mapOf("series" to req.series.toString()),
+            )
+            null
+        }
     }
 
     fun persistFolder(uri: android.net.Uri) {
@@ -1151,7 +1268,14 @@ class LibrarySession(
             refreshStorageStats()
             local.onFolderChanged()
             _ui.update { it.copy(message = "Carpeta de descargas actualizada") }
-        }.onFailure {
+        }.onFailure { err ->
+            diagError(
+                org.cinito.online.diagnostics.DiagSubsystem.LOCAL_STORAGE,
+                "persist_folder",
+                "Could not persist downloads folder",
+                err,
+                mapOf("authority" to uri.authority.orEmpty()),
+            )
             showError("No se puede acceder a la carpeta")
         }
     }
@@ -1324,6 +1448,13 @@ class LibrarySession(
     fun consumeMessage() = _ui.update { it.copy(message = null) }
     fun consumeError() = _ui.update { it.copy(error = null) }
     fun showError(message: String) {
+        diag(
+            org.cinito.online.diagnostics.DiagSubsystem.LIBRARY,
+            org.cinito.online.diagnostics.DiagLevel.ERROR,
+            "session_error",
+            message,
+            mapOf("screen" to _ui.value.screen.name),
+        )
         _ui.update { state ->
             if (state.screen == Screen.Prepare && state.prepare != null) {
                 state.copy(prepare = state.prepare.copy(error = message))
@@ -1492,9 +1623,13 @@ class LibrarySession(
         debounceJob?.cancel()
         prefetchJob?.cancel()
         draftGeneration++
+        val oldPrepareId = _ui.value.prepare?.engineId?.takeIf { id ->
+            id.isNotBlank() && _ui.value.library.none { it.engineId == id }
+        }
         _ui.update {
             it.copy(
                 addSheetOpen = false,
+                prepare = null,
                 prepareMode = PrepareMode.ChooseFiles,
                 quickStreamTarget = displayTitle?.takeIf(String::isNotBlank)?.let { title ->
                     QuickStreamTarget(
@@ -1509,7 +1644,12 @@ class LibrarySession(
                 sourceStatus = null,
             )
         }
-        prefetchJob = scope.launch { addTorrent(id, commit = false) }
+        prefetchJob = scope.launch {
+            if (oldPrepareId != null) {
+                withContext(io + NonCancellable) { runCatching { client.remove(oldPrepareId, true) } }
+            }
+            addTorrent(id, commit = false)
+        }
     }
 
     fun switchQuickStreamToFileChooser() {
@@ -1631,7 +1771,7 @@ class LibrarySession(
                 exitGraceJobs.remove(key)?.cancel()
                 nonUserDiscardJobs.remove(key)?.cancel()
                 exitReasons.remove(key)
-                watchAccumulators.remove(key)
+                clearWatchAccumulatorsForEntry(key)
             }
             deleteBatch(matchingKeys, eraseFiles = true)
         } else if (id != null) {
@@ -1840,7 +1980,7 @@ class LibrarySession(
                             autoSelect = true,
                             media = targetMedia,
                         )
-                        watchAccumulators.remove(pending.key)
+                        clearWatchAccumulatorsForEntry(pending.key)
                         val updatedTitles = markForDownload(pending, now)
                         withContext(io) { savedTitleStore.save(updatedTitles) }
                         _ui.update {
@@ -1959,7 +2099,7 @@ class LibrarySession(
                                 )
                             }
                         } else {
-                            watchAccumulators.remove(entry.key)
+                            clearWatchAccumulatorsForEntry(entry.key)
                             val updatedTitles = markForDownload(entry, now)
                             withContext(io) { savedTitleStore.save(updatedTitles) }
                             _ui.update {
@@ -2019,8 +2159,12 @@ class LibrarySession(
                 if (t is CancellationException) {
                     val k = committedKey
                     if (k != null) {
+                        val orphanId = _ui.value.library.find { it.key == k }?.engineId
                         _ui.update { state ->
                             state.copy(library = state.library.filterNot { entry -> entry.key == k })
+                        }
+                        if (orphanId != null) {
+                            withContext(io + NonCancellable) { runCatching { client.remove(orphanId, true) } }
                         }
                     }
                     throw t
@@ -2050,7 +2194,7 @@ class LibrarySession(
      * when [existing] is a real library entry, so the caller keeps the duplicate error.
      */
     private fun promoteHiddenSampleFromDraft(existing: DownloadEntry, draft: PrepareDraft): Boolean {
-        if (!isHiddenSample(existing)) return false
+        if (!isHiddenSample(existing, isSavedTorrent = isSavedTorrentHash(existing.key))) return false
         prefetchJob?.cancel()
         _ui.update {
             it.copy(
@@ -2135,7 +2279,7 @@ class LibrarySession(
                     serviceSuppressed = false
                     settings.edit().putBoolean("serviceSuppressed", false).apply()
                     val now = System.currentTimeMillis()
-                    watchAccumulators.remove(current.key)
+                    clearWatchAccumulatorsForEntry(current.key)
                     patch(current.key) {
                         it.copy(
                             directPlay = false,
@@ -2163,7 +2307,7 @@ class LibrarySession(
                         destination = "Downloads/Webtor",
                         paused = false,
                     )
-                    watchAccumulators.remove(current.key)
+                    clearWatchAccumulatorsForEntry(current.key)
                     patch(current.key) { promoted }
                     val updatedTitles = markForDownload(promoted, now)
                     withContext(io) { savedTitleStore.save(updatedTitles) }
@@ -2179,6 +2323,26 @@ class LibrarySession(
         }
     }
 
+    private fun savedTorrentHashes(saved: List<SavedTitle> = _ui.value.savedTitles): Set<String> =
+        saved.asSequence()
+            .filter { it.kind == SavedKind.TORRENT }
+            .map { it.key.removePrefix(SAVED_TITLE_BT_PREFIX).lowercase() }
+            .filter { it.isNotBlank() }
+            .toSet()
+
+    private fun isSavedTorrentHash(key: String): Boolean = key.lowercase() in savedTorrentHashes()
+
+    private fun extractHexInfoHash(infoHash: String?, source: String): String? {
+        val candidates = listOfNotNull(
+            infoHash?.trim()?.takeIf { it.isNotEmpty() },
+            infoHashFromMagnet(source),
+            normalizeTorrentIdLocal(source).second,
+        )
+        return candidates
+            .map { it.trim().lowercase() }
+            .firstOrNull { it.length in 40..64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+    }
+
     fun saveTitle(title: SavedTitle) {
         // Marking is not watching: it never touches History. A sample stays a sample and is
         // discarded on exit unless 60 s of playback qualify it (§3 of LIBRARY_FLOW_V2).
@@ -2191,6 +2355,328 @@ class LibrarySession(
             if (stashed.isNotEmpty()) savePins(restorePins(allPins, stashed))
             _ui.update { it.copy(savedTitles = updatedTitles) }
             publishPins(updatedTitles)
+        }
+    }
+
+    fun saveTorrentEntry(entry: DownloadEntry) {
+        saveTitle(savedTorrentFromEntry(entry, System.currentTimeMillis()))
+    }
+
+    fun saveTorrentForStreaming(
+        magnet: String,
+        infoHash: String?,
+        title: String,
+        media: LibraryMediaRef? = null,
+        quality: String? = null,
+        audioLang: String? = null,
+        sizeBytes: Long? = null,
+        sourceName: String? = null,
+    ): Boolean {
+        val hash = extractHexInfoHash(infoHash, magnet) ?: return false
+        val now = System.currentTimeMillis()
+        val effectiveMagnet = magnet.trim().ifBlank { "magnet:?xt=urn:btih:$hash" }
+        val cleanTitle = title.trim().ifBlank { media?.title?.takeIf { it.isNotBlank() } ?: hash.take(12) }
+        val saved = SavedTitle(
+            key = savedTorrentKey(hash),
+            mediaId = media?.id?.takeIf { it.isNotBlank() },
+            type = media?.type,
+            title = media?.title?.takeIf { it.isNotBlank() } ?: cleanTitle,
+            year = media?.year,
+            posterUrl = media?.posterUrl,
+            savedAt = now,
+            kind = SavedKind.TORRENT,
+            torrent = SavedTorrentMeta(
+                infohash = hash,
+                magnet = effectiveMagnet,
+                releaseName = title.trim().ifBlank { sourceName?.trim().orEmpty() },
+                quality = quality?.trim()?.takeIf { it.isNotEmpty() } ?: extractQuality(cleanTitle),
+                languages = audioLang?.trim()?.takeIf { it.isNotEmpty() }?.let { listOf(it) } ?: emptyList(),
+                sizeBytes = sizeBytes?.takeIf { it > 0L },
+                season = media?.season,
+                episode = media?.episode,
+            ),
+        )
+        saveTitle(saved)
+        scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            val existing = _ui.value.library.firstOrNull { it.key.equals(hash, ignoreCase = true) }
+            if (existing == null) {
+                val entry = DownloadEntry(
+                    key = hash,
+                    title = cleanTitle,
+                    source = effectiveMagnet,
+                    metadata = "",
+                    engineId = null,
+                    destination = STREAMING_DESTINATION_LABEL,
+                    files = emptyList(),
+                    selected = emptySet(),
+                    paused = true,
+                    addedAt = now,
+                    generation = withContext(io) { storage.nextGeneration(hash) },
+                    lifecycleState = EntryLifecycleState.PAUSED,
+                    metadataReady = false,
+                    autoSelect = true,
+                    directPlay = true,
+                    media = media,
+                )
+                _ui.update { it.copy(library = listOf(entry) + it.library) }
+                persist()
+            } else if (existing.media == null && media != null) {
+                patch(existing.key) { it.copy(media = media) }
+                persist()
+            }
+            _notices.trySend(LibraryNotice.Info(SAVED_FOR_STREAMING_NOTICE))
+        }
+        return true
+    }
+
+    fun savePreparedTorrentForStreaming() {
+        val draft = _ui.value.prepare ?: return
+        val torrent = draft.torrent
+        val source = (torrent?.magnetURI?.takeIf { it.isNotBlank() } ?: draft.source).trim()
+        val hash = extractHexInfoHash(torrent?.infoHash, source)
+            ?: extractHexInfoHash(null, _ui.value.magnetDraft)
+            ?: draft.engineId.trim().lowercase().takeIf { it.isNotBlank() }
+            ?: return
+        val targetMedia = _ui.value.quickStreamTarget?.media
+        val ready = torrent?.ready == true
+        val savedFiles = if (ready && torrent != null) {
+            torrent.files.map {
+                SavedFile(
+                    index = it.index,
+                    name = it.name,
+                    path = it.path,
+                    length = it.length,
+                    progress = 0.0,
+                    verifiedBytes = 0L,
+                )
+            }
+        } else {
+            emptyList()
+        }
+        val selected = if (ready && torrent != null) {
+            draft.selected.ifEmpty { defaultVideoSelection(torrent.files) }
+        } else {
+            emptySet()
+        }
+        val entryTitle = torrent?.name?.takeIf { it.isNotBlank() }
+            ?: _ui.value.quickStreamTarget?.displayTitle?.takeIf { it.isNotBlank() }
+            ?: source.substringAfter("dn=", "").substringBefore('&')
+                .let { name -> runCatching { java.net.URLDecoder.decode(name, "UTF-8") }.getOrDefault(name) }
+                .trim()
+                .ifBlank { hash.take(12) }
+
+        draftGeneration++
+        debounceJob?.cancel()
+        prefetchJob?.cancel()
+        selectSyncJob?.cancel()
+
+        scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            val now = System.currentTimeMillis()
+            val fetchedMetadata = if (ready) {
+                try {
+                    withContext(io) { client.metadata(draft.engineId) }
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    ""
+                }
+            } else {
+                ""
+            }
+            val existing = _ui.value.library.firstOrNull { it.key.equals(hash, ignoreCase = true) }
+            val nextEntry = if (existing == null) {
+                DownloadEntry(
+                    key = hash,
+                    title = entryTitle,
+                    source = source,
+                    metadata = fetchedMetadata,
+                    engineId = null,
+                    destination = STREAMING_DESTINATION_LABEL,
+                    files = savedFiles,
+                    selected = selected,
+                    paused = true,
+                    addedAt = now,
+                    generation = withContext(io) { storage.nextGeneration(hash) },
+                    lifecycleState = EntryLifecycleState.PAUSED,
+                    metadataReady = ready,
+                    autoSelect = !ready,
+                    directPlay = true,
+                    media = targetMedia,
+                )
+            } else if (existing.directPlay) {
+                val existingFilesByIndex = existing.files.associateBy { it.index }
+                val mergedFiles = if (ready && savedFiles.isNotEmpty()) {
+                    savedFiles.map { f ->
+                        val prev = existingFilesByIndex[f.index]
+                        if (prev != null) {
+                            f.copy(
+                                playbackPositionMs = prev.playbackPositionMs,
+                                playbackDurationMs = prev.playbackDurationMs,
+                                bookmarkUpdatedAt = prev.bookmarkUpdatedAt,
+                                completedAt = prev.completedAt,
+                            )
+                        } else f
+                    }
+                } else existing.files
+                existing.copy(
+                    title = entryTitle.ifBlank { existing.title },
+                    source = source.ifBlank { existing.source },
+                    metadata = fetchedMetadata.ifBlank { existing.metadata },
+                    engineId = existing.engineId,
+                    destination = STREAMING_DESTINATION_LABEL,
+                    files = mergedFiles,
+                    selected = if (ready && selected.isNotEmpty()) selected else existing.selected,
+                    paused = if (existing.engineId != null) existing.paused else true,
+                    lifecycleState = if (existing.engineId != null) existing.lifecycleState else EntryLifecycleState.PAUSED,
+                    metadataReady = ready || existing.metadataReady,
+                    autoSelect = !(ready || existing.metadataReady),
+                    media = existing.media ?: targetMedia,
+                )
+            } else {
+                existing
+            }
+            val saved = SavedTitle(
+                key = savedTorrentKey(hash),
+                mediaId = (nextEntry.media ?: targetMedia)?.id?.takeIf { it.isNotBlank() },
+                type = (nextEntry.media ?: targetMedia)?.type,
+                title = (nextEntry.media ?: targetMedia)?.title?.takeIf { it.isNotBlank() } ?: nextEntry.title,
+                year = (nextEntry.media ?: targetMedia)?.year,
+                posterUrl = (nextEntry.media ?: targetMedia)?.posterUrl,
+                savedAt = now,
+                kind = SavedKind.TORRENT,
+                torrent = SavedTorrentMeta(
+                    infohash = hash,
+                    magnet = source.takeIf { it.startsWith("magnet:", ignoreCase = true) }.orEmpty(),
+                    releaseName = nextEntry.title,
+                    quality = extractQuality(nextEntry.title),
+                    sizeBytes = nextEntry.total.takeIf { it > 0L } ?: torrent?.length?.takeIf { it > 0L },
+                    season = (nextEntry.media ?: targetMedia)?.season,
+                    episode = (nextEntry.media ?: targetMedia)?.episode,
+                    fileCount = nextEntry.files.size.takeIf { it > 0 },
+                ),
+            )
+            val updatedTitles = upsertSavedTitle(_ui.value.savedTitles, saved)
+            withContext(io) { savedTitleStore.save(updatedTitles) }
+            _ui.update { state ->
+                val updatedLibrary = if (existing == null) {
+                    listOf(nextEntry) + state.library
+                } else {
+                    state.library.map { if (it.key.equals(hash, ignoreCase = true)) nextEntry else it }
+                }
+                state.copy(
+                    library = updatedLibrary,
+                    savedTitles = updatedTitles,
+                    prepare = null,
+                    addSheetOpen = false,
+                    prepareMode = PrepareMode.AddSheet,
+                    quickStreamTarget = null,
+                    magnetDraft = "",
+                    sourceStatus = null,
+                    error = null,
+                    screen = if (state.screen == Screen.Prepare) Screen.Library else state.screen,
+                )
+            }
+            publishPins(updatedTitles)
+            persist()
+            try {
+                releasePreparedEngine(draft.engineId)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+            }
+            _notices.trySend(LibraryNotice.Info(SAVED_FOR_STREAMING_NOTICE))
+        }
+    }
+
+    fun toggleSaveTorrentEntry(entryKey: String) {
+        if (isSavedTorrentHash(entryKey)) {
+            unsaveTorrent(entryKey)
+        } else {
+            val entry = _ui.value.library.find { it.key.equals(entryKey, ignoreCase = true) } ?: return
+            saveTorrentEntry(entry)
+            _notices.trySend(LibraryNotice.Info(SAVED_FOR_STREAMING_NOTICE))
+        }
+    }
+
+    fun unsaveTorrent(infoHash: String) {
+        val hash = infoHash.trim().lowercase()
+        if (hash.isEmpty()) return
+        unsaveTitle(savedTorrentKey(hash))
+        _notices.trySend(LibraryNotice.Info("Torrent quitado de Mi lista"))
+    }
+
+    private val hydratingKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    fun hydrateSavedTorrentMetadata(entryKey: String) {
+        val normalizedKey = entryKey.trim().lowercase()
+        val candidate = _ui.value.library.find { it.key.equals(normalizedKey, ignoreCase = true) } ?: return
+        if (!candidate.directPlay || candidate.metadataReady || candidate.source.isBlank() || candidate.isDeleting) return
+        if (candidate.engineId != null || shutdownInProgress() || !payloadAllowed()) return
+        if (!hydratingKeys.add(normalizedKey)) return
+        scope.launch {
+            var addedId: String? = null
+            try {
+                initialized.await()
+                val current = _ui.value.library.find { it.key.equals(normalizedKey, ignoreCase = true) } ?: return@launch
+                if (!current.directPlay || current.metadataReady || current.source.isBlank() || current.isDeleting) return@launch
+                if (current.engineId != null || shutdownInProgress() || !payloadAllowed()) return@launch
+                if (!_ui.value.engineReady) waitForEngine()
+                if (!_ui.value.engineReady) return@launch
+                val added = withContext(io + NonCancellable) {
+                    client.addSavedDownload(current).also { addedId = it.id }
+                }
+                val status = waitReady(added.id, timeoutMs = 20_000L, forPrepare = false)
+                if (status.ready && status.files.isNotEmpty()) {
+                    val fetchedMeta = try {
+                        withContext(io) { client.metadata(added.id) }
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        ""
+                    }
+                    val savedFiles = status.files.map {
+                        SavedFile(
+                            index = it.index,
+                            name = it.name,
+                            path = it.path,
+                            length = it.length,
+                            progress = 0.0,
+                            verifiedBytes = 0L,
+                        )
+                    }
+                    val selected = defaultVideoSelection(status.files)
+                    mutex.withLock {
+                        patch(current.key) { entry ->
+                            if (entry.metadataReady || entry.isDeleting || !entry.directPlay) {
+                                entry
+                            } else {
+                                entry.copy(
+                                    title = status.name?.takeIf { it.isNotBlank() } ?: entry.title,
+                                    source = status.magnetURI?.takeIf { it.isNotBlank() } ?: entry.source,
+                                    metadata = fetchedMeta,
+                                    metadataReady = true,
+                                    files = savedFiles,
+                                    selected = selected,
+                                    paused = true,
+                                    engineId = null,
+                                    lifecycleState = EntryLifecycleState.PAUSED,
+                                    error = null,
+                                )
+                            }
+                        }
+                        persist()
+                    }
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+            } finally {
+                hydratingKeys.remove(normalizedKey)
+                val id = addedId
+                if (id != null && _ui.value.library.none { it.engineId == id }) {
+                    withContext(io + NonCancellable) {
+                        runCatching { client.remove(id, true) }
+                    }
+                }
+            }
         }
     }
 
@@ -2357,14 +2843,30 @@ class LibrarySession(
                 patch(entryKey) { it.copy(media = media) }
                 persist()
             }
+            val currentHistory = _ui.value.history
+            val enrichedHistory = enrichHistoryMetadata(currentHistory, entryKey, media)
+            if (enrichedHistory !== currentHistory && enrichedHistory != currentHistory) {
+                _ui.update { it.copy(history = enrichedHistory) }
+                persistHistory(enrichedHistory)
+            }
             val mediaId = media.id?.takeIf { it.isNotBlank() } ?: return@launchCommand
             val oldKey = SAVED_TITLE_BT_PREFIX + entry.key
+            val torrentKey = savedTorrentKey(entry.key)
             val currentTitles = _ui.value.savedTitles
             // Pins follow the title key (copy, change, delete) so they survive the move to `media.id`.
             if (allPins.any { it.titleKey == oldKey }) {
                 savePins(rekeyPins(allPins, oldKey, mediaId))
             }
-            if (currentTitles.any { it.key == oldKey }) {
+            val matchingTorrent = currentTitles.firstOrNull {
+                (it.key == torrentKey || it.key == oldKey) && it.kind == SavedKind.TORRENT
+            }
+            if (matchingTorrent != null) {
+                val enriched = enrichSavedTorrentMetadata(currentTitles, matchingTorrent.key, media)
+                if (enriched != currentTitles) {
+                    withContext(io) { savedTitleStore.save(enriched) }
+                    _ui.update { it.copy(savedTitles = enriched) }
+                }
+            } else if (currentTitles.any { it.key == oldKey }) {
                 val rekeyed = rekeySavedTitle(
                     list = currentTitles,
                     oldKey = oldKey,
@@ -2393,11 +2895,33 @@ class LibrarySession(
             patch(key) { entry ->
                 entry.copy(
                     files = entry.files.map { file ->
-                        if (file.index == fileIndex) file.copy(completedAt = completedAt) else file
+                        if (file.index == fileIndex) {
+                            if (watched) {
+                                file.copy(completedAt = completedAt)
+                            } else {
+                                file.copy(completedAt = 0L, playbackPositionMs = 0L)
+                            }
+                        } else {
+                            file
+                        }
                     }
                 )
             }
             persist()
+            if (watched) {
+                val updatedEntry = _ui.value.library.find { it.key == key }
+                val updatedFile = updatedEntry?.files?.find { it.index == fileIndex }
+                if (updatedEntry != null && updatedFile != null) {
+                    val item = buildHistoryItemFromEntry(updatedEntry, updatedFile, completedAt).copy(
+                        completed = true,
+                        positionMs = 0L,
+                    )
+                    val nextHistory = upsertHistoryItem(_ui.value.history, item)
+                    _ui.update { it.copy(history = nextHistory) }
+                    lastHistoryPersistAtMs = completedAt
+                    persistHistory(nextHistory)
+                }
+            }
         }
     }
 
@@ -2423,6 +2947,61 @@ class LibrarySession(
         }
     }
 
+    fun removeHistoryItem(id: String) {
+        scope.launchCommand {
+            if (isShuttingDown.get()) return@launchCommand
+            val removed = _ui.value.history.firstOrNull { it.id == id } ?: return@launchCommand
+            val nextHistory = removeHistoryItemById(_ui.value.history, id)
+            _ui.update { it.copy(history = nextHistory) }
+            persistHistory(nextHistory)
+            val token = registerUndo {
+                val restored = upsertHistoryItem(_ui.value.history, removed)
+                _ui.update { it.copy(history = restored) }
+                persistHistory(restored)
+            }
+            _notices.trySend(LibraryNotice.Undoable("Quitado del historial", token))
+        }
+    }
+
+    fun playHistoryItem(item: HistoryItem) {
+        val entry = _ui.value.library.find { !it.isDeleting && it.key == item.entryKey }
+        if (entry != null) {
+            play(entry, item.fileIndex)
+        } else if (!item.sourceMagnet.isNullOrBlank()) {
+            startQuickStream(
+                torrentId = item.sourceMagnet,
+                displayTitle = item.title,
+                season = item.season,
+                episode = item.episode,
+                media = item.mediaId?.let { mid ->
+                    LibraryMediaRef(
+                        id = mid,
+                        type = item.type ?: "movie",
+                        title = item.title,
+                        year = item.year,
+                        posterUrl = item.posterUrl,
+                        season = item.season,
+                        episode = item.episode,
+                    )
+                },
+            )
+        }
+    }
+
+    private fun clearWatchAccumulatorsForEntry(entryKey: String) {
+        val prefix = "$entryKey:"
+        watchAccumulators.keys.removeAll { it == entryKey || it.startsWith(prefix) }
+    }
+
+    private suspend fun persistHistory(items: List<HistoryItem>) {
+        try {
+            withContext(io) { historyStore.save(items) }
+        } catch (t: Exception) {
+            if (t is CancellationException) throw t
+            Log.w(EngineHost.TAG, "Could not save playback history", t)
+        }
+    }
+
     fun removeFromHistory(key: String) {
         scope.launchCommand {
             if (isShuttingDown.get()) return@launchCommand
@@ -2430,7 +3009,7 @@ class LibrarySession(
             if (current.isDeleting || isKeyLeased(key) || isEntryUsedByCast(current)) return@launchCommand
             val previousLastPlayedAt = current.lastPlayedAt ?: return@launchCommand
             removedHistoryTimestamps[key] = previousLastPlayedAt
-            watchAccumulators.remove(key)
+            clearWatchAccumulatorsForEntry(key)
             patch(key) { it.copy(lastPlayedAt = null) }
             persist()
             _events.trySend(UiEvent.HistoryRemoved(setOf(key)))
@@ -2444,7 +3023,7 @@ class LibrarySession(
             if (restoredAt <= 0L) return@launchCommand
             val current = _ui.value.library.find { it.key == key } ?: return@launchCommand
             if (current.isDeleting) return@launchCommand
-            watchAccumulators.remove(key)
+            clearWatchAccumulatorsForEntry(key)
             patch(key) { it.copy(lastPlayedAt = restoredAt) }
             persist()
         }
@@ -2456,7 +3035,7 @@ class LibrarySession(
             removedHistoryTimestamps.remove(key)
             val current = _ui.value.library.find { it.key == key } ?: return@launchCommand
             if (current.isDeleting || isKeyLeased(key) || isEntryUsedByCast(current)) return@launchCommand
-            if (current.directPlay && current.lastPlayedAt == null) {
+            if (current.directPlay && current.lastPlayedAt == null && !isSavedTorrentHash(key)) {
                 deleteBatch(setOf(key), eraseFiles = true)
             }
         }
@@ -2470,9 +3049,11 @@ class LibrarySession(
             }
             if (targets.isEmpty()) return@launchCommand
             val affectedKeys = targets.mapTo(mutableSetOf()) { it.key }
-            val directPlayKeys = targets.filter { it.directPlay }.mapTo(mutableSetOf()) { it.key }
+            val directPlayKeys = targets
+                .filter { it.directPlay && !isSavedTorrentHash(it.key) }
+                .mapTo(mutableSetOf()) { it.key }
             affectedKeys.forEach {
-                watchAccumulators.remove(it)
+                clearWatchAccumulatorsForEntry(it)
                 removedHistoryTimestamps.remove(it)
             }
             _ui.update { state ->
@@ -2562,9 +3143,14 @@ class LibrarySession(
         val library = _ui.value.library
         val leasedKeys = library.filter { isKeyLeased(it.key) }.mapTo(mutableSetOf()) { it.key }
         val castKeys = library.filter { isEntryUsedByCast(it) }.mapTo(mutableSetOf()) { it.key }
-        val evictKeys = historyEvictionKeys(library, leasedKeys, castKeys)
+        val evictKeys = historyEvictionKeys(
+            entries = library,
+            leasedKeys = leasedKeys,
+            castProtectedKeys = castKeys,
+            protectedTorrentHashes = savedTorrentHashes(),
+        )
         if (evictKeys.isEmpty()) return
-        evictKeys.forEach { watchAccumulators.remove(it) }
+        evictKeys.forEach { clearWatchAccumulatorsForEntry(it) }
         deleteBatch(evictKeys, eraseFiles = true)
     }
 
@@ -2602,6 +3188,7 @@ class LibrarySession(
 
                 var engineRemoved = current.engineId == null
                 val id = current.engineId
+                val shouldDemote = eraseFiles && !current.directPlay && isSavedTorrentHash(current.key)
                 try {
                     if (id != null) {
                         recentlyInvalidatedIds.add(id)
@@ -2614,17 +3201,54 @@ class LibrarySession(
                             if (current.directPlay) runCatching { storage.deleteStartupCache(current.key) }
                         }
                     }
-                    withContext(io) { (app as? WebtorApp)?.thumbnails?.invalidate(current) }
-                    withContext(io) { storage.retireTorrent(current.key, targetGen) }
-                    _ui.update { state ->
-                        val latest = state.library.find { it.key == current.key }
-                        if (latest?.generation == targetGen) {
-                            state.copy(
-                                library = state.library.filter { it.key != current.key },
-                                screen = if (state.openTorrentKey == current.key) Screen.Library else state.screen,
-                                openTorrentKey = state.openTorrentKey.takeUnless { it == current.key },
-                            )
-                        } else state
+                    if (shouldDemote) {
+                        _ui.update { state ->
+                            val latest = state.library.find { it.key == current.key }
+                            if (latest?.generation == targetGen) {
+                                state.copy(
+                                    library = state.library.map { entry ->
+                                        if (entry.key == current.key) {
+                                            entry.copy(
+                                                directPlay = true,
+                                                engineId = null,
+                                                paused = true,
+                                                isDeleting = false,
+                                                status = null,
+                                                error = null,
+                                                lifecycleState = EntryLifecycleState.PAUSED,
+                                                destination = STREAMING_DESTINATION_LABEL,
+                                                downloadGroupUri = null,
+                                                files = entry.files.map { f ->
+                                                    f.copy(
+                                                        uri = null,
+                                                        relativePath = null,
+                                                        progress = 0.0,
+                                                        verifiedBytes = 0L,
+                                                    )
+                                                },
+                                            )
+                                        } else entry
+                                    },
+                                )
+                            } else state
+                        }
+                    } else {
+                        val removeSavedKey = eraseFiles && current.directPlay && isSavedTorrentHash(current.key)
+                        withContext(io) { (app as? WebtorApp)?.thumbnails?.invalidate(current) }
+                        withContext(io) { storage.retireTorrent(current.key, targetGen) }
+                        if (removeSavedKey) {
+                            unsaveTitle(savedTorrentKey(current.key))
+                        }
+                        _ui.update { state ->
+                            val latest = state.library.find { it.key == current.key }
+                            if (latest?.generation == targetGen) {
+                                state.copy(
+                                    library = state.library.filter { it.key != current.key },
+                                    screen = if (state.openTorrentKey == current.key) Screen.Library else state.screen,
+                                    openTorrentKey = state.openTorrentKey.takeUnless { it == current.key },
+                                )
+                            } else state
+                        }
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
@@ -2787,29 +3411,57 @@ class LibrarySession(
         }
         scope.launchCommand {
             val entry = _ui.value.library.find { e -> e.files.any { PlaybackProvider.uriFor(e, it).toString() == uri } } ?: return@launchCommand
-            val ended = entry.files.find { PlaybackProvider.uriFor(entry, it).toString() == uri }
-            var qualifiedAt: Long? = null
-            if (entry.lastPlayedAt == null) {
-                val acc = accumulateWatch(watchAccumulators[entry.key], uri, positionMs)
-                if (qualifiesForHistory(acc)) {
-                    qualifiedAt = System.currentTimeMillis()
-                    watchAccumulators.remove(entry.key)
+            val ended = entry.files.find { PlaybackProvider.uriFor(entry, it).toString() == uri } ?: return@launchCommand
+            val now = System.currentTimeMillis()
+            val itemId = historyItemId(entry.key, ended.index)
+            val alreadyInHistory = _ui.value.history.any { it.id == itemId }
+            val updatedFilePreview = ended.withPlaybackPosition(positionMs, durationMs, updatedAt = now)
+            val justCompleted = updatedFilePreview.completedAt > 0L && ended.completedAt == 0L
+
+            var newlyQualified = false
+            if (!alreadyInHistory) {
+                if (updatedFilePreview.completedAt > 0L) {
+                    newlyQualified = true
+                    watchAccumulators.remove(itemId)
                 } else {
-                    watchAccumulators[entry.key] = acc
+                    val acc = accumulateWatch(watchAccumulators[itemId], uri, positionMs)
+                    if (qualifiesForHistory(acc)) {
+                        newlyQualified = true
+                        watchAccumulators.remove(itemId)
+                    } else {
+                        watchAccumulators[itemId] = acc
+                    }
                 }
             } else {
-                watchAccumulators.remove(entry.key)
+                watchAccumulators.remove(itemId)
             }
+
+            val qualifiedNow = newlyQualified || alreadyInHistory
             patch(entry.key) { e ->
                 e.copy(
                     files = e.files.map { f ->
-                        if (PlaybackProvider.uriFor(e, f).toString() != uri) f else f.withPlaybackPosition(positionMs, durationMs)
+                        if (PlaybackProvider.uriFor(e, f).toString() != uri) f else f.withPlaybackPosition(positionMs, durationMs, updatedAt = now)
                     },
-                    lastPlayedAt = e.lastPlayedAt ?: qualifiedAt,
+                    lastPlayedAt = if (qualifiedNow) maxOf(e.lastPlayedAt ?: 0L, now) else e.lastPlayedAt,
                 )
             }
             persist()
-            if (qualifiedAt != null) {
+            if (qualifiedNow) {
+                val updatedEntry = _ui.value.library.find { it.key == entry.key }
+                val updatedFile = updatedEntry?.files?.find { it.index == ended.index }
+                if (updatedEntry != null && updatedFile != null) {
+                    val historyItem = buildHistoryItemFromEntry(updatedEntry, updatedFile, now)
+                    val nextHistory = upsertHistoryItem(_ui.value.history, historyItem)
+                    _ui.update { it.copy(history = nextHistory) }
+                    val shouldPersistNow = newlyQualified || justCompleted ||
+                        (now - lastHistoryPersistAtMs) >= HISTORY_PERSIST_INTERVAL_MS
+                    if (shouldPersistNow) {
+                        lastHistoryPersistAtMs = now
+                        persistHistory(nextHistory)
+                    }
+                }
+            }
+            if (newlyQualified) {
                 evictOverflowHistoryIfNeeded()
             }
             if (allowAutoNext) {
@@ -2825,14 +3477,26 @@ class LibrarySession(
             val entry = _ui.value.library.find { e ->
                 e.files.any { PlaybackProvider.uriFor(e, it).toString() == uri }
             } ?: return@launchCommand
-            if (entry.lastPlayedAt != null) {
-                watchAccumulators.remove(entry.key)
-                return@launchCommand
-            }
+            val file = entry.files.find { PlaybackProvider.uriFor(entry, it).toString() == uri }
             val qualifiedAt = System.currentTimeMillis()
-            watchAccumulators.remove(entry.key)
-            patch(entry.key) { e -> e.copy(lastPlayedAt = e.lastPlayedAt ?: qualifiedAt) }
+            if (file != null) {
+                watchAccumulators.remove(historyItemId(entry.key, file.index))
+            } else {
+                clearWatchAccumulatorsForEntry(entry.key)
+            }
+            patch(entry.key) { e -> e.copy(lastPlayedAt = maxOf(e.lastPlayedAt ?: 0L, qualifiedAt)) }
             persist()
+            val updatedEntry = _ui.value.library.find { it.key == entry.key }
+            val updatedFile = if (file != null) updatedEntry?.files?.find { it.index == file.index } else null
+            if (updatedEntry != null && updatedFile != null) {
+                val nextHistory = upsertHistoryItem(
+                    _ui.value.history,
+                    buildHistoryItemFromEntry(updatedEntry, updatedFile, qualifiedAt),
+                )
+                _ui.update { it.copy(history = nextHistory) }
+                lastHistoryPersistAtMs = qualifiedAt
+                persistHistory(nextHistory)
+            }
             evictOverflowHistoryIfNeeded()
         }
     }
@@ -2911,6 +3575,83 @@ class LibrarySession(
         return result.await()
     }
 
+    /**
+     * Auto-selects [targetIndex] when the user taps Play on an episode/file that was not yet
+     * checked in the raw file picker, so playback (local or Cast) works in one tap.
+     */
+    private suspend fun ensureFileSelectedForPlay(
+        current: DownloadEntry,
+        targetIndex: Int,
+    ): DownloadEntry {
+        val file = current.files.first { it.index == targetIndex }
+        val next = current.selected + targetIndex
+        val generation = current.generation + 1
+        patch(current.key) { it.copy(generation = generation, error = null) }
+        var addedFile: SavedFile? = null
+        try {
+            val effectiveFiles = if (!current.directPlay && file.uri.isNullOrBlank()) {
+                withContext(io) { storage.createAdditionalFile(current, file) }.also { addedFile = it }
+                current.files.map { if (it.index == targetIndex) addedFile!! else it }
+            } else current.files
+            val id = current.engineId
+            if (id != null) {
+                val pfds = if (current.directPlay) emptyList() else withContext(io) { storage.openFiles(effectiveFiles, next) }
+                try {
+                    val descriptors = if (current.directPlay) null else descriptorsFor(effectiveFiles, pfds, next)
+                    withContext(io) { client.select(id, next, descriptors) }
+                } finally {
+                    pfds.forEach { runCatching { it?.close() } }
+                }
+            }
+            patch(current.key) {
+                if (it.generation != generation) it
+                else {
+                    val updated = it.copy(
+                        files = if (addedFile == null) it.files else it.files.map { f -> if (f.index == targetIndex) addedFile!! else f },
+                        selected = next,
+                        error = null,
+                    )
+                    updated.copy(
+                        lifecycleState = when {
+                            updated.paused -> EntryLifecycleState.PAUSED
+                            updated.complete -> EntryLifecycleState.COMPLETED
+                            else -> EntryLifecycleState.DOWNLOADING
+                        },
+                    )
+                }
+            }
+            diag(
+                org.cinito.online.diagnostics.DiagSubsystem.LIBRARY,
+                org.cinito.online.diagnostics.DiagLevel.INFO,
+                "auto_select_play",
+                "Auto-selected file for playback",
+                mapOf(
+                    "directPlay" to current.directPlay.toString(),
+                    "fileIndex" to targetIndex.toString(),
+                    "selectedCount" to next.size.toString(),
+                ),
+            )
+            persist()
+            syncService(force = true)
+            return _ui.value.library.find { it.key == current.key } ?: current.copy(
+                files = effectiveFiles,
+                selected = next,
+                error = null,
+            )
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            addedFile?.let { runCatching { withContext(io) { storage.deleteFiles(listOf(it)) } } }
+            diagError(
+                org.cinito.online.diagnostics.DiagSubsystem.LIBRARY,
+                "auto_select_play",
+                "Failed to auto-select file for playback",
+                t,
+                mapOf("directPlay" to current.directPlay.toString(), "fileIndex" to targetIndex.toString()),
+            )
+            throw t
+        }
+    }
+
     private suspend fun runPreparePlay(
         entry: DownloadEntry,
         fileIndex: Int?,
@@ -2928,8 +3669,11 @@ class LibrarySession(
                 if (current.isDeleting) return null
             }
             val targetIndex = fileIndex ?: pickPlayIndex(current)
-            check(targetIndex != null && (targetIndex in current.selected || completedPlayFile(current, targetIndex) != null)) {
-                "Este archivo no fue seleccionado para descargar."
+            check(targetIndex != null && current.files.any { it.index == targetIndex }) {
+                "No se encontró el archivo para reproducir."
+            }
+            if (targetIndex !in current.selected && completedPlayFile(current, targetIndex) == null) {
+                current = ensureFileSelectedForPlay(current, targetIndex)
             }
             if (fromStart) {
                 patch(current.key) { e -> e.copy(files = e.files.map { if (it.index == targetIndex) it.copy(playbackPositionMs = 0) else it }) }
@@ -3031,23 +3775,10 @@ class LibrarySession(
     }
 
     /**
-     * Starts a dropped Direct Play session while the episode list is open, so
-     * peers are already connected when an episode is played.
+     * Online-only hygiene: passive Details/Files browsing must NOT open live P2P swarm connections
+     * before the user explicitly taps Play.
      */
-    private fun warmDirectPlay(key: String) {
-        fun eligible(entry: DownloadEntry?) = entry != null && entry.directPlay && entry.engineId == null &&
-            !entry.isDeleting && !serviceSuppressed && !shutdownInProgress() && payloadAllowed()
-        if (!eligible(_ui.value.library.find { it.key == key })) return
-        scope.launchCommand {
-            val current = _ui.value.library.find { it.key == key }
-            if (!eligible(current)) return@launchCommand
-            val nextGen = current!!.generation + 1
-            patch(current.key) { it.copy(generation = nextGen, lifecycleState = EntryLifecycleState.PREPARING, error = null) }
-            restoreEntry(current, startPaused = false, commandGeneration = nextGen)
-            persist()
-            syncService()
-        }
-    }
+    private fun warmDirectPlay(@Suppress("UNUSED_PARAMETER") key: String) = Unit
 
     fun openDetails(entry: DownloadEntry) = openDetails(entry.key)
 
@@ -3345,11 +4076,23 @@ class LibrarySession(
 
     fun stopAll(onFinished: (() -> Unit)? = null) {
         (app as? WebtorApp)?.httpPlaybackLease?.clear()
+        debounceJob?.cancel()
+        prefetchJob?.cancel()
+        draftGeneration++
         serviceSuppressed = true
         settings.edit().putBoolean("serviceSuppressed", true).apply()
         scope.launch {
             initialized.await()
             mutex.withLock {
+                val uncommittedPrepareId = _ui.value.prepare?.engineId?.takeIf { id ->
+                    id.isNotBlank() && _ui.value.library.none { it.engineId == id }
+                }
+                if (uncommittedPrepareId != null) {
+                    withContext(io + NonCancellable) { runCatching { client.remove(uncommittedPrepareId, true) } }
+                }
+                if (_ui.value.prepare != null) {
+                    _ui.update { it.copy(prepare = null, prepareMode = PrepareMode.AddSheet, quickStreamTarget = null, sourceStatus = null) }
+                }
                 val targets = _ui.value.library.filter { it.engineId != null && !it.isDeleting }
                 val genMap = targets.associate { it.key to (it.generation + 1) }
                 _ui.update { state ->
@@ -3778,6 +4521,11 @@ class LibrarySession(
                 throw t
             }
             Log.e(EngineHost.TAG, "addTorrent failed gen=$generation", t)
+            createdId?.let { id ->
+                if (_ui.value.library.none { it.engineId == id }) {
+                    withContext(io + NonCancellable) { runCatching { client.remove(id, true) } }
+                }
+            }
             if (generation != draftGeneration || isShuttingDown.get()) return
             val msg = readableError(t)
             _ui.update { state ->
@@ -3933,24 +4681,29 @@ class LibrarySession(
                     files = torrent.files.map {
                         SavedFile(
                             it.index, it.name, it.path, it.length,
-                            progress = it.progress,
-                            verifiedBytes = it.verifiedBytes.coerceIn(0L, it.length.coerceAtLeast(0L)),
+                            progress = if (live.directPlay) 0.0 else it.progress,
+                            verifiedBytes = if (live.directPlay) 0L else it.verifiedBytes.coerceIn(0L, it.length.coerceAtLeast(0L)),
                         )
                     },
                     selected = selected,
                 )
-                val free = withContext(io) { storage.freeBytes }
-                val needed = selected.sumOf { index -> skeleton.files.first { it.index == index }.length }
-                check(needed <= free) {
-                    "Espacio insuficiente. Esta descarga requiere ${formatBytes(needed)}; hay ${formatBytes(free)} disponible."
+                val createdResult = if (live.directPlay) {
+                    CreatedDownloadFiles(skeleton.files)
+                } else {
+                    val free = withContext(io) { storage.freeBytes }
+                    val needed = selected.sumOf { index -> skeleton.files.first { it.index == index }.length }
+                    check(needed <= free) {
+                        "Espacio insuficiente. Esta descarga requiere ${formatBytes(needed)}; hay ${formatBytes(free)} disponible."
+                    }
+                    withContext(io) { storage.createFiles(skeleton, storage.folder) }
                 }
-                val createdResult = withContext(io) { storage.createFiles(skeleton, storage.folder) }
-                created = createdResult.files
+                created = if (live.directPlay) null else createdResult.files
                 createdGroupUri = createdResult.groupUri
-                val pfds = withContext(io) { storage.openFiles(created!!, selected) }
+                val materializedFiles = createdResult.files
+                val pfds = if (live.directPlay) emptyList() else withContext(io) { storage.openFiles(materializedFiles, selected) }
                 var accepted = false
                 try {
-                    val descriptors = descriptorsFor(created!!, pfds, selected)
+                    val descriptors = if (live.directPlay) List<Int?>(materializedFiles.size) { null } else descriptorsFor(materializedFiles, pfds, selected)
                     mutex.withLock {
                         val beforeConfigure = _ui.value.library.find { it.key == entry.key }
                         if (beforeConfigure != null && restoreStillApplies(
@@ -3962,7 +4715,13 @@ class LibrarySession(
                             // Pause/delete commands take this same mutex. The
                             // generation check and native configure are thus a
                             // single serialized state transition.
-                            withContext(io) { client.configure(entry.engineId!!, descriptors, selected) }
+                            withContext(io) {
+                                if (live.directPlay) {
+                                    client.configure(entry.engineId!!, descriptors, selected, "stream", directPlayMemoryBytes())
+                                } else {
+                                    client.configure(entry.engineId!!, descriptors, selected)
+                                }
+                            }
                             val latest = _ui.value.library.find { it.key == entry.key }
                             if (latest != null && restoreStillApplies(
                                     latest.generation,
@@ -3977,7 +4736,7 @@ class LibrarySession(
                                     else it.copy(
                                         metadata = metadata,
                                         metadataReady = true,
-                                        files = created!!,
+                                        files = materializedFiles,
                                         downloadGroupUri = createdGroupUri,
                                         selected = selected,
                                         error = null,
@@ -3993,7 +4752,7 @@ class LibrarySession(
                 }
                 if (!accepted) {
                     withContext(io + NonCancellable) { runCatching { client.remove(entry.engineId!!, false) } }
-                    withContext(io) { storage.deleteFiles(created!!) }
+                    created?.let { withContext(io) { storage.deleteFiles(it) } }
                     created = null
                     val latest = _ui.value.library.find { it.key == entry.key }
                     if (latest?.let { it.engineId == entry.engineId && it.paused } == true) {
@@ -4647,9 +5406,12 @@ internal fun nextEpisodeToWarm(entry: DownloadEntry, playing: SavedFile, playNex
 private const val LOCAL_VOLUME_ACK_KEY = "localVolumeRootAck"
 private const val PIN_MODE_DEFAULT_KEY = "pinModeDefault"
 private const val MAX_UNDO_ACTIONS = 8
+private const val HISTORY_PERSIST_INTERVAL_MS = 10_000L
 private const val TRANSFER_LOCK_GRACE_MS = 180_000L
 private const val SERVICE_REFRESH_MS = 60_000L
 private const val NETWORK_LOSS_GRACE_MS = 3_000L
+private const val STREAMING_DESTINATION_LABEL = "En vivo · 0 GB"
+private const val SAVED_FOR_STREAMING_NOTICE = "Torrent guardado para ver en vivo · 0 GB"
 
 internal fun isEntryUsedByCastSession(
     entry: DownloadEntry,

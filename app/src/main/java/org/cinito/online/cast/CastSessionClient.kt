@@ -20,6 +20,8 @@ data class CastRemoteUpdate(
     val subtitleCapabilityOverride: CastSubtitleControlCapability? = null,
     val ssapConnected: Boolean? = null,
     val hasCiniToTvApp: Boolean? = null,
+    /** Explicit transport/receiver label (e.g. "Google Cast · CAF (8AE1507D)" vs "Fallback (CC1AD845)"). */
+    val modeLabelOverride: String? = null,
 )
 
 interface CastSessionClient {

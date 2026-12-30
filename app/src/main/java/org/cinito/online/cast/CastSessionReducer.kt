@@ -86,6 +86,7 @@ object CastSessionReducer {
             audioControlCapability = nextCapability,
             hasSsapControl = update.ssapConnected ?: current.hasSsapControl,
             hasCiniToTvApp = nextHasTvApp,
+            activeModeLabel = update.modeLabelOverride ?: current.activeModeLabel,
             errorMessage = nextError,
         )
     }

@@ -54,7 +54,8 @@ fun CastAudioTrackSection(
     onOpenDpad: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val canSwitchDirectly = castState.audioControlCapability == CastAudioControlCapability.NativeSwitch
+    val canSwitchDirectly = castState.audioControlCapability == CastAudioControlCapability.NativeSwitch ||
+        (castState.connectedDevice?.protocol == org.cinito.online.cast.CastProtocol.GoogleCast && castState.audioTracks.size > 1)
     val caps = castState.capabilities
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -69,8 +70,8 @@ fun CastAudioTrackSection(
                     color = CinemaColors.TextSecondary,
                 )
                 FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
-                    verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
+                    horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                    verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                 ) {
                     castState.audioTracks.forEach { aud ->
                         val label = buildString {
@@ -85,6 +86,7 @@ fun CastAudioTrackSection(
                                 Icon(Icons.Default.Audiotrack, contentDescription = null, modifier = Modifier.size(15.dp))
                             },
                             label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            modifier = Modifier.heightIn(min = CinemaSizes.touchMin),
                         )
                     }
                 }
@@ -208,7 +210,7 @@ fun CastAudioTrackSection(
                 }
             }
             CastAudioControlCapability.SingleTrack, CastAudioControlCapability.None -> {
-                if (castState.audioTracks.isNotEmpty() || castState.audioControlCapability == CastAudioControlCapability.SingleTrack) {
+                if (!canSwitchDirectly && (castState.audioTracks.isNotEmpty() || castState.audioControlCapability == CastAudioControlCapability.SingleTrack)) {
                     Text(
                         text = stringResource(R.string.cast_sheet_audio_not_supported),
                         style = if (layout == CastTrackLayout.RadioList) MaterialTheme.typography.bodySmall else MaterialTheme.typography.labelSmall,

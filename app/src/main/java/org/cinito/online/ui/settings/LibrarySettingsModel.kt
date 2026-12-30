@@ -10,9 +10,22 @@ import webtor.app.local.LocalScanUi
 internal object LibrarySettingsModel {
     const val CARD_TITLE = "Biblioteca y carpeta"
 
-    /** Exact permission copy of §6. True only while «Borrar archivo» does not exist: never say «solo lectura». */
+    /** Permission copy updated for phase 2 («Borrar archivo» exists only from Detalle on explicit request). */
     const val FOLDER_PERMISSION_COPY =
-        "Aquí guarda CiniTo tus descargas y reconoce tus videos. No mueve ni borra tus otros archivos."
+        "Aquí guarda CiniTo tus descargas y reconoce tus videos. No mueve tus archivos y solo borra uno si tú lo pides."
+
+    const val EXTRA_FOLDERS_TITLE = "Carpetas adicionales (solo lectura)"
+    const val EXTRA_FOLDERS_NOTE =
+        "CiniTo solo lee estas carpetas para reconocer videos: no guarda descargas ni borra nada ahí."
+    const val ADD_EXTRA_FOLDER = "Agregar carpeta"
+    const val REMOVE_EXTRA_FOLDER = "Quitar"
+
+    const val PICK_FILES_TITLE = "Elegir videos sueltos"
+    const val PICK_FILES_ACTION = "Elegir videos"
+
+    const val PIN_MODE_TITLE = "Al fijar una versión"
+    const val PIN_MODE_NOTE =
+        "Elige si «Fijar versión» guarda esa release exacta (con respaldo similar si muere) o cualquier versión de calidad e idioma similares."
 
     const val BACKUP_PINS_TITLE = "Incluir versiones fijadas en el backup"
     const val BACKUP_PINS_NOTE =

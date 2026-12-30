@@ -12,7 +12,7 @@ class LibrarySettingsModelTest {
 
     @Test fun permissionCopyIsExactAndNeverReadOnly() {
         assertEquals(
-            "Aquí guarda CiniTo tus descargas y reconoce tus videos. No mueve ni borra tus otros archivos.",
+            "Aquí guarda CiniTo tus descargas y reconoce tus videos. No mueve tus archivos y solo borra uno si tú lo pides.",
             LibrarySettingsModel.FOLDER_PERMISSION_COPY,
         )
         assertFalse(LibrarySettingsModel.FOLDER_PERMISSION_COPY.contains("lectura", ignoreCase = true))

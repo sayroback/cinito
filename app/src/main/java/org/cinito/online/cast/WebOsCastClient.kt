@@ -667,7 +667,17 @@ class WebOsCastClient(
 
     override suspend fun stop() {
         when (transport) {
-            ActiveTransport.Bridge -> mediaServer.enqueueTvCommand("STOP")
+            ActiveTransport.Bridge -> {
+                try {
+                    mediaServer.enqueueTvCommand("STOP")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: IllegalStateException) {
+                    // Already stopped / no active media snapshot on the bridge.
+                }
+                transport = ActiveTransport.None
+                activeModeResolved = null
+            }
             ActiveTransport.Dlna -> {
                 dlna.stop()
                 transport = ActiveTransport.None

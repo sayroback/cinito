@@ -110,6 +110,11 @@ fun CineSettingsScreen(
     onScanLocalFolder: () -> Unit = {},
     onAcknowledgeLocalVolume: () -> Unit = {},
     onRestoreLocal: (webtor.app.local.LocalItem) -> Unit = {},
+    onAddExtraFolder: () -> Unit = {},
+    onRemoveExtraFolder: (String) -> Unit = {},
+    onAcknowledgeExtraVolume: (String) -> Unit = {},
+    onPickLocalFiles: () -> Unit = {},
+    onDefaultPinMode: (webtor.app.PinMode) -> Unit = {},
     onExportBetaDiagnostics: () -> Unit = {},
 ) {
     var showTorznabDialog by remember { mutableStateOf(false) }
@@ -416,6 +421,7 @@ fun CineSettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Row(
+                        modifier = Modifier.weight(1f).padding(end = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
@@ -428,7 +434,7 @@ fun CineSettingsScreen(
                     OutlinedButton(onClick = { showTorznabDialog = true }) {
                         Icon(Icons.Default.Add, contentDescription = null)
                         Spacer(Modifier.width(4.dp))
-                        Text("Añadir")
+                        Text("Añadir", maxLines = 1, softWrap = false)
                     }
                 }
                 torznabConfigs.forEach { cfg ->
@@ -461,6 +467,11 @@ fun CineSettingsScreen(
                     onScanNow = onScanLocalFolder,
                     onAcknowledgeVolume = onAcknowledgeLocalVolume,
                     onRestoreLocal = onRestoreLocal,
+                    onAddExtraFolder = onAddExtraFolder,
+                    onRemoveExtraFolder = onRemoveExtraFolder,
+                    onAcknowledgeExtraVolume = onAcknowledgeExtraVolume,
+                    onPickLocalFiles = onPickLocalFiles,
+                    onDefaultPinMode = onDefaultPinMode,
                 )
             }
         }
@@ -660,16 +671,26 @@ private fun AddTorznabDialog(
             }
         },
         confirmButton = {
+            val trimmedUrl = url.trim()
+            val urlValid = remember(trimmedUrl) {
+                val parsed = runCatching { java.net.URI(trimmedUrl) }.getOrNull()
+                val scheme = parsed?.scheme?.lowercase()
+                val host = parsed?.host
+                !host.isNullOrBlank() && (
+                    scheme == "https" ||
+                        (scheme == "http" && org.cinito.online.network.NetworkSafety.isPrivateLanHost(host))
+                    )
+            }
             Button(
                 onClick = {
                     onSave(
                         name,
-                        url,
+                        trimmedUrl,
                         apiKey,
                         selectedCategories,
                     )
                 },
-                enabled = name.isNotBlank() && url.isNotBlank() && apiKey.isNotBlank() && selectedCategories.isNotEmpty(),
+                enabled = name.isNotBlank() && urlValid && apiKey.isNotBlank() && selectedCategories.isNotEmpty(),
             ) { Text("Guardar") }
         },
         dismissButton = {
@@ -708,7 +729,10 @@ private fun TmdbApiKeyDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(apiKey.trim()) }) {
+            Button(
+                onClick = { onSave(apiKey.trim()) },
+                enabled = apiKey.isNotBlank() || hasExistingKey,
+            ) {
                 Text(if (apiKey.isBlank() && hasExistingKey) "Quitar clave" else "Guardar")
             }
         },

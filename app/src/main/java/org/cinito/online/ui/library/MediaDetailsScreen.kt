@@ -33,10 +33,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkAdded
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -46,6 +49,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -106,6 +110,8 @@ import webtor.app.WebtorApp
 import webtor.app.formatBytes
 import webtor.app.formatEta
 import webtor.app.formatSpeed
+import webtor.app.local.LocalDeleteCopy
+import webtor.app.local.LocalItem
 import webtor.app.playbackTime
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -127,6 +133,13 @@ fun MediaDetailsScreen(
     primaryAction: PrimaryAction? = null,
     /** Plays the pinned / last version over the internet when the entry has no file on the phone. */
     onPlayOnline: (() -> Unit)? = null,
+    /** Non-null when viewing a folder/picked video: hides torrent controls and exposes «Borrar archivo» ONLY here. */
+    localItem: LocalItem? = null,
+    onHideLocal: (() -> Unit)? = null,
+    onDeleteLocalFile: (() -> Unit)? = null,
+    isSavedTorrent: Boolean = false,
+    onToggleSaveTorrent: (() -> Unit)? = null,
+    onDownloadOffline: (() -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
 
@@ -465,56 +478,105 @@ fun MediaDetailsScreen(
 
                 Spacer(Modifier.height(CinemaSpacing.sm))
 
-                // Secondary row of 48dp: [Mi lista] + [Desde el inicio]
+                // Secondary row of 48dp: [Guardar torrent | Mi lista] + [Desde el inicio]
                 val myListLabel = stringResource(R.string.a11y_my_list_toggle)
                 val myListAdded = stringResource(R.string.a11y_my_list_added)
                 val myListNotAdded = stringResource(R.string.a11y_my_list_not_added)
+                val saveTorrentLabel = stringResource(
+                    if (isSavedTorrent) R.string.detail_saved_torrent else R.string.detail_save_torrent,
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                 ) {
-                    Surface(
-                        shape = CinemaRadius.pill,
-                        color = if (isInMyList) CinemaColors.PrimaryMuted else Color.Transparent,
-                        border = BorderStroke(
-                            width = 1.dp,
-                            color = if (isInMyList) CinemaColors.Primary else CinemaColors.HairlineBorderStrong,
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = CinemaSizes.buttonPrimary)
-                            .clip(CinemaRadius.pill)
-                            .toggleable(
-                                value = isInMyList,
-                                enabled = onToggleMyList != null,
-                                role = Role.Switch,
-                                onValueChange = { onToggleMyList?.invoke() },
-                            )
-                            .semantics {
-                                stateDescription = if (isInMyList) myListAdded else myListNotAdded
-                            },
-                    ) {
-                        Row(
+                    if (card.entry.directPlay && onToggleSaveTorrent != null) {
+                        Surface(
+                            shape = CinemaRadius.pill,
+                            color = if (isSavedTorrent) CinemaColors.PrimaryMuted else Color.Transparent,
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (isSavedTorrent) CinemaColors.Primary else CinemaColors.HairlineBorderStrong,
+                            ),
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = CinemaSpacing.md, vertical = CinemaSpacing.sm),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically,
+                                .weight(1f)
+                                .heightIn(min = CinemaSizes.buttonPrimary)
+                                .clip(CinemaRadius.pill)
+                                .toggleable(
+                                    value = isSavedTorrent,
+                                    role = Role.Switch,
+                                    onValueChange = { onToggleSaveTorrent() },
+                                )
+                                .semantics {
+                                    stateDescription = if (isSavedTorrent) myListAdded else myListNotAdded
+                                },
                         ) {
-                            Icon(
-                                imageVector = if (isInMyList) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
-                                contentDescription = null,
-                                tint = if (isInMyList) CinemaColors.PrimarySoft else CinemaColors.TextPrimary,
-                                modifier = Modifier.size(CinemaSpacing.md),
-                            )
-                            Spacer(Modifier.width(CinemaSpacing.xs))
-                            Text(
-                                text = myListLabel,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = CinemaColors.TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = CinemaSpacing.md, vertical = CinemaSpacing.sm),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = if (isSavedTorrent) Icons.Default.BookmarkAdded else Icons.Default.Bolt,
+                                    contentDescription = null,
+                                    tint = if (isSavedTorrent) CinemaColors.PrimarySoft else CinemaColors.TextPrimary,
+                                    modifier = Modifier.size(CinemaSpacing.md),
+                                )
+                                Spacer(Modifier.width(CinemaSpacing.xs))
+                                Text(
+                                    text = saveTorrentLabel,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = CinemaColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    } else {
+                        Surface(
+                            shape = CinemaRadius.pill,
+                            color = if (isInMyList) CinemaColors.PrimaryMuted else Color.Transparent,
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (isInMyList) CinemaColors.Primary else CinemaColors.HairlineBorderStrong,
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = CinemaSizes.buttonPrimary)
+                                .clip(CinemaRadius.pill)
+                                .toggleable(
+                                    value = isInMyList,
+                                    enabled = onToggleMyList != null,
+                                    role = Role.Switch,
+                                    onValueChange = { onToggleMyList?.invoke() },
+                                )
+                                .semantics {
+                                    stateDescription = if (isInMyList) myListAdded else myListNotAdded
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = CinemaSpacing.md, vertical = CinemaSpacing.sm),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = if (isInMyList) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                                    contentDescription = null,
+                                    tint = if (isInMyList) CinemaColors.PrimarySoft else CinemaColors.TextPrimary,
+                                    modifier = Modifier.size(CinemaSpacing.md),
+                                )
+                                Spacer(Modifier.width(CinemaSpacing.xs))
+                                Text(
+                                    text = myListLabel,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = CinemaColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
 
@@ -541,7 +603,40 @@ fun MediaDetailsScreen(
                 }
 
                 // Single-row status line (§3.3 & §6.2)
-                if (!card.swarm.isDirectPlay && !card.swarm.isCompleted) {
+                if (card.entry.directPlay) {
+                    Spacer(Modifier.height(CinemaSpacing.sm))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = CinemaSizes.rowHeader)
+                            .clip(RoundedCornerShape(CinemaRadius.sm))
+                            .clickable { fileQualityExpanded = true }
+                            .padding(horizontal = CinemaSpacing.xs, vertical = CinemaSpacing.xs),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Bolt,
+                            contentDescription = null,
+                            tint = if (isSavedTorrent) CinemaColors.Secondary else CinemaColors.PrimarySoft,
+                            modifier = Modifier.size(CinemaSpacing.md),
+                        )
+                        Text(
+                            text = stringResource(
+                                if (isSavedTorrent) {
+                                    R.string.detail_saved_torrent_status
+                                } else {
+                                    R.string.detail_streaming_zero_gb
+                                },
+                            ),
+                            style = MaterialTheme.typography.bodySmall.tabular(),
+                            color = CinemaColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                } else if (!card.swarm.isDirectPlay && !card.swarm.isCompleted) {
                     val pct = (card.entry.progress * 100f).toInt().coerceIn(0, 100)
                     Spacer(Modifier.height(CinemaSpacing.sm))
                     Row(
@@ -732,6 +827,36 @@ fun MediaDetailsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
                     ) {
+                        if (localItem != null) {
+                            Surface(
+                                shape = RoundedCornerShape(CinemaRadius.md),
+                                color = CinemaColors.Surface,
+                                border = BorderStroke(1.dp, CinemaColors.HairlineBorder),
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(CinemaSpacing.sm),
+                                    verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                                ) {
+                                    val originLabel = when {
+                                        localItem.isPicked -> "Archivo elegido"
+                                        !localItem.folderName.isNullOrBlank() -> "De tu carpeta · ${localItem.folderName}"
+                                        else -> "De tu carpeta"
+                                    }
+                                    Text(
+                                        text = originLabel,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = CinemaColors.Secondary,
+                                    )
+                                    Text(
+                                        text = "${localItem.name} · ${formatBytes(localItem.sizeBytes.coerceAtLeast(0L))}",
+                                        style = MaterialTheme.typography.bodySmall.tabular(),
+                                        color = CinemaColors.TextSecondary,
+                                    )
+                                }
+                            }
+                        } else {
                         // Swarm telemetry
                         Surface(
                             shape = RoundedCornerShape(CinemaRadius.md),
@@ -808,6 +933,7 @@ fun MediaDetailsScreen(
                                 }
                             }
                         }
+                        }
 
                         if (primaryFile != null) {
                             VerifiedTracksCard(
@@ -822,32 +948,92 @@ fun MediaDetailsScreen(
                             )
                         }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                        if (localItem != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (onHideLocal != null) {
+                                    OutlinedButton(
+                                        onClick = onHideLocal,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = CinemaSizes.buttonPrimary),
+                                    ) {
+                                        Text("Quitar de la biblioteca", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                if (onDeleteLocalFile != null) {
+                                    OutlinedButton(
+                                        onClick = onDeleteLocalFile,
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = CinemaColors.Danger),
+                                        border = BorderStroke(1.dp, CinemaColors.Danger.copy(alpha = 0.55f)),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = CinemaSizes.buttonPrimary),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(CinemaSpacing.md),
+                                        )
+                                        Spacer(Modifier.width(CinemaSpacing.xs))
+                                        Text(LocalDeleteCopy.ACTION, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        } else {
+                        val showPauseResume = !card.entry.directPlay && !card.swarm.isCompleted && !card.entry.controlsBusy()
+                        val isStoppedOrPaused = card.entry.paused || card.entry.engineId == null || card.swarm.isError
+                        if (card.entry.directPlay && onDownloadOffline != null) {
                             OutlinedButton(
-                                onClick = { onPauseResume(card.entry) },
+                                onClick = onDownloadOffline,
                                 modifier = Modifier
-                                    .weight(1f)
+                                    .fillMaxWidth()
                                     .heightIn(min = CinemaSizes.buttonPrimary),
                             ) {
                                 Icon(
-                                    imageVector = if (card.entry.paused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                    imageVector = Icons.Default.Download,
                                     contentDescription = null,
                                     modifier = Modifier.size(CinemaSpacing.md),
                                 )
                                 Spacer(Modifier.width(CinemaSpacing.xs))
                                 Text(
-                                    text = if (card.entry.paused) {
-                                        stringResource(R.string.detail_resume)
-                                    } else {
-                                        stringResource(R.string.detail_pause)
-                                    },
+                                    text = stringResource(R.string.detail_download_offline),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (showPauseResume) {
+                                OutlinedButton(
+                                    onClick = { onPauseResume(card.entry) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = CinemaSizes.buttonPrimary),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isStoppedOrPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(CinemaSpacing.md),
+                                    )
+                                    Spacer(Modifier.width(CinemaSpacing.xs))
+                                    Text(
+                                        text = if (isStoppedOrPaused) {
+                                            stringResource(R.string.detail_resume)
+                                        } else {
+                                            stringResource(R.string.detail_pause)
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                             OutlinedButton(
                                 onClick = { onOpenFiles(card.entry) },
@@ -873,7 +1059,13 @@ fun MediaDetailsScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Delete,
-                                    contentDescription = stringResource(R.string.detail_delete_download),
+                                    contentDescription = stringResource(
+                                        if (card.entry.directPlay && isSavedTorrent) {
+                                            R.string.detail_remove_saved_torrent
+                                        } else {
+                                            R.string.detail_delete_download
+                                        },
+                                    ),
                                     tint = CinemaColors.Danger,
                                 )
                             }
@@ -885,6 +1077,7 @@ fun MediaDetailsScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = CinemaColors.TextSecondary,
                             )
+                        }
                         }
                     }
                 }
@@ -909,7 +1102,6 @@ private fun EpisodeRowCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = CinemaSpacing.screen, vertical = CinemaSpacing.xxs)
-            .semantics(mergeDescendants = true) {}
             .clickable(enabled = item.canPlay, onClick = onClick),
         shape = RoundedCornerShape(CinemaRadius.md),
         color = if (isResumeTarget) CinemaColors.PrimaryMuted.copy(alpha = 0.28f) else CinemaColors.Surface,

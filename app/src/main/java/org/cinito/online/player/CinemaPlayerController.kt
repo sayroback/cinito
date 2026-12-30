@@ -221,6 +221,8 @@ class CinemaPlayerController(
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
         if (inferredLang != null) {
             paramsBuilder.setPreferredTextLanguage(inferredLang)
+        } else {
+            paramsBuilder.setPreferredTextLanguages()
         }
         exo.trackSelectionParameters = paramsBuilder.build()
         exo.setMediaItem(mediaItem, resumePos)

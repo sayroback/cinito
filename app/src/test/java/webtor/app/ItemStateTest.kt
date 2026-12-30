@@ -138,7 +138,7 @@ class ItemStateTest {
     fun localMenuIsClosedSet() {
         val forbidden = setOf(
             MenuAction.DeleteDownload, MenuAction.SearchVersion, MenuAction.ToggleWatched,
-            MenuAction.Details, MenuAction.RemoveFromHistory,
+            MenuAction.RemoveFromHistory,
         )
         allFacts().filter { it.ref is ItemRef.Local }.forEach { f ->
             val s = ItemState.of(f)
@@ -162,7 +162,7 @@ class ItemStateTest {
     fun localAvailableMenuExactOrder() {
         val s = ItemState.of(ItemFacts(ItemRef.Local("lf:1")))
         assertEquals(
-            listOf("Reproducir", "Transmitir a TV", "Buscar datos", "Mi lista", "Quitar de la biblioteca"),
+            listOf("Reproducir", "Transmitir a TV", "Buscar datos", "Mi lista", "Detalles", "Quitar de la biblioteca"),
             s.menu.map { it.label },
         )
         val inList = ItemState.of(ItemFacts(ItemRef.Local("lf:1"), intent = Intent.MyList))

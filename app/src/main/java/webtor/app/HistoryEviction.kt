@@ -14,9 +14,11 @@ fun historyEvictionKeys(
     leasedKeys: Set<String>,
     castProtectedKeys: Set<String>,
     maxHistoryEntries: Int = 100,
+    protectedTorrentHashes: Set<String> = emptySet(),
 ): Set<String> {
     val cap = maxHistoryEntries.coerceAtLeast(0)
-    val qualifiedCount = entries.count { it.lastPlayedAt != null }
+    val protected = protectedTorrentHashes.mapTo(hashSetOf()) { it.lowercase() }
+    val qualifiedCount = entries.count { it.lastPlayedAt != null && it.key.lowercase() !in protected }
     val excess = qualifiedCount - cap
     if (excess <= 0) return emptySet()
 
@@ -30,6 +32,7 @@ fun historyEvictionKeys(
                 !entry.isDeleting &&
                 entry.key !in leasedKeys &&
                 entry.key !in castProtectedKeys &&
+                entry.key.lowercase() !in protected &&
                 HEX_INFOHASH_REGEX.matches(entry.key)
         }
         .sortedWith(

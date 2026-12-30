@@ -28,6 +28,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
@@ -373,6 +374,7 @@ fun ChooseFilesOverlay(
     target: QuickStreamTarget? = null,
     cachedProbe: SwarmProbeResult? = null,
     onMeasureSwarm: (() -> Unit)? = null,
+    onSaveTorrent: (() -> Unit)? = null,
 ) {
     val busy = draft?.busy == true
     BackHandler(enabled = true, onBack = onCancel)
@@ -427,12 +429,6 @@ fun ChooseFilesOverlay(
     val canStream = ready && selection.isNotEmpty() && !busy
     val canDownload = ready && selection.isNotEmpty() && !busy && !insufficientSpace
 
-    val downloadButtonLabel = if (selectedBytes > 0L) {
-        stringResource(R.string.prepare_download_size, formatBytes(selectedBytes))
-    } else {
-        stringResource(R.string.prepare_download_to_phone)
-    }
-
     Scaffold(
         modifier = Modifier.fillMaxSize().imePadding(),
         contentWindowInsets = WindowInsets.statusBars,
@@ -483,25 +479,7 @@ fun ChooseFilesOverlay(
                             .padding(horizontal = CinemaSpacing.screen, vertical = CinemaSpacing.sm),
                         verticalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
                     ) {
-                        val freeLabel = if (storageKnown) {
-                            stringResource(R.string.prepare_free_space, formatBytes(freeBytes))
-                        } else {
-                            "Espacio disponible desconocido"
-                        }
-                        Text(
-                            text = "$destination · $freeLabel",
-                            style = MaterialTheme.typography.bodySmall.tabular(),
-                            color = CinemaColors.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (insufficientSpace) {
-                            Text(
-                                text = "No hay espacio suficiente para descargar ${formatBytes(selectedBytes)}.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = CinemaColors.Danger,
-                            )
-                        } else if (selection.isEmpty()) {
+                        if (selection.isEmpty()) {
                             Text(
                                 text = "Selecciona al menos un archivo para continuar.",
                                 style = MaterialTheme.typography.bodySmall,
@@ -509,61 +487,63 @@ fun ChooseFilesOverlay(
                             )
                         }
 
-                        if (directPlayDefault) {
-                            Button(
-                                onClick = onDirectPlay,
-                                enabled = canStream,
-                                modifier = Modifier.fillMaxWidth().heightIn(min = CinemaSizes.buttonPrimary),
-                            ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(CinemaSpacing.xs))
-                                Text(
-                                    text = stringResource(R.string.prepare_play),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                        Button(
+                            onClick = onDirectPlay,
+                            enabled = canStream,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = CinemaSizes.buttonPrimary),
+                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(CinemaSpacing.xs))
+                            Text(
+                                text = stringResource(R.string.add_sheet_stream_now),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (onSaveTorrent != null) {
                             OutlinedButton(
-                                onClick = onDownload,
-                                enabled = canDownload,
+                                onClick = onSaveTorrent,
+                                enabled = !busy,
                                 modifier = Modifier.fillMaxWidth().heightIn(min = CinemaSizes.buttonPrimary),
                             ) {
-                                Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(CinemaSpacing.xs))
                                 Text(
-                                    text = downloadButtonLabel,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        } else {
-                            Button(
-                                onClick = onDownload,
-                                enabled = canDownload,
-                                modifier = Modifier.fillMaxWidth().heightIn(min = CinemaSizes.buttonPrimary),
-                            ) {
-                                Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(CinemaSpacing.xs))
-                                Text(
-                                    text = downloadButtonLabel,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = onDirectPlay,
-                                enabled = canStream,
-                                modifier = Modifier.fillMaxWidth().heightIn(min = CinemaSizes.buttonPrimary),
-                            ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(CinemaSpacing.xs))
-                                Text(
-                                    text = stringResource(R.string.prepare_play),
+                                    text = stringResource(R.string.add_sheet_save_torrent),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
+                        TextButton(
+                            onClick = onDownload,
+                            enabled = canDownload,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = CinemaSizes.buttonPrimary),
+                        ) {
+                            Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(CinemaSpacing.xs))
+                            Text(
+                                text = stringResource(R.string.add_sheet_download_offline),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        val freeLabel = if (storageKnown) {
+                            stringResource(R.string.prepare_free_space, formatBytes(freeBytes))
+                        } else {
+                            "Espacio disponible desconocido"
+                        }
+                        Text(
+                            text = if (insufficientSpace) {
+                                "No hay espacio suficiente para descargar ${formatBytes(selectedBytes)} ($destination · $freeLabel)."
+                            } else {
+                                "$destination · $freeLabel"
+                            },
+                            style = MaterialTheme.typography.bodySmall.tabular(),
+                            color = if (insufficientSpace) CinemaColors.Danger else CinemaColors.TextSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }

@@ -4,14 +4,13 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.VolumeDown
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
@@ -78,9 +77,9 @@ internal fun CastVolumeControl(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = CinemaSpacing.xs, vertical = CinemaSpacing.xxs),
+                .padding(start = CinemaSpacing.xs, end = CinemaSpacing.md, top = CinemaSpacing.xxs, bottom = CinemaSpacing.xxs),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xxs),
+            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
         ) {
             IconButton(
                 onClick = { onToggleMute(!isMuted) },
@@ -90,20 +89,6 @@ internal fun CastVolumeControl(
                     imageVector = if (isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                     contentDescription = muteLabel,
                     tint = if (isMuted) CinemaColors.Danger else CinemaColors.TextSecondary,
-                )
-            }
-            IconButton(
-                onClick = {
-                    val next = draft.step(-CastVolumeDraft.STEP)
-                    draft = next
-                    onVolumeChange(next.value)
-                },
-                modifier = Modifier.size(CinemaSizes.touchMin),
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.VolumeDown,
-                    contentDescription = stringResource(R.string.cast_volume_down),
-                    tint = CinemaColors.TextPrimary,
                 )
             }
             Slider(
@@ -118,25 +103,12 @@ internal fun CastVolumeControl(
                 colors = castSliderColors(),
                 modifier = Modifier
                     .weight(1f)
+                    .heightIn(min = CinemaSizes.touchMin)
                     .semantics {
                         contentDescription = volumeLabel
                         stateDescription = volumeState
                     },
             )
-            IconButton(
-                onClick = {
-                    val next = draft.step(CastVolumeDraft.STEP)
-                    draft = next
-                    onVolumeChange(next.value)
-                },
-                modifier = Modifier.size(CinemaSizes.touchMin),
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Add,
-                    contentDescription = stringResource(R.string.cast_volume_up),
-                    tint = CinemaColors.TextPrimary,
-                )
-            }
         }
     }
 }

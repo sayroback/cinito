@@ -45,6 +45,7 @@ fun CinemaPlayerTimeline(
     onScrubMove: (Long) -> Unit,
     onScrubFinish: (Long) -> Unit,
     modifier: Modifier = Modifier,
+    onJumpDialogOpenChange: (Boolean) -> Unit = {},
 ) {
     var showRemaining by remember { mutableStateOf(false) }
 
@@ -64,6 +65,7 @@ fun CinemaPlayerTimeline(
             style = MaterialTheme.typography.labelMedium.tabular(),
             color = if (isScrubbing) CinemaColors.Primary else CinemaColors.TextPrimary,
             modifier = Modifier.widthIn(min = CinemaSizes.timelineTimeMinWidth),
+            onDialogOpenChange = onJumpDialogOpenChange,
         )
 
         PlaybackTrack(

@@ -58,11 +58,13 @@ fun shouldDiscardOnExit(
     entry: DownloadEntry,
     leased: Boolean,
     protectedByCast: Boolean,
+    isSavedTorrent: Boolean = false,
 ): Boolean = entry.directPlay &&
     entry.lastPlayedAt == null &&
     !entry.isDeleting &&
     !leased &&
-    !protectedByCast
+    !protectedByCast &&
+    !isSavedTorrent
 
 /**
  * Legacy qualification (§2.1.11): latest bookmark timestamp of a file watched
@@ -81,10 +83,16 @@ fun legacyQualifiedAt(entry: DownloadEntry): Long? = entry.files.asSequence()
  * Legacy `directPlay` entries are migrated with a non-null `lastPlayedAt` on load,
  * so only schema >= 2 unqualified samples match.
  */
-fun startupSweepKeys(entries: List<DownloadEntry>): Set<String> = entries.asSequence()
-    .filter { it.directPlay && it.lastPlayedAt == null }
-    .map { it.key }
-    .toSet()
+fun startupSweepKeys(
+    entries: List<DownloadEntry>,
+    protectedTorrentHashes: Set<String> = emptySet(),
+): Set<String> {
+    val protected = protectedTorrentHashes.mapTo(hashSetOf()) { it.lowercase() }
+    return entries.asSequence()
+        .filter { it.directPlay && it.lastPlayedAt == null && it.key.lowercase() !in protected }
+        .map { it.key }
+        .toSet()
+}
 
 /** Returns keys present in [before] that are no longer active in [after] (§2.1.5). */
 fun keysReleased(before: Set<String>, after: Set<String>): Set<String> = before - after
@@ -97,5 +105,8 @@ fun exitGraceMs(touchExploration: Boolean): Long = if (touchExploration) 30_000L
  * shelf and discarded on exit. Marking it (Mi lista) or asking to download it never makes it visible
  * by itself; a download request promotes it ([LibrarySession] `promoteDirectPlayToDownload`).
  */
-fun isHiddenSample(entry: DownloadEntry): Boolean =
-    entry.directPlay && entry.lastPlayedAt == null && !entry.isDeleting
+fun isHiddenSample(
+    entry: DownloadEntry,
+    isSavedTorrent: Boolean = false,
+): Boolean =
+    entry.directPlay && entry.lastPlayedAt == null && !entry.isDeleting && !isSavedTorrent

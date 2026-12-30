@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Explore
@@ -57,10 +58,12 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SnackbarDuration
@@ -84,6 +87,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -122,6 +126,7 @@ import org.cinito.online.cast.TrackCatalog
 import org.cinito.online.metadata.AudioTrackProbeRepository
 import org.cinito.online.metadata.EnginePreviewByteSource
 import org.cinito.online.metadata.MediaContainerProbe
+import org.cinito.online.metadata.AudioLanguageTag
 import org.cinito.online.metadata.MediaKind
 import org.cinito.online.metadata.MediaMetadata
 import org.cinito.online.metadata.MediaTitleParser
@@ -166,6 +171,8 @@ import webtor.app.AddSheet
 import webtor.app.ClearAllDialog
 import webtor.app.DeleteDialog
 import webtor.app.CopyChoice
+import webtor.app.DuplicateOption
+import webtor.app.buildDuplicateOptions
 import webtor.app.DownloadEntry
 import webtor.app.ExitReason
 import webtor.app.LibraryFilter
@@ -198,8 +205,11 @@ import webtor.app.WebtorApp
 import org.cinito.online.ui.explore.pinFromResult
 import org.cinito.online.ui.explore.releaseInfoHash
 import org.cinito.online.ui.explore.releaseTitleKey
+import webtor.app.DownloadShelfState
 import webtor.app.applyFilter
 import webtor.app.downloadRows
+import webtor.app.downloadShelfState
+import webtor.app.resumeFile
 import webtor.app.externalPlaybackQualifies
 import webtor.app.extractQuality
 import webtor.app.extractTorrentLink
@@ -215,7 +225,10 @@ import webtor.app.isTorrentFileSource
 import webtor.app.isVideoName
 import webtor.app.mimeFor
 import webtor.app.myList
+import webtor.app.SAVED_TITLE_BT_PREFIX
+import webtor.app.SavedKind
 import webtor.app.savedTitleKey
+import webtor.app.savedTorrentKey
 import webtor.app.titleKey
 import webtor.app.playbackFiles
 import webtor.app.prefetchStatus
@@ -786,26 +799,47 @@ class MainActivity : ComponentActivity() {
         launchedExternalAtMs = 0L
     }
 
+    private var resumeAfterSubtitlePicker: Boolean = false
+
     private val subtitlePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val shouldResume = resumeAfterSubtitlePicker
+        resumeAfterSubtitlePicker = false
         if (uri != null) {
             val name = resolveDisplayName(uri) ?: uri.lastPathSegment?.substringAfterLast('/') ?: "subtitulo.srt"
             vm.attachLocalSubtitle(uri, name)
         }
+        if (shouldResume && !app.castManager.session.value.isConnected) {
+            vm.playerController.play()
+        }
     }
 
     private fun launchSubtitlePicker() {
-        if (!app.castManager.session.value.isConnected) {
+        val localPlaying = !app.castManager.session.value.isConnected && vm.playerController.state.value.isPlaying
+        resumeAfterSubtitlePicker = localPlaying
+        if (localPlaying) {
             vm.playerController.pause()
         }
-        subtitlePicker.launch(
-            arrayOf(
-                "application/x-subrip",
-                "text/vtt",
-                "text/plain",
-                "application/octet-stream",
-                "*/*",
-            ),
-        )
+        try {
+            subtitlePicker.launch(
+                arrayOf(
+                    "application/x-subrip",
+                    "text/vtt",
+                    "text/plain",
+                    "application/octet-stream",
+                    "*/*",
+                ),
+            )
+        } catch (err: Exception) {
+            resumeAfterSubtitlePicker = false
+            app.diagnosticsService.recordException(
+                org.cinito.online.diagnostics.DiagSubsystem.PLAYER,
+                "saf_pick_subtitle",
+                "Failed to launch subtitle picker",
+                err,
+            )
+            vm.postInfo("No se pudo abrir el selector de subtítulos.")
+            if (localPlaying) vm.playerController.play()
+        }
     }
 
     private val torrentPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -814,6 +848,16 @@ class MainActivity : ComponentActivity() {
 
     private val folderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         uri?.let { session.persistFolder(it) }
+    }
+
+    /** Extra folders are read-only; NO VERIFICADO whether DocumentsUI omits WRITE when not requested. */
+    private val extraFolderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        uri?.let { session.addExtraFolder(it) }
+    }
+
+    /** «Elegir archivos» sueltos: persisted read-only grant per file, no rescan. */
+    private val pickedFilesPicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) session.addPickedFiles(uris)
     }
 
     private var pendingRepairTarget: Pair<String, Int>? = null
@@ -981,28 +1025,42 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            val savedTorrentHashes = remember(engineState.savedTitles) {
+                engineState.savedTitles
+                    .asSequence()
+                    .filter { it.kind == SavedKind.TORRENT }
+                    .map { it.key.removePrefix(SAVED_TITLE_BT_PREFIX).lowercase(java.util.Locale.ROOT) }
+                    .toSet()
+            }
+
+            val toggleSaveTorrentResult: (TorrentSearchResult, MediaMetadata?, Int?, Int?) -> Unit = { res, media, season, episode ->
+                val hash = (res.normalizedInfoHash ?: res.infoHash ?: infoHashFromMagnet(res.magnetUri))
+                    ?.lowercase(java.util.Locale.ROOT)
+                if (hash != null && hash in savedTorrentHashes) {
+                    session.unsaveTorrent(hash)
+                } else {
+                    session.saveTorrentForStreaming(
+                        magnet = res.magnetUri,
+                        infoHash = hash,
+                        title = res.title,
+                        media = media?.toLibraryMediaRef(season = season, episode = episode),
+                        quality = res.parsed.qualityBadges.firstOrNull(),
+                        audioLang = res.languageTag
+                            .takeUnless { it == AudioLanguageTag.Other || it == AudioLanguageTag.Unknown }
+                            ?.shortLabel,
+                        sizeBytes = res.sizeBytes,
+                        sourceName = res.providerName,
+                    )
+                }
+            }
+
             val toggleMyListForEntry: (DownloadEntry) -> Unit = { entry ->
-                val tKey = titleKey(entry)
-                val existing = engineState.savedTitles.firstOrNull { it.key == tKey }
+                val torrentKey = savedTorrentKey(entry.key)
+                val existing = engineState.savedTitles.firstOrNull { it.key == torrentKey }
                 if (existing != null) {
                     unsaveWithUndo(existing)
                 } else {
-                    val parsed = MediaTitleParser.parse(entry.title)
-                    val meta = metadataMap[parsed.lookupKey]
-                    val mediaId = entry.media?.id?.takeIf { it.isNotBlank() }
-                    session.saveTitle(
-                        SavedTitle(
-                            key = savedTitleKey(mediaId, entry.key),
-                            mediaId = mediaId,
-                            type = entry.media?.type?.takeIf { it.isNotBlank() } ?: meta?.type,
-                            title = entry.media?.title?.takeIf { it.isNotBlank() }
-                                ?: meta?.title?.takeIf { it.isNotBlank() }
-                                ?: parsed.cleanTitle.ifBlank { entry.title },
-                            year = entry.media?.year ?: meta?.year,
-                            posterUrl = entry.media?.posterUrl ?: meta?.posterUrl,
-                            savedAt = System.currentTimeMillis(),
-                        ),
-                    )
+                    session.saveTorrentEntry(entry)
                 }
             }
 
@@ -1042,6 +1100,7 @@ class MainActivity : ComponentActivity() {
                 onCast = { item -> castLibraryEntry(item.entry, null) },
                 onSearchData = vm::searchLocalData,
                 onToggleMyList = { item -> toggleMyListForEntry(item.entry) },
+                onOpenDetails = { item -> selectedDetailsKey = item.key },
                 // The «El archivo sigue en tu teléfono · Deshacer» Snackbar arrives through session.notices.
                 onRemove = { item -> session.hideLocal(item.key) },
                 onCastEntry = { entry, file -> castLibraryEntry(entry, file?.index) },
@@ -1054,16 +1113,44 @@ class MainActivity : ComponentActivity() {
             )
 
             val openSavedTitle: (SavedTitle) -> Unit = { saved ->
-                val matchingEntry = engineState.library.firstOrNull { titleKey(it) == saved.key }
-                if (matchingEntry != null) {
-                    selectedDetailsKey = matchingEntry.key
-                } else if (!saved.mediaId.isNullOrBlank()) {
-                    vm.explore.openCatalogMedia(saved.toMediaMetadata())
-                } else {
-                    selectedLibrarySection = null
-                    vm.explore.onSearchQueryChange(saved.title)
-                    vm.explore.submitSearch()
-                    currentTab = MainTab.Search
+                when (saved.kind) {
+                    SavedKind.CATALOG -> {
+                        if (!saved.mediaId.isNullOrBlank()) {
+                            selectedLibrarySection = null
+                            vm.explore.openCatalogMedia(saved.toMediaMetadata())
+                        } else {
+                            selectedLibrarySection = null
+                            vm.explore.onSearchQueryChange(saved.title)
+                            vm.explore.submitSearch()
+                            currentTab = MainTab.Search
+                        }
+                    }
+                    SavedKind.TORRENT -> {
+                        val targetHash = saved.torrent?.infohash?.takeIf { it.isNotBlank() }
+                            ?: saved.key.removePrefix(SAVED_TITLE_BT_PREFIX)
+                        val exactEntry = engineState.library.firstOrNull {
+                            !it.isDeleting && it.key.equals(targetHash, ignoreCase = true)
+                        }
+                        if (exactEntry != null) {
+                            if (exactEntry.directPlay && !exactEntry.metadataReady) {
+                                session.hydrateSavedTorrentMetadata(exactEntry.key)
+                            }
+                            selectedDetailsKey = exactEntry.key
+                        } else if (!saved.torrent?.magnet.isNullOrBlank()) {
+                            session.openFileChooserForMagnet(
+                                torrentId = saved.torrent!!.magnet,
+                                displayTitle = saved.title,
+                            )
+                        } else if (!saved.mediaId.isNullOrBlank()) {
+                            selectedLibrarySection = null
+                            vm.explore.openCatalogMedia(saved.toMediaMetadata())
+                        } else {
+                            selectedLibrarySection = null
+                            vm.explore.onSearchQueryChange(saved.title)
+                            vm.explore.submitSearch()
+                            currentTab = MainTab.Search
+                        }
+                    }
                 }
             }
 
@@ -1141,18 +1228,22 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(
                 pendingAuto,
                 engineState.prepare?.engineId,
+                engineState.prepare?.source,
+                engineState.prepare?.torrent?.ready,
                 engineState.prepare?.torrent?.files?.size,
                 engineState.prepare?.busy,
+                engineState.prepare?.error,
                 engineState.error,
             ) {
                 if (pendingAuto == null) return@LaunchedEffect
-                if (engineState.error != null) {
+                if (engineState.error != null || engineState.prepare?.error != null) {
                     pendingAutoDownloadSource = null
                     return@LaunchedEffect
                 }
                 val draft = engineState.prepare ?: return@LaunchedEffect
-                val files = draft.torrent?.files
-                if (draft.busy || files.isNullOrEmpty()) return@LaunchedEffect
+                if (draft.source.trim() != pendingAuto.trim()) return@LaunchedEffect
+                val torrent = draft.torrent
+                if (draft.busy || torrent == null || !torrent.ready || torrent.files.isEmpty()) return@LaunchedEffect
                 session.selectVideoFiles()
                 if (session.ui.value.prepare?.selected.isNullOrEmpty()) {
                     pendingAutoDownloadSource = null
@@ -1431,6 +1522,8 @@ class MainActivity : ComponentActivity() {
                         onSaveDirectPlay = session::promoteDirectPlayToDownload,
                         isInMyList = activeEntry != null && titleKey(activeEntry) in savedTitleKeys,
                         onToggleMyList = activeEntry?.let { entry -> { toggleMyListFromPlayer(entry) } },
+                        isSavedTorrent = activeEntry != null && activeEntry.key.lowercase(java.util.Locale.ROOT) in savedTorrentHashes,
+                        onToggleSaveTorrent = activeEntry?.let { entry -> { session.toggleSaveTorrentEntry(entry.key) } },
                         downloadProgressPercent = activeEntry
                             ?.takeIf { !it.directPlay && !it.complete }
                             ?.let { (it.progress * 100f).toInt().coerceIn(0, 99) },
@@ -1451,7 +1544,9 @@ class MainActivity : ComponentActivity() {
                 } else {
 
                 // Engine legacy or detail overlays and main 4-tab CiniTo Shell
-                val detailsEntry = selectedDetailsKey?.let { key -> engineState.library.find { it.key == key } }
+                var pendingDuplicateChoices by remember { mutableStateOf<Pair<String, List<DuplicateOption>>?>(null) }
+                val detailsLocal = selectedDetailsKey?.let { key -> engineState.localItems.find { it.key == key } }
+                val detailsEntry = selectedDetailsKey?.let { key -> engineState.library.find { it.key == key } } ?: detailsLocal?.entry
                 val filesEntry = if (engineState.screen == Screen.Files) {
                     engineState.library.find { it.key == engineState.openTorrentKey }
                 } else null
@@ -1467,6 +1562,7 @@ class MainActivity : ComponentActivity() {
                         onSelectNone = session::selectNoFiles,
                         onStart = session::startDownload,
                         onDirectPlay = session::startDirectPlay,
+                        onSaveTorrent = session::savePreparedTorrentForStreaming,
                         directPlayDefault = engineState.directPlayDefault,
                         onCancel = session::cancelPrepare,
                         onPlayFile = session::playPreparedFile,
@@ -1497,6 +1593,7 @@ class MainActivity : ComponentActivity() {
                                 onSelectVideos = session::selectVideoFiles,
                                 onDirectPlay = session::startDirectPlay,
                                 onDownload = session::startDownload,
+                                onSaveTorrent = session::savePreparedTorrentForStreaming,
                                 onPlayFile = session::playPreparedFile,
                                 onRetry = session::retryQuickPrepare,
                                 onCancel = {
@@ -1541,6 +1638,10 @@ class MainActivity : ComponentActivity() {
                                 onDrop = { session.drop(filesEntry) },
                                 onDelete = { session.requestDelete(filesEntry) },
                             )
+                            SnackbarHost(
+                                hostState = snackbarHostState,
+                                modifier = Modifier.align(Alignment.BottomCenter),
+                            )
                         }
                         ActiveCastMiniBar(
                             castState = castState,
@@ -1551,41 +1652,47 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 } else if (showAdvancedEngineSettings || engineState.screen == Screen.Settings) {
-                    SettingsScreen(
-                        state = engineState,
-                        onBack = {
-                            showAdvancedEngineSettings = false
-                            session.closeSettings()
-                        },
-                        onMaxPeers = session::setMaxPeers,
-                        onMaxPeersCommit = session::commitMaxPeers,
-                        onRamCache = session::setRamCacheMiB,
-                        onAutoRamCache = session::setAutoRamCache,
-                        onSeeding = session::setSeedingEnabled,
-                        onSeedRatio = session::setSeedRatio,
-                        onSeedTime = session::setSeedTime,
-                        onSeedUpload = session::setSeedUpload,
-                        onSeedWiFi = session::setSeedWiFi,
-                        onSeedCharging = session::setSeedCharging,
-                        onDarkTheme = session::setDarkTheme,
-                        onAppTheme = session::setAppTheme,
-                        onDynamicColors = session::setDynamicColors,
-                        onReducedEffects = session::setReducedEffects,
-                        onDirectPlayDefault = session::setDirectPlayDefault,
-                        onPlaybackMethod = session::setPlaybackMethod,
-                        onAntiDpi = session::setAntiDpi,
-                        onCleanup = session::cleanupCache,
-                        onClearAll = session::requestClearAll,
-                        onStopAll = session::stopAll,
-                        onStopAllAndExit = { session.stopAllAndExit() },
-                        onClearNativeCategory = { session.clearNativeCache(listOf(it)) },
-                        onPickFolder = requestFolder,
-                        onClearFolder = session::clearFolder,
-                        onIdleDropMinutes = session::setIdleDropMinutes,
-                        onNetworkPolicy = app::setTransferNetworkPolicySynced,
-                        onDownloadRateKiB = session::setDownloadRateKiB,
-                        onPauseOnLowBattery = session::setPauseOnLowBattery,
-                    )
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        SettingsScreen(
+                            state = engineState,
+                            onBack = {
+                                showAdvancedEngineSettings = false
+                                session.closeSettings()
+                            },
+                            onMaxPeers = session::setMaxPeers,
+                            onMaxPeersCommit = session::commitMaxPeers,
+                            onRamCache = session::setRamCacheMiB,
+                            onAutoRamCache = session::setAutoRamCache,
+                            onSeeding = session::setSeedingEnabled,
+                            onSeedRatio = session::setSeedRatio,
+                            onSeedTime = session::setSeedTime,
+                            onSeedUpload = session::setSeedUpload,
+                            onSeedWiFi = session::setSeedWiFi,
+                            onSeedCharging = session::setSeedCharging,
+                            onDarkTheme = session::setDarkTheme,
+                            onAppTheme = session::setAppTheme,
+                            onDynamicColors = session::setDynamicColors,
+                            onReducedEffects = session::setReducedEffects,
+                            onDirectPlayDefault = session::setDirectPlayDefault,
+                            onPlaybackMethod = session::setPlaybackMethod,
+                            onAntiDpi = session::setAntiDpi,
+                            onCleanup = session::cleanupCache,
+                            onClearAll = session::requestClearAll,
+                            onStopAll = session::stopAll,
+                            onStopAllAndExit = { session.stopAllAndExit() },
+                            onClearNativeCategory = { session.clearNativeCache(listOf(it)) },
+                            onPickFolder = requestFolder,
+                            onClearFolder = session::clearFolder,
+                            onIdleDropMinutes = session::setIdleDropMinutes,
+                            onNetworkPolicy = app::setTransferNetworkPolicySynced,
+                            onDownloadRateKiB = session::setDownloadRateKiB,
+                            onPauseOnLowBattery = session::setPauseOnLowBattery,
+                        )
+                        SnackbarHost(
+                            hostState = snackbarHostState,
+                            modifier = Modifier.align(Alignment.BottomCenter),
+                        )
+                    }
                 } else if (detailsEntry != null) {
                     val parsed = remember(detailsEntry.title) { MediaTitleParser.parse(detailsEntry.title) }
                     val card = remember(detailsEntry, metadataMap[parsed.lookupKey]) {
@@ -1625,17 +1732,27 @@ class MainActivity : ComponentActivity() {
                                     session.play(entry, file.index, fromStart)
                                 },
                                 onPauseResume = { entry ->
-                                    if (entry.paused) session.resume(entry) else session.pause(entry)
+                                    when {
+                                        entry.downloadShelfState() == DownloadShelfState.ERROR -> session.retry(entry)
+                                        entry.paused || entry.engineId == null -> session.resume(entry)
+                                        else -> session.pause(entry)
+                                    }
                                 },
                                 onOpenFiles = { entry ->
                                     session.showFiles(entry)
                                 },
                                 onDelete = { entry ->
-                                    selectedDetailsKey = null
                                     session.requestDelete(entry)
                                 },
-                                isInMyList = titleKey(detailsEntry) in savedTitleKeys,
+                                isInMyList = savedTorrentKey(detailsEntry.key) in savedTitleKeys,
                                 onToggleMyList = { toggleMyListForEntry(detailsEntry) },
+                                isSavedTorrent = detailsEntry.key.lowercase(java.util.Locale.ROOT) in savedTorrentHashes,
+                                onToggleSaveTorrent = if (detailsLocal == null) {
+                                    { session.toggleSaveTorrentEntry(detailsEntry.key) }
+                                } else null,
+                                onDownloadOffline = if (detailsLocal == null && detailsEntry.directPlay) {
+                                    { session.promoteDirectPlayToDownload(detailsEntry) }
+                                } else null,
                                 primaryAction = detailsPlay.primary,
                                 onPlayOnline = onlineSource?.let { magnet ->
                                     {
@@ -1666,6 +1783,16 @@ class MainActivity : ComponentActivity() {
                                         episode = lib?.episode ?: parsed.episode,
                                     )
                                     currentTab = MainTab.Search
+                                },
+                                localItem = detailsLocal,
+                                onHideLocal = detailsLocal?.let { local ->
+                                    {
+                                        session.hideLocal(local.key)
+                                        selectedDetailsKey = null
+                                    }
+                                },
+                                onDeleteLocalFile = detailsLocal?.let { local ->
+                                    { session.requestDeleteLocal(local.key) }
                                 },
                             )
                             SnackbarHost(
@@ -1737,7 +1864,8 @@ class MainActivity : ComponentActivity() {
                                 onOpenLibraryEntry = { entry -> selectedDetailsKey = entry.key },
                                 onPlayLibraryEntry = { entry, season, ep ->
                                     val epIdx = findMatchingEpisodeFileIndex(entry, season, ep)
-                                    if (epIdx != null || !entry.hasMultipleVideos()) {
+                                    val wantsSpecificEpisode = season != null && ep != null
+                                    if (epIdx != null || (!wantsSpecificEpisode && !entry.hasMultipleVideos())) {
                                         session.play(entry, epIdx)
                                     } else {
                                         selectedDetailsKey = entry.key
@@ -1749,6 +1877,15 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onScrollChanged = vm.explore::saveDetailScroll,
                                 pins = engineState.pins,
+                                savedTorrentHashes = savedTorrentHashes,
+                                onToggleSaveTorrent = { res ->
+                                    toggleSaveTorrentResult(
+                                        res,
+                                        activeCatalogDetail.media,
+                                        activeCatalogDetail.selectedSeason,
+                                        activeCatalogDetail.selectedEpisode,
+                                    )
+                                },
                                 onTogglePin = { res, season, ep ->
                                     toggleReleasePin(
                                         result = res,
@@ -1778,6 +1915,7 @@ class MainActivity : ComponentActivity() {
                                         )
                                     }
                                 },
+                                onSetPinMode = session::setPinMode,
                                 onDownloadResult = { res, titleLabel ->
                                     openSearchResult(
                                         result = res,
@@ -1851,6 +1989,7 @@ class MainActivity : ComponentActivity() {
                                 section = activeSection,
                                 myListItems = myListItems,
                                 historyEntries = historyEntries,
+                                historyItems = engineState.history,
                                 downloadEntries = downloadEntries,
                                 allEntries = engineState.library,
                                 savedTitleKeys = savedTitleKeys,
@@ -1860,15 +1999,32 @@ class MainActivity : ComponentActivity() {
                                 onOpenSavedTitle = openSavedTitle,
                                 onOpenEntry = { entry -> selectedDetailsKey = entry.key },
                                 onQuickPlayEntry = { entry, file -> session.play(entry, file.index) },
+                                onPlayHistoryItem = session::playHistoryItem,
+                                onOpenHistoryItem = { item ->
+                                    if (engineState.library.any { !it.isDeleting && it.key == item.entryKey }) {
+                                        selectedDetailsKey = item.entryKey
+                                    } else {
+                                        session.playHistoryItem(item)
+                                    }
+                                },
+                                onRemoveHistoryItem = { item -> session.removeHistoryItem(item.id) },
                                 onPauseResumeDownload = { entry ->
-                                    if (entry.paused) session.resume(entry) else session.pause(entry)
+                                    when {
+                                        entry.downloadShelfState() == DownloadShelfState.ERROR -> session.retry(entry)
+                                        entry.paused || entry.engineId == null -> session.resume(entry)
+                                        else -> session.pause(entry)
+                                    }
                                 },
                                 onToggleMyListForSaved = toggleMyListForSavedTitle,
                                 onToggleMyListForEntry = toggleMyListForEntry,
                                 onToggleWatched = toggleWatchedForEntry,
                                 onRemoveFromHistory = { entry -> session.removeFromHistory(entry.key) },
                                 onDeleteDownload = session::requestDelete,
+                                onDownloadEntry = session::promoteDirectPlayToDownload,
                                 onCastEntry = { entry, file -> castLibraryEntry(entry, file?.index) },
+                                pinnedScopes = pinnedScopes,
+                                castActive = castState.isConnected,
+                                inUseKey = activePlayback?.playbackLeaseKey,
                                 onExplore = {
                                     selectedLibrarySection = null
                                     currentTab = MainTab.Discover
@@ -1917,7 +2073,12 @@ class MainActivity : ComponentActivity() {
                                         }
                                         NavigationBarItem(
                                             selected = selected,
-                                            onClick = { currentTab = tab },
+                                            onClick = {
+                                                if (tab == MainTab.Library) {
+                                                    vm.explore.closeCatalogMedia()
+                                                }
+                                                currentTab = tab
+                                            },
                                             icon = { Icon(icon, contentDescription = tab.label) },
                                             label = { Text(tab.label) },
                                             colors = NavigationBarItemDefaults.colors(
@@ -2007,11 +2168,21 @@ class MainActivity : ComponentActivity() {
                                             onOpenCast = { showGlobalCastDevices = true },
                                             hiddenAdultCount = hiddenAdultCount,
                                             savedTitles = engineState.savedTitles,
+                                            historyItems = engineState.history,
                                             hideAdult = prefs.hideAdultContent,
                                             showMigrationBanner = showMigrationBanner,
                                             onDismissMigrationBanner = dismissMigrationBanner,
                                             onOpenSavedTitle = openSavedTitle,
                                             onOpenEntry = { entry -> selectedDetailsKey = entry.key },
+                                            onPlayHistoryItem = session::playHistoryItem,
+                                            onOpenHistoryItem = { item ->
+                                                if (engineState.library.any { !it.isDeleting && it.key == item.entryKey }) {
+                                                    selectedDetailsKey = item.entryKey
+                                                } else {
+                                                    session.playHistoryItem(item)
+                                                }
+                                            },
+                                            onRemoveHistoryItem = { item -> session.removeHistoryItem(item.id) },
                                             onSeeAllMyList = { selectedLibrarySection = LibrarySection.MY_LIST },
                                             onSeeAllHistory = { selectedLibrarySection = LibrarySection.HISTORY },
                                             onSeeAllDownloads = { selectedLibrarySection = LibrarySection.DOWNLOADS },
@@ -2034,14 +2205,31 @@ class MainActivity : ComponentActivity() {
                                             onScanLocalFolder = session::scanLocalFolder,
                                             inUseKey = activePlayback?.playbackLeaseKey,
                                             onPlaySavedTitle = { saved ->
-                                                val matchingEntry = engineState.library.firstOrNull { titleKey(it) == saved.key }
-                                                val playFile = matchingEntry?.let { entry ->
-                                                    entry.files.firstOrNull { it.index in entry.selected || it.isVerifiedComplete }
-                                                }
-                                                if (matchingEntry != null && playFile != null) {
-                                                    session.play(matchingEntry, playFile.index)
-                                                } else {
+                                                if (saved.kind == SavedKind.CATALOG) {
                                                     openSavedTitle(saved)
+                                                } else {
+                                                    val targetHash = saved.torrent?.infohash?.takeIf { it.isNotBlank() }
+                                                        ?: saved.key.removePrefix(SAVED_TITLE_BT_PREFIX)
+                                                    val matchingEntry = engineState.library.firstOrNull {
+                                                        !it.isDeleting && it.key.equals(targetHash, ignoreCase = true)
+                                                    }
+                                                    val playFile = matchingEntry?.let { entry ->
+                                                        entry.resumeFile()
+                                                            ?: entry.files.firstOrNull { (it.name.isVideoName() || it.path.isVideoName()) && (it.index in entry.selected || it.isVerifiedComplete) }
+                                                            ?: entry.files.firstOrNull { it.name.isVideoName() || it.path.isVideoName() }
+                                                    }
+                                                    if (matchingEntry != null && playFile != null) {
+                                                        session.play(matchingEntry, playFile.index)
+                                                    } else if (!saved.torrent?.magnet.isNullOrBlank()) {
+                                                        session.startQuickStream(
+                                                            torrentId = saved.torrent!!.magnet,
+                                                            displayTitle = saved.title,
+                                                            season = saved.torrent.season,
+                                                            episode = saved.torrent.episode,
+                                                        )
+                                                    } else {
+                                                        openSavedTitle(saved)
+                                                    }
                                                 }
                                             },
                                         )
@@ -2091,7 +2279,21 @@ class MainActivity : ComponentActivity() {
                                                 engineState.library.find { it.key == k && !it.isDeleting }
                                                     ?: engineState.localItems.find { it.key == k }?.entry
                                             }
+                                            val ambiguous = res.copyChoice as? CopyChoice.Ambiguous
                                             when {
+                                                ambiguous != null -> {
+                                                    val opts = buildDuplicateOptions(ambiguous.tied, engineState.library, engineState.localItems)
+                                                    when {
+                                                        opts.size == 1 -> {
+                                                            val only = opts.first()
+                                                            val entry = engineState.library.find { it.key == only.key && !it.isDeleting }
+                                                                ?: engineState.localItems.find { it.key == only.key }?.entry
+                                                            if (entry != null) session.play(entry) else vm.explore.openCatalogMedia(meta)
+                                                        }
+                                                        opts.size > 1 -> pendingDuplicateChoices = meta.title to opts
+                                                        else -> vm.explore.openCatalogMedia(meta)
+                                                    }
+                                                }
                                                 res.primary.kind == PrimaryKind.PlayOnPhone && copyEntry != null ->
                                                     session.play(copyEntry)
                                                 res.primary.kind == PrimaryKind.PlayPinned && res.pin != null ->
@@ -2162,12 +2364,22 @@ class MainActivity : ComponentActivity() {
                                             )
                                         },
                                         pins = engineState.pins,
+                                        savedTorrentHashes = savedTorrentHashes,
+                                        onToggleSaveTorrent = { res ->
+                                            toggleSaveTorrentResult(
+                                                res,
+                                                vm.explore.currentSearchMedia(),
+                                                searchState.activeSeasonHint,
+                                                searchState.activeEpisodeHint,
+                                            )
+                                        },
+                                        activeMediaId = vm.explore.currentSearchMedia()?.id,
                                         onTogglePin = { res ->
                                             toggleReleasePin(
                                                 result = res,
                                                 media = vm.explore.currentSearchMedia(),
-                                                season = null,
-                                                episode = null,
+                                                season = searchState.activeSeasonHint,
+                                                episode = searchState.activeEpisodeHint,
                                             )
                                         },
                                         onDownloadResult = { res ->
@@ -2223,6 +2435,14 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onClearMetadataCache = {
                                             vm.explore.clearMetadataCacheAndReload(reloadDiscover = false)
+                                            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                                runCatching {
+                                                    val loader = coil3.SingletonImageLoader.get(this@MainActivity)
+                                                    loader.memoryCache?.clear()
+                                                    loader.diskCache?.clear()
+                                                }
+                                            }
+                                            vm.postInfo("Caché de pósters y catálogo limpiada")
                                         },
                                         onShowRawFilenames = app.appSettings::setShowRawFilenames,
                                         onBroadGeneralSearch = app.appSettings::setBroadGeneralSearchEnabled,
@@ -2231,7 +2451,12 @@ class MainActivity : ComponentActivity() {
                                         onToggleProvider = app.appSettings::toggleSearchProvider,
                                         onToggleAdultProvider = app.appSettings::setAdultProviderEnabled,
                                         onAddTorznab = { name, url, apiKey, cats ->
-                                            app.torznabStore.addOrUpdate(name, url, apiKey, cats)
+                                            val saved = app.torznabStore.addOrUpdate(name, url, apiKey, cats)
+                                            if (saved != null) {
+                                                vm.postInfo("Proveedor «${saved.name}» guardado")
+                                            } else {
+                                                vm.postInfo("URL o datos inválidos para Torznab")
+                                            }
                                         },
                                         onRemoveTorznab = app.torznabStore::remove,
                                         onPickFolder = requestFolder,
@@ -2245,15 +2470,50 @@ class MainActivity : ComponentActivity() {
                                         onScanLocalFolder = session::scanLocalFolder,
                                         onAcknowledgeLocalVolume = session::acknowledgeLocalVolumeRoot,
                                         onRestoreLocal = { item -> session.restoreLocal(item.key) },
+                                        onAddExtraFolder = {
+                                            runCatching { extraFolderPicker.launch(null) }
+                                                .onFailure { err ->
+                                                    app.diagnosticsService.record(
+                                                        org.cinito.online.diagnostics.DiagSubsystem.APP,
+                                                        org.cinito.online.diagnostics.DiagLevel.ERROR,
+                                                        "saf_extra_folder",
+                                                        "Failed to launch extra folder picker: ${err.javaClass.simpleName}: ${err.message}",
+                                                    )
+                                                    session.showError("No se pudo abrir el selector de carpetas.")
+                                                }
+                                        },
+                                        onRemoveExtraFolder = session::removeExtraFolder,
+                                        onAcknowledgeExtraVolume = session::acknowledgeExtraVolumeRoot,
+                                        onPickLocalFiles = {
+                                            runCatching { pickedFilesPicker.launch(arrayOf("video/*")) }
+                                                .onFailure { err ->
+                                                    app.diagnosticsService.record(
+                                                        org.cinito.online.diagnostics.DiagSubsystem.APP,
+                                                        org.cinito.online.diagnostics.DiagLevel.ERROR,
+                                                        "saf_pick_files",
+                                                        "Failed to launch video picker: ${err.javaClass.simpleName}: ${err.message}",
+                                                    )
+                                                    session.showError("No se pudo abrir el selector de videos.")
+                                                }
+                                        },
+                                        onDefaultPinMode = session::setDefaultPinMode,
                                         onExportBetaDiagnostics = {
-                                            val report = app.exportBetaDiagnosticsJson()
-                                            val share = Intent(Intent.ACTION_SEND).apply {
-                                                type = "text/plain"
-                                                putExtra(Intent.EXTRA_SUBJECT, "CiniTo diagnóstico beta")
-                                                putExtra(Intent.EXTRA_TEXT, report)
-                                            }
                                             runCatching {
+                                                val report = app.exportBetaDiagnosticsJson()
+                                                val share = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_SUBJECT, "CiniTo diagnóstico beta")
+                                                    putExtra(Intent.EXTRA_TEXT, report)
+                                                }
                                                 this@MainActivity.startActivity(Intent.createChooser(share, "Exportar diagnóstico beta"))
+                                            }.onFailure { err ->
+                                                app.diagnosticsService.recordException(
+                                                    org.cinito.online.diagnostics.DiagSubsystem.APP,
+                                                    "export_beta_diag",
+                                                    "Failed to share beta diagnostics",
+                                                    err,
+                                                )
+                                                session.showError("No se pudo exportar el diagnóstico beta")
                                             }
                                         },
                                     )
@@ -2330,6 +2590,7 @@ class MainActivity : ComponentActivity() {
                         onSelectVideos = session::selectVideoFiles,
                         onDownload = session::startDownload,
                         onDirectPlay = session::startDirectPlay,
+                        onSaveTorrent = session::savePreparedTorrentForStreaming,
                         directPlayDefault = engineState.directPlayDefault,
                         existingEntry = existing,
                         onOpenExisting = existing?.let {
@@ -2345,13 +2606,66 @@ class MainActivity : ComponentActivity() {
                     val freedBytes = targetEntry?.let { entry ->
                         entry.downloaded.takeIf { it > 0L } ?: entry.total
                     } ?: 0L
-                    val inMyList = targetEntry != null && titleKey(targetEntry) in savedTitleKeys
+                    val inMyList = targetEntry != null &&
+                        (titleKey(targetEntry) in savedTitleKeys || savedTorrentKey(targetEntry.key) in savedTitleKeys)
                     DeleteDialog(
                         title = req.title,
-                        onEraseFiles = session::deleteErase,
+                        onEraseFiles = {
+                            if (selectedDetailsKey == req.key) selectedDetailsKey = null
+                            session.deleteErase()
+                        },
                         onDismiss = session::dismissDelete,
                         freedBytes = freedBytes,
                         inMyList = inMyList,
+                    )
+                }
+                engineState.localDeleteRequest?.let { req ->
+                    val d = req.model
+                    AlertDialog(
+                        onDismissRequest = session::dismissDeleteLocal,
+                        title = { Text(d.title) },
+                        text = { Text(d.body) },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    if (selectedDetailsKey == req.key) selectedDetailsKey = null
+                                    session.confirmDeleteLocal()
+                                },
+                            ) { Text(d.confirmLabel, color = CinemaColors.Danger) }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = session::dismissDeleteLocal) { Text(d.cancelLabel) }
+                        },
+                    )
+                }
+                pendingDuplicateChoices?.let { (dupTitle, options) ->
+                    AlertDialog(
+                        onDismissRequest = { pendingDuplicateChoices = null },
+                        title = { Text("Elegir copia de $dupTitle") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                options.forEach { opt ->
+                                    OutlinedButton(
+                                        onClick = {
+                                            pendingDuplicateChoices = null
+                                            val entry = engineState.library.find { it.key == opt.key && !it.isDeleting }
+                                                ?: engineState.localItems.find { it.key == opt.key }?.entry
+                                            if (entry != null) session.play(entry)
+                                        },
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                    ) {
+                                        Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(opt.summary, style = MaterialTheme.typography.bodyMedium, color = CinemaColors.TextPrimary)
+                                            Text(opt.fileName, style = MaterialTheme.typography.bodySmall, color = CinemaColors.TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {},
+                        dismissButton = {
+                            TextButton(onClick = { pendingDuplicateChoices = null }) { Text("Cancelar") }
+                        },
                     )
                 }
                 if (engineState.clearAllConfirm) {
@@ -2383,6 +2697,11 @@ class MainActivity : ComponentActivity() {
                         castState = castState,
                         overlayState = castOverlayState,
                         actions = castUiActions,
+                        isSavedTorrent = activePlaybackEntry != null &&
+                            activePlaybackEntry.key.lowercase(java.util.Locale.ROOT) in savedTorrentHashes,
+                        onToggleSaveTorrent = activePlaybackEntry?.let { entry ->
+                            { session.toggleSaveTorrentEntry(entry.key) }
+                        },
                         onBack = {
                             showGlobalCastRemote = false
                             vm.minimizePlayer()
@@ -2424,6 +2743,8 @@ class MainActivity : ComponentActivity() {
                 } else {
                     onOpenExistingDetails(existing.key)
                 }
+            } else if (autoDownload && existing.directPlay) {
+                session.promoteDirectPlayToDownload(existing)
             } else {
                 onOpenExistingDetails(existing.key)
             }
@@ -2604,7 +2925,12 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
         ) {
-            runCatching { enterPictureInPictureMode(buildPipParams()) }
+            val entered = runCatching { enterPictureInPictureMode(buildPipParams()) }.getOrDefault(false)
+            if (!entered) {
+                vm.postInfo("Picture-in-Picture está desactivado en los ajustes del sistema.")
+            }
+        } else {
+            vm.postInfo("Picture-in-Picture no es compatible con este dispositivo.")
         }
     }
 
@@ -2670,14 +2996,34 @@ class MainActivity : ComponentActivity() {
     private fun handleEvent(event: UiEvent) {
         when (event) {
             UiEvent.PickTorrent -> pickTorrentFile()
-            UiEvent.PickFolder -> folderPicker.launch(null)
+            UiEvent.PickFolder -> try {
+                folderPicker.launch(null)
+            } catch (err: Exception) {
+                app.diagnosticsService.recordException(
+                    org.cinito.online.diagnostics.DiagSubsystem.LOCAL_STORAGE,
+                    "saf_pick_folder",
+                    "Failed to launch folder picker",
+                    err,
+                )
+                session.showError("No se pudo abrir el selector de carpetas.")
+            }
             is UiEvent.PickFileForRepair -> {
                 pendingRepairTarget = Pair(event.entryKey, event.fileIndex)
                 pendingRepairNeedsWrite = session.ui.value.library
                     .firstOrNull { it.key == event.entryKey }
                     ?.files?.firstOrNull { it.index == event.fileIndex }
                     ?.let(::repairNeedsWrite) ?: false
-                fileRepairPicker.launch(arrayOf("*/*"))
+                try {
+                    fileRepairPicker.launch(arrayOf("*/*"))
+                } catch (err: Exception) {
+                    app.diagnosticsService.recordException(
+                        org.cinito.online.diagnostics.DiagSubsystem.LOCAL_STORAGE,
+                        "saf_pick_repair",
+                        "Failed to launch repair file picker",
+                        err,
+                    )
+                    session.showError("No se pudo abrir el selector de archivos.")
+                }
             }
             UiEvent.RequestNotifications -> requestNotifications()
             is UiEvent.OpenContent -> {

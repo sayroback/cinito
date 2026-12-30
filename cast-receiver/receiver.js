@@ -8,9 +8,19 @@
   const hudEl = document.getElementById('cinito-hud');
   const hudStatusEl = document.getElementById('hud-status');
   const hudDetailEl = document.getElementById('hud-detail');
+  const subsEl = document.getElementById('cinito-subs');
+  const subsTextEl = document.getElementById('cinito-subs-text');
+  const subsImgEl = document.getElementById('cinito-subs-img');
 
   /** Active Blob URLs created from sender-pushed WebVTT payloads, revoked on media change. */
   const activeBlobUrls = new Map();
+  /** Live-sniffed MKV subtitle cues keyed by live trackIndex -> Array<{s, e, x, img}>. */
+  const liveCuesByTrack = new Map();
+  const MAX_LIVE_CUES_PER_TRACK = 300;
+  let activeLiveSubTrack = -1;
+  let lastRenderedLiveKey = '';
+  let liveSubRenderedTelemetrySent = false;
+  let liveSubTimer = null;
   let hudHideTimer = null;
 
   function showHud(status, detail, autoHideMs) {
@@ -128,6 +138,183 @@
     }
   }
 
+  function clearLiveSubtitlesState() {
+    activeLiveSubTrack = -1;
+    liveCuesByTrack.clear();
+    lastRenderedLiveKey = '';
+    liveSubRenderedTelemetrySent = false;
+    if (subsTextEl) {
+      subsTextEl.textContent = '';
+      subsTextEl.classList.add('hidden');
+    }
+    if (subsImgEl) {
+      subsImgEl.removeAttribute('src');
+      subsImgEl.classList.add('hidden');
+    }
+    if (subsEl) subsEl.classList.add('hidden');
+  }
+
+  function hideLiveSubElements() {
+    if (lastRenderedLiveKey !== '') {
+      lastRenderedLiveKey = '';
+      if (subsTextEl) {
+        subsTextEl.textContent = '';
+        subsTextEl.classList.add('hidden');
+      }
+      if (subsImgEl) {
+        subsImgEl.removeAttribute('src');
+        subsImgEl.classList.add('hidden');
+      }
+    }
+    if (subsEl) subsEl.classList.add('hidden');
+  }
+
+  function renderLiveSubtitleNow() {
+    if (!subsEl || !subsTextEl) return;
+    if (activeLiveSubTrack < 0) {
+      hideLiveSubElements();
+      return;
+    }
+    const cues = liveCuesByTrack.get(activeLiveSubTrack);
+    if (!cues || cues.length === 0) {
+      hideLiveSubElements();
+      return;
+    }
+    const nowSec = typeof playerManager.getCurrentTimeSec === 'function'
+      ? playerManager.getCurrentTimeSec()
+      : 0;
+    const nowMs = Math.floor((nowSec || 0) * 1000);
+    let activeImg = '';
+    let activeImgStartMs = -1;
+    const activeLines = [];
+    for (let i = 0; i < cues.length; i++) {
+      const c = cues[i];
+      if (nowMs >= c.s && nowMs <= c.e) {
+        if (c.img) {
+          activeImg = c.img;
+          activeImgStartMs = c.s;
+        } else if (c.x) {
+          activeLines.push(c.x);
+        }
+      }
+    }
+    if (activeImg && subsImgEl) {
+      const key = 'img:' + activeImgStartMs + ':' + activeImg.length;
+      if (key !== lastRenderedLiveKey) {
+        lastRenderedLiveKey = key;
+        subsTextEl.textContent = '';
+        subsTextEl.classList.add('hidden');
+        subsImgEl.src = activeImg;
+        subsImgEl.classList.remove('hidden');
+        subsEl.classList.remove('hidden');
+        if (!liveSubRenderedTelemetrySent) {
+          liveSubRenderedTelemetrySent = true;
+          sendTelemetry('LIVE_SUB_RENDERED', {
+            kind: 'pgs',
+            trackIndex: activeLiveSubTrack,
+            nowMs: nowMs,
+            bytes: activeImg.length,
+          });
+        }
+      }
+      return;
+    }
+    const nextText = activeLines.join('\n');
+    const key = 'txt:' + nextText;
+    if (key !== lastRenderedLiveKey) {
+      lastRenderedLiveKey = key;
+      if (subsImgEl) {
+        subsImgEl.removeAttribute('src');
+        subsImgEl.classList.add('hidden');
+      }
+      if (nextText) {
+        subsTextEl.textContent = nextText;
+        subsTextEl.classList.remove('hidden');
+        subsEl.classList.remove('hidden');
+        if (!liveSubRenderedTelemetrySent) {
+          liveSubRenderedTelemetrySent = true;
+          sendTelemetry('LIVE_SUB_RENDERED', {
+            kind: 'text',
+            trackIndex: activeLiveSubTrack,
+            nowMs: nowMs,
+            sample: nextText.slice(0, 60),
+          });
+        }
+      } else {
+        subsTextEl.textContent = '';
+        subsTextEl.classList.add('hidden');
+        subsEl.classList.add('hidden');
+      }
+    }
+  }
+
+  function ensureLiveSubTimer() {
+    if (liveSubTimer) return;
+    liveSubTimer = setInterval(renderLiveSubtitleNow, 120);
+  }
+
+  function handlePushLiveCues(data) {
+    const incoming = Array.isArray(data.cues) ? data.cues : [];
+    if (incoming.length === 0) return;
+    for (let i = 0; i < incoming.length; i++) {
+      const item = incoming[i];
+      if (!item || typeof item.t !== 'number' || typeof item.s !== 'number') {
+        continue;
+      }
+      let arr = liveCuesByTrack.get(item.t);
+      if (!arr) {
+        arr = [];
+        liveCuesByTrack.set(item.t, arr);
+      }
+      if (item.clr === true) {
+        // Exact PGS clear timestamp: close any active cue started at or before item.s
+        for (let j = arr.length - 1; j >= Math.max(0, arr.length - 8); j--) {
+          if (arr[j].s <= item.s && arr[j].e > item.s) {
+            arr[j].e = item.s;
+          }
+        }
+        continue;
+      }
+      if (typeof item.e !== 'number') continue;
+      const x = typeof item.x === 'string' ? item.x : '';
+      const img = typeof item.img === 'string' ? item.img : '';
+      if (!x && !img) continue;
+      let dup = false;
+      for (let j = arr.length - 1; j >= Math.max(0, arr.length - 16); j--) {
+        if (arr[j].s === item.s && (img ? arr[j].img.length === img.length : arr[j].x === x)) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        arr.push({ s: item.s, e: item.e, x: x, img: img });
+        if (arr.length > MAX_LIVE_CUES_PER_TRACK) {
+          arr.splice(0, arr.length - MAX_LIVE_CUES_PER_TRACK);
+        }
+      }
+    }
+    ensureLiveSubTimer();
+    renderLiveSubtitleNow();
+  }
+
+  function handleSetLiveSubtitleTrack(data) {
+    const nextTrack = typeof data.trackIndex === 'number' ? data.trackIndex : -1;
+    activeLiveSubTrack = nextTrack;
+    lastRenderedLiveKey = '';
+    liveSubRenderedTelemetrySent = false;
+    if (nextTrack >= 0) {
+      ensureLiveSubTimer();
+    }
+    renderLiveSubtitleNow();
+    const cachedCount = nextTrack >= 0 && liveCuesByTrack.get(nextTrack)
+      ? liveCuesByTrack.get(nextTrack).length
+      : 0;
+    sendTelemetry('LIVE_SUB_TRACK_SET', {
+      trackIndex: nextTrack,
+      cachedCues: cachedCount,
+    });
+  }
+
   function handleClearSubtitles() {
     try {
       const ttm = playerManager.getTextTracksManager();
@@ -142,11 +329,18 @@
       if (!atm) return;
       if (typeof data.trackId === 'number') {
         atm.setActiveById(data.trackId);
+      } else if (typeof data.index === 'number') {
+        const tracks = typeof atm.getTracks === 'function' ? atm.getTracks() : [];
+        const target = tracks[data.index];
+        if (target && typeof target.trackId === 'number') {
+          atm.setActiveById(target.trackId);
+        }
       } else if (typeof data.language === 'string' && data.language) {
         atm.setActiveByLanguage(data.language);
       }
       sendTelemetry('AUDIO_TRACK_SELECTED', {
         trackId: data.trackId || null,
+        index: typeof data.index === 'number' ? data.index : null,
         language: data.language || null,
       });
     } catch (err) {
@@ -171,6 +365,12 @@
       case 'SELECT_AUDIO_TRACK':
         handleSelectAudioTrack(data);
         break;
+      case 'PUSH_LIVE_CUES':
+        handlePushLiveCues(data);
+        break;
+      case 'SET_LIVE_SUBTITLE_TRACK':
+        handleSetLiveSubtitleTrack(data);
+        break;
       default:
         break;
     }
@@ -180,6 +380,7 @@
     cast.framework.messages.MessageType.LOAD,
     function (loadRequestData) {
       revokeAllBlobUrls();
+      clearLiveSubtitlesState();
       const title =
         loadRequestData &&
         loadRequestData.media &&

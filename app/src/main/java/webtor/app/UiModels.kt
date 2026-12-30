@@ -82,7 +82,7 @@ data class UiState(
     val appTheme: AppTheme = AppTheme.AERO,
     val dynamicColors: Boolean = true,
     val reducedEffects: Boolean = false,
-    val directPlayDefault: Boolean = false,
+    val directPlayDefault: Boolean = true,
     val playbackMethod: PlaybackMethod = PlaybackMethod.HTTP,
     val diagnosticsPreview: String? = null,
     val networkPolicy: TransferNetworkPolicy = TransferNetworkPolicy.WIFI_ONLY,
@@ -121,6 +121,8 @@ data class UiState(
     val preloadStart: Boolean = false,
     val listenPort: Int = 0,
     val savedTitles: List<SavedTitle> = emptyList(),
+    /** Chronological per-episode/per-file playback history (newest `watchedAt` first). */
+    val history: List<HistoryItem> = emptyList(),
     /**
      * Videos recognised in the user's folder (read-only adapter, §4). They are NEVER in [library]:
      * `deleteBatch`, `confirmClearAll` and the startup sweep cannot reach them by construction.

@@ -1,6 +1,8 @@
 package org.cinito.online.ui.player
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -24,8 +26,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import org.cinito.online.cast.CastSessionState
 import org.cinito.online.player.CinemaPlayerUiLogic
@@ -63,6 +63,8 @@ fun CastRemoteOverlay(
     overlayState: CastMediaOverlayState = CastMediaOverlayState(),
     actions: CastUiActions,
     onBack: () -> Unit,
+    isSavedTorrent: Boolean = false,
+    onToggleSaveTorrent: (() -> Unit)? = null,
 ) {
     var activeSheet by remember { mutableStateOf(RemoteSheet.None) }
     // Hoisted above the layout branch: the panel keeps its scroll position across portrait/landscape.
@@ -72,6 +74,7 @@ fun CastRemoteOverlay(
     val formattedTitle = remember(resolvedTitle) {
         if (resolvedTitle.isBlank()) null else CinemaPlayerUiLogic.formatMediaTitle(resolvedTitle)
     }
+    val backdropInteraction = remember { MutableInteractionSource() }
 
     // Early exit only after every remember above, so slot order stays stable when the TV disconnects.
     val dev = castState.connectedDevice ?: return
@@ -112,14 +115,12 @@ fun CastRemoteOverlay(
             .fillMaxSize()
             .background(Color(0xFF0B0D12))
             .windowInsetsPadding(WindowInsets.safeDrawing)
-            // Pase Final: los hijos (pista, botones) ven el gesto antes; aquí solo se consume lo sobrante.
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        awaitPointerEvent(PointerEventPass.Final).changes.forEach { it.consume() }
-                    }
-                }
-            },
+            // Bloquea toques al fondo sin interceptar PointerEventPass.Final de hijos (Slider, PlaybackTrack, botones).
+            .clickable(
+                interactionSource = backdropInteraction,
+                indication = null,
+                onClick = {},
+            ),
     ) {
         CastRemoteHeader(
             deviceName = dev.name,
@@ -132,6 +133,8 @@ fun CastRemoteOverlay(
             onWatchOnPhone = if (castState.hasActiveMedia) actions.onWatchOnPhone else null,
             onStopPlayback = if (castState.hasActiveMedia) actions.onStopPlaybackKeepTv else null,
             onDisconnectTv = actions.onDisconnectTv,
+            isSavedTorrent = castState.hasActiveMedia && isSavedTorrent,
+            onToggleSaveTorrent = if (castState.hasActiveMedia) onToggleSaveTorrent else null,
         )
 
         BoxWithConstraints(

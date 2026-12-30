@@ -45,12 +45,24 @@ import kotlin.math.roundToInt
  */
 class GoogleCastClient(
     private val customReceiverAppId: String? = null,
+    private val subtitleVttProvider: ((Int) -> Pair<CastSubtitleTrack, String>?)? = null,
 ) : CastSessionClient {
     override val canReuseConnection: Boolean
         get() = socket?.let { !it.isClosed && it.isConnected } == true && transportId != null
 
     val isUsingCustomReceiver: Boolean
         get() = activeAppId != DEFAULT_MEDIA_RECEIVER_APP_ID
+
+    val canSwitchAudioNatively: Boolean
+        get() = remoteAudioTrackIds.size > 1
+
+    private fun currentModeLabel(): String = if (isUsingCustomReceiver) {
+        "Google Cast · CAF ($activeAppId)"
+    } else if (!customReceiverAppId.isNullOrBlank()) {
+        "Google Cast · Fallback ($DEFAULT_MEDIA_RECEIVER_APP_ID)"
+    } else {
+        "Google Cast ($DEFAULT_MEDIA_RECEIVER_APP_ID)"
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true }
@@ -74,6 +86,10 @@ class GoogleCastClient(
     @Volatile private var remoteTextTrackIds: List<Int> = emptyList()
     @Volatile private var currentSubtitleStyle: SubtitleStyleConfig = SubtitleStyleConfig()
     @Volatile private var hasLoadedExternalSubtitles: Boolean = false
+    @Volatile private var liveSubtitleIndexMap: Map<Int, Int> = emptyMap()
+    @Volatile private var activeLiveSubTrackIndex: Int? = null
+    @Volatile private var pendingInitialAudioIndex: Int? = null
+    @Volatile private var loadedAudioTracksHint: List<CastAudioTrack> = emptyList()
     @Volatile private var pendingTracksUpdate: Boolean = false
     @Volatile private var lastSubCommandAtMs: Long = 0L
     @Volatile private var lastAudioCommandAtMs: Long = 0L
@@ -131,13 +147,21 @@ class GoogleCastClient(
         startReaderLoop(sock)
         startHeartbeatAndPoller()
 
-        // Connect to receiver and launch target receiver (Custom CAF or Default Media Receiver)
-        activeAppId = customReceiverAppId?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_MEDIA_RECEIVER_APP_ID
+        // Connect to receiver and launch target receiver (Custom CAF or Default Media Receiver),
+        // skipping any custom CAF app ID that already returned LAUNCH_ERROR on this device.
+        val candidateCaf = customReceiverAppId?.trim()?.takeIf { it.isNotEmpty() }
+        val knownFailed = failedCafAppIdsByHost[device.host].orEmpty()
+        activeAppId = if (candidateCaf != null && candidateCaf !in knownFailed) {
+            candidateCaf
+        } else {
+            DEFAULT_MEDIA_RECEIVER_APP_ID
+        }
         sendJson(SENDER_ID, RECEIVER_ID, NS_CONNECTION, buildConnectPayload())
         sendLaunch(activeAppId)
 
-        val appTransport = withTimeout(10_000L) { readySignal.await() }
+        val appTransport = withTimeout(18_000L) { readySignal.await() }
         transportId = appTransport
+        statusCallback?.invoke(CastRemoteUpdate(modeLabelOverride = currentModeLabel()))
         return appTransport
     }
 
@@ -174,6 +198,63 @@ class GoogleCastClient(
         return true
     }
 
+    /**
+     * Pushes a batch of live-sniffed MKV embedded subtitle cues over Cast V2 TLS so the CAF
+     * receiver can render them in sync with `playerManager.getCurrentTimeSec()`.
+     */
+    suspend fun sendLiveSubtitleCues(cues: List<LiveSubtitleCue>): Boolean {
+        val tId = transportId ?: return false
+        if (!isUsingCustomReceiver || cues.isEmpty()) return false
+        // Batch cues keeping each Cast V2 JSON message well under the 64 KB frame limit.
+        val currentBatch = ArrayList<LiveSubtitleCue>(16)
+        var approxBytes = 64
+        suspend fun flushBatch() {
+            if (currentBatch.isEmpty()) return
+            sendJson(SENDER_ID, tId, NS_CINITO_CUSTOM, buildJsonObject {
+                put("type", JsonPrimitive("PUSH_LIVE_CUES"))
+                putJsonArray("cues") {
+                    currentBatch.forEach { c ->
+                        add(buildJsonObject {
+                            put("t", JsonPrimitive(c.trackIndex))
+                            put("s", JsonPrimitive(c.startMs))
+                            put("e", JsonPrimitive(c.endMs))
+                            if (c.isClear) {
+                                put("clr", JsonPrimitive(true))
+                            } else if (!c.imageDataUrl.isNullOrBlank()) {
+                                put("img", JsonPrimitive(c.imageDataUrl))
+                            } else {
+                                put("x", JsonPrimitive(c.text))
+                            }
+                        })
+                    }
+                }
+            })
+            currentBatch.clear()
+            approxBytes = 64
+        }
+        for (c in cues) {
+            val est = 48 + (c.imageDataUrl?.length ?: c.text.length)
+            if (est > 54_000) continue // Skip oversized single image exceeding Cast V2 64 KB limit
+            if (currentBatch.isNotEmpty() && (currentBatch.size >= 40 || approxBytes + est > 44_000)) {
+                flushBatch()
+            }
+            currentBatch += c
+            approxBytes += est
+        }
+        flushBatch()
+        return true
+    }
+
+    suspend fun setLiveSubtitleTrack(liveTrackIndex: Int?): Boolean {
+        val tId = transportId ?: return false
+        if (!isUsingCustomReceiver) return false
+        sendJson(SENDER_ID, tId, NS_CINITO_CUSTOM, buildJsonObject {
+            put("type", JsonPrimitive("SET_LIVE_SUBTITLE_TRACK"))
+            put("trackIndex", JsonPrimitive(liveTrackIndex ?: -1))
+        })
+        return true
+    }
+
     override suspend fun connectAndLoad(
         device: CastDevice,
         mediaUrl: String,
@@ -191,11 +272,21 @@ class GoogleCastClient(
         remoteAudioTrackIds = emptyList()
         remoteTextTrackIds = emptyList()
         activeAudioTrackId = null
+        pendingInitialAudioIndex = initialAudioIndex
+        loadedAudioTracksHint = audioTracks
         pendingTracksUpdate = false
         currentSubtitleStyle = subtitleStyle
         hasLoadedExternalSubtitles = subtitles.isNotEmpty()
+        val liveSubs = subtitles.filter { it.kind == CastSubtitleKind.NativeEmbedded && it.vttUrl.isBlank() }
+        liveSubtitleIndexMap = liveSubs.mapIndexed { pos, tr -> tr.index to pos }.toMap()
         val validInitialSubIndex = initialSubtitleIndex?.takeIf { idx -> subtitles.any { it.index == idx } }
-        activeTextTrackId = validInitialSubIndex?.let { SUBTITLE_TRACK_ID_OFFSET + it }
+        val initialLiveIdx = validInitialSubIndex?.let { liveSubtitleIndexMap[it] }
+        activeLiveSubTrackIndex = initialLiveIdx
+        activeTextTrackId = if (initialLiveIdx == null) {
+            validInitialSubIndex?.let { SUBTITLE_TRACK_ID_OFFSET + it }
+        } else {
+            null
+        }
         mediaSessionId = null
         val appTransport = ensureConnectedTransport(device)
 
@@ -205,14 +296,41 @@ class GoogleCastClient(
             title = title,
             positionMs = positionMs,
             subtitles = subtitles,
-            initialSubtitleIndex = validInitialSubIndex,
+            initialSubtitleIndex = if (initialLiveIdx == null) validInitialSubIndex else null,
             subtitleStyle = subtitleStyle,
         )
-        if (initialAudioIndex != null) {
-            // LOAD only carries text track ids; audio ids are known only from the receiver's MEDIA_STATUS.
-            CastLog.w("GCast", "initialAudioIndex=$initialAudioIndex not applied: audio track ids unknown before LOAD")
-        }
         sendJson(SENDER_ID, appTransport, NS_MEDIA, loadPayload)
+        if (isUsingCustomReceiver) {
+            if (initialLiveIdx != null) {
+                runCatching { setLiveSubtitleTrack(initialLiveIdx) }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        CastLog.w("CAF", "initial setLiveSubtitleTrack($initialLiveIdx) failed", err)
+                    }
+            } else {
+                runCatching { setLiveSubtitleTrack(null) }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        CastLog.w("CAF", "initial setLiveSubtitleTrack(null) failed", err)
+                    }
+                if (validInitialSubIndex != null) {
+                    subtitleVttProvider?.invoke(validInitialSubIndex)?.let { (track, vttText) ->
+                        runCatching {
+                            sendSubtitleBlob(
+                                trackId = SUBTITLE_TRACK_ID_OFFSET + validInitialSubIndex,
+                                name = track.name,
+                                language = track.language,
+                                vttText = vttText,
+                                active = true,
+                            )
+                        }.onFailure { err ->
+                            if (err is CancellationException) throw err
+                            CastLog.w("CAF", "initial sendSubtitleBlob($validInitialSubIndex) failed", err)
+                        }
+                    }
+                }
+            }
+        }
         onUpdate(
             CastRemoteUpdate(
                 subtitleCapabilityOverride = if (subtitles.isNotEmpty()) {
@@ -220,6 +338,7 @@ class GoogleCastClient(
                 } else {
                     CastSubtitleControlCapability.Unsupported
                 },
+                modeLabelOverride = currentModeLabel(),
             ),
         )
     }
@@ -233,7 +352,8 @@ class GoogleCastClient(
         initialSubtitleIndex: Int?,
         subtitleStyle: SubtitleStyleConfig,
     ): JsonObject {
-        val validInitialSubIndex = initialSubtitleIndex?.takeIf { idx -> subtitles.any { it.index == idx } }
+        val httpSubtitles = subtitles.filter { it.vttUrl.isNotBlank() }
+        val validInitialSubIndex = initialSubtitleIndex?.takeIf { idx -> httpSubtitles.any { it.index == idx } }
         return buildJsonObject {
             put("type", JsonPrimitive("LOAD"))
             put("requestId", JsonPrimitive(nextId()))
@@ -249,9 +369,9 @@ class GoogleCastClient(
                     put("metadataType", JsonPrimitive(0))
                     put("title", JsonPrimitive(title))
                 })
-                if (subtitles.isNotEmpty()) {
+                if (httpSubtitles.isNotEmpty()) {
                     putJsonArray("tracks") {
-                        subtitles.forEach { sub ->
+                        httpSubtitles.forEach { sub ->
                             add(buildJsonObject {
                                 put("trackId", JsonPrimitive(SUBTITLE_TRACK_ID_OFFSET + sub.index))
                                 put("type", JsonPrimitive("TEXT"))
@@ -310,8 +430,39 @@ class GoogleCastClient(
     }
 
     override suspend fun selectSubtitleIndex(index: Int?) {
-        activeTextTrackId = index?.let { SUBTITLE_TRACK_ID_OFFSET + it }
+        val liveIdx = index?.let { liveSubtitleIndexMap[it] }
+        activeLiveSubTrackIndex = liveIdx
+        activeTextTrackId = if (liveIdx == null) index?.let { SUBTITLE_TRACK_ID_OFFSET + it } else null
         lastSubCommandAtMs = System.currentTimeMillis()
+        if (isUsingCustomReceiver) {
+            val tId = transportId
+            if (tId != null) {
+                if (index == null) {
+                    sendJson(SENDER_ID, tId, NS_CINITO_CUSTOM, buildJsonObject {
+                        put("type", JsonPrimitive("CLEAR_SUBTITLES"))
+                    })
+                    setLiveSubtitleTrack(null)
+                } else if (liveIdx != null) {
+                    sendJson(SENDER_ID, tId, NS_CINITO_CUSTOM, buildJsonObject {
+                        put("type", JsonPrimitive("CLEAR_SUBTITLES"))
+                    })
+                    setLiveSubtitleTrack(liveIdx)
+                    return
+                } else {
+                    setLiveSubtitleTrack(null)
+                    val vttPair = subtitleVttProvider?.invoke(index)
+                    if (vttPair != null) {
+                        sendSubtitleBlob(
+                            trackId = SUBTITLE_TRACK_ID_OFFSET + index,
+                            name = vttPair.first.name,
+                            language = vttPair.first.language,
+                            vttText = vttPair.second,
+                            active = true,
+                        )
+                    }
+                }
+            }
+        }
         if (mediaSessionId == null) {
             pendingTracksUpdate = true
             return
@@ -330,6 +481,16 @@ class GoogleCastClient(
 
     override suspend fun selectAudioTrack(index: Int) {
         val trackId = remoteAudioTrackIds.getOrNull(index)
+        val tId = transportId
+        if (isUsingCustomReceiver && tId != null && (trackId != null || remoteAudioTrackIds.isNotEmpty())) {
+            val langHint = loadedAudioTracksHint.firstOrNull { it.index == index }?.language
+            sendJson(SENDER_ID, tId, NS_CINITO_CUSTOM, buildJsonObject {
+                put("type", JsonPrimitive("SELECT_AUDIO_TRACK"))
+                if (trackId != null) put("trackId", JsonPrimitive(trackId))
+                put("index", JsonPrimitive(index))
+                if (!langHint.isNullOrBlank()) put("language", JsonPrimitive(langHint))
+            })
+        }
         if (trackId == null) {
             CastLog.w("GCast", "selectAudioTrack($index) failed: ${remoteAudioTrackIds.size} remote audio tracks known")
             throw IllegalStateException("La pista de audio $index no está disponible en el TV.")
@@ -371,6 +532,8 @@ class GoogleCastClient(
         activeAudioTrackId = null
         activeTextTrackId = null
         hasLoadedExternalSubtitles = false
+        liveSubtitleIndexMap = emptyMap()
+        activeLiveSubTrackIndex = null
         pendingTracksUpdate = false
         lastSubCommandAtMs = 0L
         lastAudioCommandAtMs = 0L
@@ -575,6 +738,10 @@ class GoogleCastClient(
                     val reason = obj["reason"]?.jsonPrimitive?.contentOrNull ?: "LAUNCH_ERROR"
                     if (activeAppId != DEFAULT_MEDIA_RECEIVER_APP_ID) {
                         val failedAppId = activeAppId
+                        connectedHost?.let { host ->
+                            failedCafAppIdsByHost.computeIfAbsent(host) { java.util.Collections.synchronizedSet(HashSet()) }
+                                .add(failedAppId)
+                        }
                         activeAppId = DEFAULT_MEDIA_RECEIVER_APP_ID
                         CastLog.event(
                             "CAF",
@@ -605,11 +772,27 @@ class GoogleCastClient(
             NS_CINITO_CUSTOM -> {
                 if (type == "TELEMETRY") {
                     val evName = obj["event"]?.jsonPrimitive?.contentOrNull ?: "UNKNOWN"
-                    val payloadText = obj["payload"]?.toString()?.take(360) ?: "{}"
+                    val payloadObj = obj["payload"] as? JsonObject
+                    val payloadText = payloadObj?.toString()?.take(360) ?: "{}"
                     if (evName.contains("ERROR", ignoreCase = true)) {
                         CastLog.w("CAF", "$evName $payloadText")
+                        if (evName == "PLAYER_ERROR") {
+                            val code = payloadObj?.get("detailedErrorCode")?.jsonPrimitive?.contentOrNull
+                            val errMsg = payloadObj?.get("error")?.jsonPrimitive?.contentOrNull
+                                ?: "Error de reproducción en CAF"
+                            statusCallback?.invoke(
+                                CastRemoteUpdate(
+                                    status = CastPlaybackStatus.Error,
+                                    durationMs = lastDurationMs,
+                                    errorMessage = if (code != null) "$errMsg (código $code)" else errMsg,
+                                ),
+                            )
+                        }
                     } else {
                         CastLog.event("CAF", evName, "payload" to payloadText)
+                        if (evName == "PLAYER_LOAD_COMPLETE" && payloadObj != null) {
+                            handleCafLoadComplete(payloadObj)
+                        }
                     }
                 }
             }
@@ -673,13 +856,15 @@ class GoogleCastClient(
                         val activeSubTrackId = activeIds.firstOrNull {
                             it >= SUBTITLE_TRACK_ID_OFFSET || it in remoteTextTrackIds
                         }
-                        if (now - lastSubCommandAtMs > TRACK_COMMAND_GRACE_MS || activeSubTrackId == activeTextTrackId) {
+                        if (activeLiveSubTrackIndex == null &&
+                            (now - lastSubCommandAtMs > TRACK_COMMAND_GRACE_MS || activeSubTrackId == activeTextTrackId)
+                        ) {
                             hasSubtitleOverride = true
                             subtitleOverrideIndex = activeSubTrackId
                                 ?.takeIf { it >= SUBTITLE_TRACK_ID_OFFSET }
                                 ?.let { it - SUBTITLE_TRACK_ID_OFFSET }
                         }
-                        if (remoteAudioTrackIds.isNotEmpty()) {
+                        if (remoteAudioTrackIds.size > 1) {
                             val activeAudTrackId = activeIds.firstOrNull { it in remoteAudioTrackIds }
                             val mappedAudIdx = activeAudTrackId?.let { remoteAudioTrackIds.indexOf(it) }?.takeIf { it >= 0 }
                             if (mappedAudIdx != null &&
@@ -698,10 +883,17 @@ class GoogleCastClient(
                         else -> CastPlaybackStatus.Idle
                     }
                     val finished = isPlaybackFinished(playerState, idleReason)
-                    val subCapability = if (hasLoadedExternalSubtitles || textTracksFromCast.isNotEmpty()) {
+                    val subCapability = if (hasLoadedExternalSubtitles || liveSubtitleIndexMap.isNotEmpty() || textTracksFromCast.isNotEmpty()) {
                         CastSubtitleControlCapability.ExternalTrackSelect
                     } else {
                         CastSubtitleControlCapability.Unsupported
+                    }
+                    val audioCapability = when {
+                        remoteAudioTrackIds.size > 1 -> CastAudioControlCapability.NativeSwitch
+                        remoteAudioTrackIds.size == 1 -> CastAudioControlCapability.SingleTrack
+                        mediaObj != null || mappedStatus == CastPlaybackStatus.Playing ->
+                            CastAudioControlCapability.None
+                        else -> null
                     }
                     statusCallback?.invoke(
                         CastRemoteUpdate(
@@ -714,11 +906,13 @@ class GoogleCastClient(
                             audioOverrideIndex = audioOverrideIndex,
                             hasAudioOverride = hasAudioOverride,
                             audioTracksUpdate = audioTracksUpdate,
+                            audioCapabilityOverride = audioCapability,
                             subtitleCapabilityOverride = subCapability,
                         ),
                     )
                 } else if (type == "LOAD_FAILED" || type == "INVALID_REQUEST") {
                     val reason = obj["reason"]?.jsonPrimitive?.contentOrNull ?: "El TV no pudo abrir el formato del archivo"
+                    CastLog.w("GCast", "$type reason=$reason appId=$activeAppId")
                     statusCallback?.invoke(
                         CastRemoteUpdate(
                             status = CastPlaybackStatus.Error,
@@ -729,6 +923,46 @@ class GoogleCastClient(
                     )
                 }
             }
+        }
+    }
+
+    private suspend fun handleCafLoadComplete(payload: JsonObject) {
+        val audioArr = (payload["audioTracks"] as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
+        val textArr = (payload["textTracks"] as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
+        if (audioArr.isNotEmpty()) {
+            remoteAudioTrackIds = audioArr.mapNotNull { it["trackId"]?.jsonPrimitive?.intOrNull }
+        }
+        if (textArr.isNotEmpty()) {
+            remoteTextTrackIds = textArr.mapNotNull { it["trackId"]?.jsonPrimitive?.intOrNull }
+        }
+        val audioTracksUpdate = audioArr.takeIf { it.isNotEmpty() }?.mapIndexed { idx, t ->
+            CastAudioTrack(
+                index = idx,
+                name = t["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "Pista ${idx + 1}",
+                language = t["language"]?.jsonPrimitive?.contentOrNull,
+            )
+        }
+        val audioCap = when {
+            remoteAudioTrackIds.size > 1 -> CastAudioControlCapability.NativeSwitch
+            remoteAudioTrackIds.size == 1 -> CastAudioControlCapability.SingleTrack
+            else -> CastAudioControlCapability.None
+        }
+        statusCallback?.invoke(
+            CastRemoteUpdate(
+                durationMs = lastDurationMs,
+                audioTracksUpdate = audioTracksUpdate,
+                audioCapabilityOverride = audioCap,
+                modeLabelOverride = currentModeLabel(),
+            ),
+        )
+        val initialIdx = pendingInitialAudioIndex
+        pendingInitialAudioIndex = null
+        if (initialIdx != null && initialIdx > 0 && initialIdx in remoteAudioTrackIds.indices) {
+            CastCommandResult.run { selectAudioTrack(initialIdx) }
+        }
+        val liveSubIdx = activeLiveSubTrackIndex
+        if (liveSubIdx != null && isUsingCustomReceiver) {
+            CastCommandResult.run { setLiveSubtitleTrack(liveSubIdx) }
         }
     }
 
@@ -797,6 +1031,7 @@ class GoogleCastClient(
         private const val SUBTITLE_TRACK_ID_OFFSET = 1000
         private const val WATCHDOG_TIMEOUT_MS = 12_000L
         private const val TRACK_COMMAND_GRACE_MS = 1_500L
+        private val failedCafAppIdsByHost = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
 
         fun isPlaybackFinished(playerState: String, idleReason: String?): Boolean =
             playerState.equals("IDLE", ignoreCase = true) &&

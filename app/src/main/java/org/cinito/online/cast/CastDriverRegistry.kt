@@ -35,7 +35,10 @@ internal class CastDriverRegistry(
             return factory(device, preferredMode, onModeResolved)
         }
         return when (device.protocol) {
-            CastProtocol.GoogleCast -> GoogleCastClient(customReceiverAppId = effectiveCafId)
+            CastProtocol.GoogleCast -> GoogleCastClient(
+                customReceiverAppId = effectiveCafId,
+                subtitleVttProvider = mediaServer::readSubtitleAsWebVtt,
+            )
             CastProtocol.Dlna -> DlnaCastClient()
             CastProtocol.WebOs -> WebOsCastClient(
                 mediaServer = mediaServer,

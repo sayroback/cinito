@@ -78,8 +78,11 @@ import org.cinito.online.ui.theme.CinemaSpacing
 import org.cinito.online.ui.theme.tabular
 import webtor.app.DownloadEntry
 import webtor.app.DownloadShelfState
+import webtor.app.HistoryItem
 import webtor.app.ItemState
+import webtor.app.SAVED_TITLE_BT_PREFIX
 import webtor.app.SavedFile
+import webtor.app.SavedKind
 import webtor.app.SavedTitle
 import webtor.app.downloadShelfState
 import webtor.app.episodeProgressCounts
@@ -151,9 +154,17 @@ fun LibrarySeeAllScreen(
     onToggleWatched: (DownloadEntry) -> Unit = {},
     onRemoveFromHistory: (DownloadEntry) -> Unit = {},
     onDeleteDownload: (DownloadEntry) -> Unit = {},
+    onDownloadEntry: ((DownloadEntry) -> Unit)? = null,
     onCastEntry: (DownloadEntry, SavedFile?) -> Unit = { _, _ -> },
+    pinnedScopes: Set<webtor.app.PinScope> = emptySet(),
+    castActive: Boolean = false,
+    inUseKey: String? = null,
     onExplore: () -> Unit = {},
     modifier: Modifier = Modifier,
+    historyItems: List<HistoryItem> = emptyList(),
+    onPlayHistoryItem: ((HistoryItem) -> Unit)? = null,
+    onOpenHistoryItem: ((HistoryItem) -> Unit)? = null,
+    onRemoveHistoryItem: ((HistoryItem) -> Unit)? = null,
 ) {
     var searchExpanded by rememberSaveable(section) { mutableStateOf(false) }
     var searchQuery by rememberSaveable(section) { mutableStateOf("") }
@@ -168,11 +179,27 @@ fun LibrarySeeAllScreen(
     }
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var contentFilter by rememberSaveable(section) { mutableStateOf(LibraryContentFilter.ALL) }
+    var originFilter by rememberSaveable(section) { mutableStateOf<SavedKind?>(null) }
     var downloadFilter by rememberSaveable(section) { mutableStateOf(DownloadFilter.ALL) }
     var menuTarget by remember { mutableStateOf<LibraryCardMenuTarget?>(null) }
 
     val entriesByTitleKey = remember(allEntries) {
         allEntries.groupBy { titleKey(it) }
+    }
+    val entriesByInfoHash = remember(allEntries) {
+        allEntries.associateBy { it.key.lowercase() }
+    }
+    val resolveSavedTitleEntries: (SavedTitle) -> List<DownloadEntry> = { saved ->
+        if (saved.kind == SavedKind.TORRENT) {
+            val hash = saved.torrent?.infohash?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                ?: saved.key.removePrefix(SAVED_TITLE_BT_PREFIX)
+                    .lowercase()
+                    .takeIf { saved.key.startsWith(SAVED_TITLE_BT_PREFIX) }
+            val byHash = hash?.let { entriesByInfoHash[it] }
+            if (byHash != null) listOf(byHash) else entriesByTitleKey[saved.key].orEmpty()
+        } else {
+            entriesByTitleKey[saved.key].orEmpty()
+        }
     }
 
     val titleRes = when (section) {
@@ -183,12 +210,13 @@ fun LibrarySeeAllScreen(
 
     val normalizedQuery = searchQuery.trim()
 
-    val filteredMyList = remember(myListItems, contentFilter, normalizedQuery, sort, entriesByTitleKey) {
+    val filteredMyList = remember(myListItems, contentFilter, originFilter, normalizedQuery, sort, entriesByTitleKey, entriesByInfoHash) {
         if (section != LibrarySection.MY_LIST) emptyList()
         else {
             myListItems
                 .filter { item ->
-                    matchesContentFilter(item.type, item.title, contentFilter) &&
+                    (originFilter == null || item.kind == originFilter) &&
+                        matchesContentFilter(item.type, item.title, contentFilter) &&
                         (normalizedQuery.isEmpty() || item.title.contains(normalizedQuery, ignoreCase = true))
                 }
                 .let { list ->
@@ -198,10 +226,35 @@ fun LibrarySeeAllScreen(
                         )
                         LibrarySeeAllSort.RECENT -> list.sortedWith(
                             compareByDescending<SavedTitle> { title ->
-                                entriesByTitleKey[title.key]?.maxOfOrNull { it.lastPlayedAt ?: 0L } ?: title.savedAt
+                                resolveSavedTitleEntries(title).maxOfOrNull { it.lastPlayedAt ?: 0L } ?: title.savedAt
                             }.thenBy { it.title.lowercase() },
                         )
                         LibrarySeeAllSort.NAME -> list.sortedBy { it.title.lowercase() }
+                    }
+                }
+        }
+    }
+
+    val filteredHistoryItems = remember(historyItems, contentFilter, normalizedQuery, sort) {
+        if (section != LibrarySection.HISTORY || historyItems.isEmpty()) emptyList()
+        else {
+            historyItems
+                .filter { item ->
+                    matchesContentFilter(item.type, item.title, contentFilter) &&
+                        (normalizedQuery.isEmpty() ||
+                            item.title.contains(normalizedQuery, ignoreCase = true) ||
+                            (item.episodeTitle?.contains(normalizedQuery, ignoreCase = true) == true) ||
+                            item.fileName.contains(normalizedQuery, ignoreCase = true))
+                }
+                .let { list ->
+                    when (sort) {
+                        LibrarySeeAllSort.RECENT, LibrarySeeAllSort.ADDED ->
+                            list.sortedByDescending { it.watchedAt }
+                        LibrarySeeAllSort.NAME ->
+                            list.sortedWith(
+                                compareBy<HistoryItem> { it.title.lowercase() }
+                                    .thenByDescending { it.watchedAt },
+                            )
                     }
                 }
         }
@@ -439,6 +492,36 @@ fun LibrarySeeAllScreen(
             }
         }
 
+        if (section == LibrarySection.MY_LIST && myListItems.isNotEmpty()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = CinemaSpacing.screen, vertical = CinemaSpacing.hair),
+                horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                item(key = "origin_all") {
+                    CinemaCompactPill(
+                        label = stringResource(R.string.library_filter_origin_all),
+                        selected = originFilter == null,
+                        onClick = { originFilter = null },
+                    )
+                }
+                item(key = "origin_catalog") {
+                    CinemaCompactPill(
+                        label = stringResource(R.string.library_filter_origin_catalog),
+                        selected = originFilter == SavedKind.CATALOG,
+                        onClick = { originFilter = SavedKind.CATALOG },
+                    )
+                }
+                item(key = "origin_torrent") {
+                    CinemaCompactPill(
+                        label = stringResource(R.string.library_filter_origin_torrent),
+                        selected = originFilter == SavedKind.TORRENT,
+                        onClick = { originFilter = SavedKind.TORRENT },
+                    )
+                }
+            }
+        }
+
         // Body
         when (section) {
             LibrarySection.MY_LIST -> {
@@ -464,7 +547,7 @@ fun LibrarySeeAllScreen(
                         verticalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
                     ) {
                         items(filteredMyList, key = { it.key }) { item ->
-                            val group = entriesByTitleKey[item.key].orEmpty()
+                            val group = resolveSavedTitleEntries(item)
                             val progress = remember(group) { episodeProgressCounts(group) }
                             val primaryEntry = remember(group) {
                                 group.maxByOrNull { it.lastPlayedAt ?: it.addedAt }
@@ -487,7 +570,13 @@ fun LibrarySeeAllScreen(
                                 },
                                 onToggleMyList = { onToggleMyListForSaved(item) },
                                 onToggleWatched = primaryEntry?.let { entry -> { onToggleWatched(entry) } },
+                                onDownload = primaryEntry?.takeIf { it.directPlay }?.let { entry ->
+                                    onDownloadEntry?.let { cb -> { cb(entry) } }
+                                },
                                 onOpenDetails = { onOpenSavedTitle(item) },
+                                onDeleteDownload = primaryEntry?.takeIf { !it.directPlay }?.let { entry ->
+                                    { onDeleteDownload(entry) }
+                                },
                             )
                             val openMenu = {
                                 menuTarget = LibraryCardMenuTarget(
@@ -511,7 +600,64 @@ fun LibrarySeeAllScreen(
             }
 
             LibrarySection.HISTORY -> {
-                if (filteredHistory.isEmpty()) {
+                if (historyItems.isNotEmpty()) {
+                    if (filteredHistoryItems.isEmpty()) {
+                        SeeAllEmptyState(
+                            message = stringResource(R.string.library_empty_history),
+                            actionLabel = null,
+                            onAction = null,
+                        )
+                    } else {
+                        val gridState = rememberSaveable(section, saver = LazyGridState.Saver) { LazyGridState() }
+                        LazyVerticalGrid(
+                            state = gridState,
+                            columns = GridCells.Adaptive(CinemaSizes.posterGridMin),
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(
+                                start = CinemaSpacing.screen,
+                                end = CinemaSpacing.screen,
+                                top = CinemaSpacing.xs,
+                                bottom = CinemaSpacing.listBottom,
+                            ),
+                            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
+                            verticalArrangement = Arrangement.spacedBy(CinemaSpacing.sm),
+                        ) {
+                            items(filteredHistoryItems, key = { it.id }) { item ->
+                                val actions = LibraryCardActions(
+                                    isWatched = item.completed,
+                                    onPlay = onPlayHistoryItem?.let { cb -> { cb(item) } },
+                                    onOpenDetails = onOpenHistoryItem?.let { cb -> { cb(item) } },
+                                    onRemoveFromHistory = onRemoveHistoryItem?.let { cb -> { cb(item) } },
+                                )
+                                val openMenu = {
+                                    val epSubtitle = if (item.season != null && item.episode != null) {
+                                        val ep = "T${item.season} E${item.episode}"
+                                        if (!item.episodeTitle.isNullOrBlank()) "$ep · ${item.episodeTitle}" else ep
+                                    } else {
+                                        item.quality ?: item.year?.toString()
+                                    }
+                                    menuTarget = LibraryCardMenuTarget(
+                                        title = item.title,
+                                        subtitle = epSubtitle,
+                                        actions = actions,
+                                    )
+                                }
+                                HistoryItemPosterCard(
+                                    item = item,
+                                    onClick = {
+                                        if (onPlayHistoryItem != null) {
+                                            onPlayHistoryItem(item)
+                                        } else {
+                                            onOpenHistoryItem?.invoke(item)
+                                        }
+                                    },
+                                    onMoreClick = openMenu,
+                                    actions = actions,
+                                )
+                            }
+                        }
+                    }
+                } else if (filteredHistory.isEmpty()) {
                     SeeAllEmptyState(
                         message = stringResource(R.string.library_empty_history),
                         actionLabel = null,
@@ -537,16 +683,27 @@ fun LibrarySeeAllScreen(
                             val group = entriesByTitleKey[tKey].orEmpty()
                             val progress = remember(group) { episodeProgressCounts(group) }
                             val isInMyList = tKey in savedTitleKeys
-                            val isWatched = entry.files.any { it.completedAt > 0L }
                             val playable = entry.resumeFile() ?: entry.files.firstOrNull { it.name.isVideoName() || it.path.isVideoName() }
-                            val actions = LibraryCardActions(
-                                isInMyList = isInMyList,
-                                isWatched = isWatched,
-                                onPlay = playable?.let { file -> { onQuickPlayEntry(entry, file) } },
-                                onToggleMyList = { onToggleMyListForEntry(entry) },
-                                onToggleWatched = { onToggleWatched(entry) },
+                            val itemState = ItemState.of(
+                                entry.toItemFacts(
+                                    inMyList = isInMyList,
+                                    pinned = isEntryPinned(pinnedScopes, tKey, entry.media?.season, entry.media?.episode),
+                                    castActive = castActive,
+                                    inUse = inUseKey == entry.key,
+                                ),
+                            )
+                            val actions = entryCardActions(
+                                entry = entry,
+                                state = itemState,
+                                playFile = playable,
+                                callbacks = LocalItemCallbacks(onCastEntry = onCastEntry),
+                                onPlay = onQuickPlayEntry,
                                 onOpenDetails = { onOpenEntry(entry) },
-                                onRemoveFromHistory = { onRemoveFromHistory(entry) },
+                                onToggleMyList = onToggleMyListForEntry,
+                                onToggleWatched = onToggleWatched,
+                                onRemoveFromHistory = onRemoveFromHistory,
+                                onDeleteDownload = onDeleteDownload,
+                                onDownload = onDownloadEntry,
                             )
                             val openMenu = {
                                 menuTarget = LibraryCardMenuTarget(
@@ -595,9 +752,9 @@ fun LibrarySeeAllScreen(
                             val itemState = ItemState.of(
                                 entry.toItemFacts(
                                     inMyList = isInMyList,
-                                    pinned = false,
-                                    castActive = false,
-                                    inUse = false,
+                                    pinned = isEntryPinned(pinnedScopes, tKey, entry.media?.season, entry.media?.episode),
+                                    castActive = castActive,
+                                    inUse = inUseKey == entry.key,
                                 ),
                             )
                             val actions = entryCardActions(
@@ -699,6 +856,7 @@ private fun DownloadSeeAllRowCard(
     val telemetryLine = buildDownloadTelemetryLine(entry)
     val shelfState = entry.downloadShelfState()
     val showPauseResume = shelfState != DownloadShelfState.COMPLETED && !entry.controlsBusy()
+    val isStoppedOrPaused = entry.paused || entry.engineId == null || shelfState == DownloadShelfState.ERROR
     val pct = (entry.progress * 100f).roundToInt().coerceIn(0, 100)
     // The spoken state comes from ItemState (no «↓»/«%» telemetry symbols); the visual line keeps the numbers.
     val a11yStateDesc = actions?.itemState?.stateDescription ?: when (shelfState) {
@@ -707,7 +865,14 @@ private fun DownloadSeeAllRowCard(
         DownloadShelfState.PAUSED -> stringResource(R.string.a11y_state_paused, pct)
         DownloadShelfState.ERROR -> stringResource(R.string.a11y_state_error)
     }
-    val customA11yActions = rememberDownloadRowCustomActions(actions)
+    val pauseResumeLabel = stringResource(
+        if (isStoppedOrPaused) R.string.a11y_download_resume_for else R.string.a11y_download_pause_for,
+        displayTitle,
+    )
+    val customA11yActions = rememberDownloadRowCustomActions(
+        actions = actions,
+        pauseResumeAction = if (showPauseResume) pauseResumeLabel to onPauseResume else null,
+    )
 
     Surface(
         modifier = Modifier
@@ -806,11 +971,8 @@ private fun DownloadSeeAllRowCard(
                     ),
                 ) {
                     Icon(
-                        imageVector = if (entry.paused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                        contentDescription = stringResource(
-                            if (entry.paused) R.string.a11y_download_resume_for else R.string.a11y_download_pause_for,
-                            displayTitle,
-                        ),
+                        imageVector = if (isStoppedOrPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                        contentDescription = pauseResumeLabel,
                         tint = CinemaColors.TextPrimary,
                     )
                 }
@@ -970,12 +1132,16 @@ private fun buildDownloadTelemetryLine(entry: DownloadEntry): String {
 @Composable
 private fun rememberDownloadRowCustomActions(
     actions: LibraryCardActions?,
+    pauseResumeAction: Pair<String, () -> Unit>? = null,
 ): List<CustomAccessibilityAction> {
-    if (actions == null) return emptyList()
+    val prefix = pauseResumeAction?.let { (label, cb) ->
+        listOf(CustomAccessibilityAction(label) { cb(); true })
+    }.orEmpty()
+    if (actions == null) return prefix
     val itemState = actions.itemState
     val onAction = actions.onAction
     if (itemState != null && onAction != null) {
-        return itemState.menu
+        return prefix + itemState.menu
             .filter { it.blockedReason == null }
             .map { entry -> CustomAccessibilityAction(entry.label) { onAction(entry.action); true } }
     }
@@ -986,7 +1152,7 @@ private fun rememberDownloadRowCustomActions(
     val detailsLabel = stringResource(R.string.library_menu_details)
     val deleteDownloadLabel = stringResource(R.string.library_menu_delete_download)
 
-    return buildList {
+    return prefix + buildList {
         actions.onPlay?.let { cb ->
             add(CustomAccessibilityAction(playLabel) { cb(); true })
         }

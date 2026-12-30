@@ -29,6 +29,9 @@ fun isAdultTitle(title: SavedTitle): Boolean =
 fun isAdultEntry(entry: DownloadEntry): Boolean =
     SearchUtils.isAdultContent(entry.title, entry.media?.title)
 
+fun isAdultHistoryItem(item: HistoryItem): Boolean =
+    SearchUtils.isAdultContent(item.title, item.fileName)
+
 fun DownloadEntry.downloadShelfState(): DownloadShelfState = when {
     error != null || status?.error != null || lifecycleState == EntryLifecycleState.ERROR ->
         DownloadShelfState.ERROR
@@ -53,12 +56,27 @@ internal fun deriveTitleKey(entry: DownloadEntry): String =
 internal fun List<SavedTitle>.deriveMyList(
     hideAdult: Boolean,
     limit: Int,
+    kindFilter: SavedKind? = null,
 ): List<SavedTitle> {
     if (limit <= 0) return emptyList()
-    val filtered = if (hideAdult) filterNot(::isAdultTitle) else this
+    val filtered = filter { item ->
+        (!hideAdult || !isAdultTitle(item)) && (kindFilter == null || item.kind == kindFilter)
+    }
     val sorted = filtered
         .sortedWith(compareByDescending<SavedTitle> { it.savedAt }.thenBy { it.key })
         .distinctBy { it.key }
+    return if (limit == Int.MAX_VALUE) sorted else sorted.take(limit)
+}
+
+internal fun List<HistoryItem>.deriveHistoryItems(
+    hideAdult: Boolean,
+    limit: Int,
+): List<HistoryItem> {
+    if (limit <= 0) return emptyList()
+    val filtered = if (hideAdult) filterNot(::isAdultHistoryItem) else this
+    val sorted = filtered.sortedWith(
+        compareByDescending<HistoryItem> { it.watchedAt }.thenBy { it.id },
+    )
     return if (limit == Int.MAX_VALUE) sorted else sorted.take(limit)
 }
 

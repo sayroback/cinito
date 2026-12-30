@@ -12,23 +12,39 @@ import kotlin.coroutines.cancellation.CancellationException
  * NO VERIFICADO: whether DocumentsUI honours a read-only intent for extra folders (then the grant is
  * read-only and this returns [LocalDeleteOutcome.NoPermission]); behaviour on FAT/exFAT and USB providers.
  */
-class SafLocalFileDeleter(private val resolver: ContentResolver) : LocalFileDeleter {
+class SafLocalFileDeleter(
+    private val resolver: ContentResolver,
+    private val onFailure: (authority: String, reason: String, error: Throwable?) -> Unit = { _, _, _ -> },
+) : LocalFileDeleter {
     override fun delete(target: LocalDeleteTarget, expectedSize: Long): LocalDeleteOutcome {
         val uri = Uri.parse(target.uri)
         return try {
             when (val size = providerSize(uri)) {
                 null -> return LocalDeleteOutcome.AlreadyGone
-                else -> if (!localSizeMatches(size, expectedSize)) return LocalDeleteOutcome.Changed
+                else -> if (!localSizeMatches(size, expectedSize)) {
+                    onFailure(target.authority, "size_mismatch", null)
+                    return LocalDeleteOutcome.Changed
+                }
             }
-            if (!hasWriteGrant(uri)) return LocalDeleteOutcome.NoPermission
-            if (DocumentsContract.deleteDocument(resolver, uri)) LocalDeleteOutcome.Deleted else LocalDeleteOutcome.Failed
+            if (!hasWriteGrant(uri)) {
+                onFailure(target.authority, "no_write_grant", null)
+                return LocalDeleteOutcome.NoPermission
+            }
+            if (DocumentsContract.deleteDocument(resolver, uri)) {
+                LocalDeleteOutcome.Deleted
+            } else {
+                onFailure(target.authority, "delete_returned_false", null)
+                LocalDeleteOutcome.Failed
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: FileNotFoundException) {
             LocalDeleteOutcome.AlreadyGone
-        } catch (_: SecurityException) {
+        } catch (e: SecurityException) {
+            onFailure(target.authority, "security_exception", e)
             LocalDeleteOutcome.NoPermission
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            onFailure(target.authority, "exception", e)
             LocalDeleteOutcome.Failed
         }
     }

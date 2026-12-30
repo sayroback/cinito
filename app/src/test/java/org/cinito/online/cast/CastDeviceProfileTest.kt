@@ -98,4 +98,22 @@ class CastDeviceProfileTest {
         assertTrue(normalized.startsWith("WEBVTT"))
         assertFalse(normalized.startsWith("\uFEFF"))
     }
+
+    @Test
+    fun lgBuiltInChromecastGetsModernAndroidTvProfileInsteadOfGen2() {
+        val lgBuiltInCast = CastDevice(
+            id = "lg-gcast",
+            name = "[LG] webOS TV UA7500ZUA",
+            model = "50UA7500ZUA.BUSULKR",
+            host = "192.168.0.171",
+            port = 8009,
+            protocol = CastProtocol.GoogleCast,
+            vendor = CastVendor.Google,
+        )
+
+        val caps = CastDeviceProfileResolver.resolve(lgBuiltInCast)
+        assertEquals(CastDeviceProfileKind.AndroidTvGeneric, caps.profile)
+        assertTrue(caps.supportsHevc)
+        assertFalse(caps.requiresAacTranscodeForSurround)
+    }
 }

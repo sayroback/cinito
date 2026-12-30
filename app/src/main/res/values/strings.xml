@@ -24,6 +24,12 @@
     <string name="library_filter_movies">Películas</string>
     <string name="library_filter_series">Series</string>
     <string name="library_filter_anime">Anime</string>
+    <!-- Badges y filtro de origen en Mi lista (Catálogo vs Torrent) -->
+    <string name="library_badge_catalog">Catálogo</string>
+    <string name="library_badge_torrent">Torrent</string>
+    <string name="library_filter_origin_all">Todo</string>
+    <string name="library_filter_origin_catalog">Catálogo</string>
+    <string name="library_filter_origin_torrent">Torrents</string>
     <!-- Chips de Descargas -->
     <string name="library_filter_active">Activas</string>
     <string name="library_filter_ready">Listas</string>
@@ -410,7 +416,7 @@
     <string name="library_not_now">Ahora no</string>
     <string name="library_folder_cta_text">¿Ya tienes videos en el teléfono?</string>
     <string name="library_folder_explainer_title">Conectar carpeta</string>
-    <string name="library_folder_explainer_body">Aquí guarda CiniTo tus descargas y reconoce tus videos. No mueve ni borra tus otros archivos.</string>
+    <string name="library_folder_explainer_body">Aquí guarda CiniTo tus descargas y reconoce tus videos. No mueve tus archivos y solo borra uno si tú lo pides.</string>
     <string name="library_folder_lost">Perdimos el acceso a tu carpeta. Tus videos siguen en la biblioteca.</string>
     <string name="library_volume_ack">Elegiste todo el almacenamiento: la búsqueda puede incluir cámara y mensajería.</string>
     <string name="library_volume_ack_action">Permitir búsqueda</string>
@@ -452,6 +458,66 @@
     <string name="badge_downloaded">Descargado</string>
     <string name="badge_pinned">Versión fijada</string>
     <string name="detail_play_pinned_hint">Se reproduce por internet con la versión fijada</string>
+    <!-- ============ Streaming-First & Guardar torrent (0 GB) ============ -->
+    <string name="release_save_torrent">Guardar</string>
+    <string name="release_saved_torrent">Guardado</string>
+    <string name="release_download_offline">Descargar sin conexión</string>
+    <string name="release_badge_saved_torrent">Guardado · 0 GB</string>
+    <string name="add_sheet_stream_now">Ver ahora (en vivo)</string>
+    <string name="add_sheet_save_torrent">Guardar torrent (0 GB)</string>
+    <string name="add_sheet_download_offline">Descargar sin conexión</string>
+    <string name="player_menu_save_torrent">Guardar torrent (0 GB)</string>
+    <string name="player_menu_saved_torrent">Torrent guardado ✓</string>
+    <string name="cast_menu_save_torrent">Guardar torrent (0 GB)</string>
+    <string name="cast_menu_saved_torrent">Torrent guardado ✓</string>
+    <string name="detail_save_torrent">Guardar torrent</string>
+    <string name="detail_saved_torrent">Torrent guardado</string>
+    <string name="detail_remove_saved_torrent">Quitar torrent guardado</string>
+    <string name="detail_download_offline">Descargar sin conexión</string>
+    <string name="detail_streaming_zero_gb">En vivo · 0 GB en teléfono</string>
+    <string name="detail_saved_torrent_status">Torrent guardado · 0 GB</string>
+    <string name="snackbar_torrent_saved">Torrent guardado para ver en vivo · 0 GB</string>
+    <string name="snackbar_torrent_removed">Torrent quitado de Mi lista</string>
+    <string name="library_menu_offline_downloads">Descargas sin conexión</string>
+
+    <!-- ============ Conexiones activas (P2P) ============ -->
+    <string name="library_active_connections_title">Conexiones activas</string>
+    <string name="library_active_connections_stop_all">Detener todas</string>
+    <string name="library_active_connections_summary">%1$d activas · ↓ %2$s · ↑ %3$s · %4$d peers</string>
+    <string name="library_active_connections_origin_live">En vivo · 0 GB</string>
+    <string name="library_active_connections_origin_offline">Sin conexión</string>
+    <string name="library_active_connections_origin_preparing">Preparando</string>
+    <string name="library_active_connections_state_connected">Conectado</string>
+    <string name="library_active_connections_state_connecting">Conectando</string>
+    <string name="library_active_connections_state_paused">En pausa</string>
+    <string name="library_active_connections_state_error">Error</string>
+    <string name="library_active_connections_in_use_cast">En TV</string>
+    <string name="library_active_connections_in_use_player">En reproductor</string>
+    <string name="library_active_connections_empty_title">Sin conexiones P2P activas · 0 B/s · 0 peers</string>
+    <string name="library_active_connections_empty_body">No hay torrents conectados en segundo plano.</string>
+    <string name="library_active_connections_dialog_in_use_title">Conexión en uso</string>
+    <string name="library_active_connections_dialog_in_use_body_cast">«%1$s» se está transmitiendo en el televisor. ¿Quieres detenerla de todos modos?</string>
+    <string name="library_active_connections_dialog_in_use_body_player">«%1$s» se está reproduciendo ahora mismo. ¿Quieres detenerla de todos modos?</string>
+    <string name="library_active_connections_dialog_stop_all_title">¿Detener todas las conexiones?</string>
+    <string name="library_active_connections_dialog_stop_all_body">Hay una reproducción o transmisión en curso. Si detienes todas las conexiones se interrumpirá.</string>
+    <string name="library_active_connections_dialog_confirm">Detener</string>
+    <string name="library_active_connections_dialog_cancel">Cancelar</string>
+    <string name="a11y_active_connections">Conexiones activas</string>
+    <plurals name="a11y_active_connections_badge">
+        <item quantity="one">Conexiones activas, %d activa</item>
+        <item quantity="many">Conexiones activas, %d activas</item>
+        <item quantity="other">Conexiones activas, %d activas</item>
+    </plurals>
+    <plurals name="a11y_active_connections_badge_error">
+        <item quantity="one">Conexiones activas, %d activa, con error</item>
+        <item quantity="many">Conexiones activas, %d activas, con error</item>
+        <item quantity="other">Conexiones activas, %d activas, con error</item>
+    </plurals>
+    <string name="a11y_active_connections_stop_for">Detener %1$s</string>
+    <string name="a11y_active_connections_pause_for">Pausar %1$s</string>
+    <string name="a11y_active_connections_resume_for">Reanudar %1$s</string>
+    <string name="a11y_active_connections_retry_for">Reintentar %1$s</string>
+    <string name="a11y_active_connections_close_for">Cerrar conexión de %1$s</string>
 </resources>
 <!--
   ÍNDICE DE CLAVES POR ÁREA

@@ -51,6 +51,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -124,8 +125,12 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material.icons.filled.PushPin
+import webtor.app.PinMode
+import webtor.app.PinModeCopy
+import webtor.app.PinScope
 import webtor.app.PinnedSource
 import webtor.app.pinFor
+import webtor.app.pinPreferenceUsable
 import webtor.app.SavedFile
 import webtor.app.isVideoName
 import webtor.app.resumeFile
@@ -169,6 +174,12 @@ fun CatalogDetailsScreen(
     onDownloadResult: ((TorrentSearchResult, String) -> Unit)? = null,
     /** Streams the pinned version (its magnet) when it is the primary action. */
     onPlayPinned: ((PinnedSource, String) -> Unit)? = null,
+    /** Switches an active pin between «Esta versión» and «Calidad e idioma similares». */
+    onSetPinMode: ((PinScope, PinMode) -> Unit)? = null,
+    /** Lowercase infoHashes of torrents saved for 0 GB instant streaming. */
+    savedTorrentHashes: Set<String> = emptySet(),
+    /** Toggles saving a release torrent for 0 GB instant streaming. */
+    onToggleSaveTorrent: ((TorrentSearchResult) -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
 
@@ -259,8 +270,14 @@ fun CatalogDetailsScreen(
     }
     val bestAuto = (autoOutcome as? AutoPickOutcome.Picked)?.result
     val autoMissReason = (autoOutcome as? AutoPickOutcome.Missed)?.reason
-    val matchingLibraryEntry = remember(media, library, detail.rawResults) {
-        findMatchingLibraryEntry(media, library, detail.rawResults)
+    val matchingLibraryEntry = remember(media, library, detail.rawResults, detail.selectedSeason, detail.selectedEpisode) {
+        findMatchingLibraryEntry(
+            media = media,
+            library = library,
+            resolvedResults = detail.rawResults,
+            season = if (media.type == "series") detail.selectedSeason else null,
+            episode = if (media.type == "series") detail.selectedEpisode else null,
+        )
     }
 
     var synopsisExpanded by remember(detail.cacheKey) { mutableStateOf(false) }
@@ -653,6 +670,35 @@ fun CatalogDetailsScreen(
                     if (pinDead) {
                         PinDeadLine(onSearchOther = onRetrySearch)
                     }
+                    if (activePin != null && onSetPinMode != null && pinPreferenceUsable(activePin)) {
+                        val isPref = activePin.mode == PinMode.PREFERENCE
+                        val nextMode = if (isPref) PinMode.EXACT else PinMode.PREFERENCE
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(CinemaSpacing.xs),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            FilterChip(
+                                selected = isPref,
+                                onClick = { onSetPinMode(activePin.scope, nextMode) },
+                                label = {
+                                    Text(
+                                        text = if (isPref) PinModeCopy.PREFERENCE_LABEL else PinModeCopy.EXACT_LABEL,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.PushPin,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            )
+                        }
+                    }
 
                     if (autoPlay && bestAuto != null) {
                         val bestSeeders = assessmentsById[bestAuto.id]?.effectiveSeeders ?: bestAuto.seeders
@@ -681,7 +727,8 @@ fun CatalogDetailsScreen(
                     }
                 }
 
-                // 3. Secondary 48dp row: [Mi lista] (always available even without source) + [Elegir archivos]
+                // 3. Secondary 48dp row: [Mi lista] (always available even without source);
+                // choosing files lives on each concrete release card's overflow menu.
                 val myListLabel = stringResource(R.string.a11y_my_list_toggle)
                 val myListState = stringResource(
                     if (isInMyList) R.string.a11y_my_list_added else R.string.a11y_my_list_not_added,
@@ -732,24 +779,7 @@ fun CatalogDetailsScreen(
                             Text(
                                 text = stringResource(R.string.detail_my_list),
                                 style = MaterialTheme.typography.labelLarge,
-                                color = if (isInMyList) CinemaColors.TextPrimary else CinemaColors.TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-
-                    if (bestAuto != null) {
-                        OutlinedButton(
-                            onClick = { onChooseFilesResult(bestAuto, targetLabel) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = CinemaSizes.buttonPrimary),
-                        ) {
-                            Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(17.dp))
-                            Spacer(Modifier.width(CinemaSpacing.xs))
-                            Text(
-                                text = stringResource(R.string.detail_choose_files),
+                                color = CinemaColors.TextPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -1152,6 +1182,9 @@ fun CatalogDetailsScreen(
         items(displayList, key = { it.id }) { res ->
             val canInspect = res.description == null && !res.sourceRecordId.isNullOrBlank()
             val isDownloaded = isResultInLibrary(res, library)
+            val isSavedTorrent = (res.normalizedInfoHash ?: res.infoHash)
+                ?.lowercase(Locale.ROOT)
+                ?.let { it in savedTorrentHashes } == true
             val pinState = releasePinState(res, activePin, assessmentsById[res.id])
             Box(modifier = Modifier.padding(horizontal = CinemaSpacing.screen, vertical = CinemaSpacing.xxs)) {
                 TorrentReleaseCard(
@@ -1162,6 +1195,8 @@ fun CatalogDetailsScreen(
                     onTogglePin = onTogglePin?.let { fn -> { fn(res, seasonArg, epArg) } },
                     onDownload = onDownloadResult?.let { fn -> { fn(res, targetLabel) } },
                     onSearchOther = onRetrySearch,
+                    isSavedTorrent = isSavedTorrent,
+                    onToggleSaveTorrent = onToggleSaveTorrent?.let { cb -> { cb(res) } },
                     isEnriching = res.id in detail.enrichingIds,
                     assessment = assessmentsById[res.id],
                     isTopRecommended = res.id == topRecommendedId,

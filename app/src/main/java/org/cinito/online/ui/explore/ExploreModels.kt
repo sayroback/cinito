@@ -269,7 +269,7 @@ fun buildCatalogSourceQuery(
         ?.takeIf { it.isNotBlank() && !it.equals(media.title, ignoreCase = true) }
 
     if (isSeries) {
-        val effSeason = (season ?: 1).coerceAtLeast(1)
+        val effSeason = (season ?: 1).coerceAtLeast(0)
         val suffix = if (episode != null) {
             formatSeasonEpisodeCode(effSeason, episode)
         } else if (season != null && media.episodes.isNotEmpty()) {
@@ -474,6 +474,8 @@ fun findMatchingLibraryEntry(
     media: MediaMetadata,
     library: List<DownloadEntry>,
     resolvedResults: List<TorrentSearchResult> = emptyList(),
+    season: Int? = null,
+    episode: Int? = null,
 ): DownloadEntry? {
     if (library.isEmpty()) return null
     val resultHashes = resolvedResults.mapNotNull {
@@ -483,7 +485,14 @@ fun findMatchingLibraryEntry(
         library.firstOrNull { it.key.lowercase(Locale.ROOT) in resultHashes }?.let { return it }
     }
     if (media.id.isBlank()) return null
-    return library.firstOrNull { it.media?.id == media.id }
+    val sameMedia = library.filter { it.media?.id == media.id }
+    if (sameMedia.isEmpty()) return null
+    if (season != null && episode != null) {
+        return sameMedia.firstOrNull { entry ->
+            webtor.app.findMatchingEpisodeFileIndex(entry, season, episode) != null
+        }
+    }
+    return sameMedia.firstOrNull()
 }
 
 /**

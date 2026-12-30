@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
@@ -34,6 +35,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import org.cinito.online.R
 import org.cinito.online.ui.theme.CinemaColors
 import org.cinito.online.ui.theme.CinemaSizes
@@ -56,8 +58,11 @@ internal fun CastRemoteHeader(
     onWatchOnPhone: (() -> Unit)?,
     onStopPlayback: (() -> Unit)?,
     onDisconnectTv: (() -> Unit)?,
+    isSavedTorrent: Boolean = false,
+    onToggleSaveTorrent: (() -> Unit)? = null,
 ) {
     var menuExpanded by rememberSaveable { mutableStateOf(false) }
+    val hasSaveTorrentEntry = onToggleSaveTorrent != null
     val hasDownloadEntry = downloadProgressPercent != null || onSaveToLibrary != null || isSavedInLibrary
     val hasSessionEntry = onWatchOnPhone != null || onStopPlayback != null || onDisconnectTv != null
 
@@ -70,7 +75,7 @@ internal fun CastRemoteHeader(
     ) {
         IconButton(
             onClick = onBack,
-            modifier = Modifier.size(CinemaSizes.touchMin),
+            modifier = Modifier.size(52.dp),
         ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -98,7 +103,7 @@ internal fun CastRemoteHeader(
         }
         IconButton(
             onClick = onOpenCastDevices,
-            modifier = Modifier.size(CinemaSizes.touchMin),
+            modifier = Modifier.size(52.dp),
         ) {
             Icon(
                 imageVector = Icons.Default.CastConnected,
@@ -106,11 +111,11 @@ internal fun CastRemoteHeader(
                 tint = CinemaColors.Primary,
             )
         }
-        if (hasDownloadEntry || hasSessionEntry) {
+        if (hasSaveTorrentEntry || hasDownloadEntry || hasSessionEntry) {
             Box {
                 IconButton(
                     onClick = { menuExpanded = true },
-                    modifier = Modifier.size(CinemaSizes.touchMin),
+                    modifier = Modifier.size(52.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Default.MoreVert,
@@ -123,6 +128,25 @@ internal fun CastRemoteHeader(
                     onDismissRequest = { menuExpanded = false },
                     containerColor = CinemaColors.SurfaceElevated,
                 ) {
+                    if (onToggleSaveTorrent != null) {
+                        CastMenuEntry(
+                            text = stringResource(
+                                if (isSavedTorrent) {
+                                    R.string.cast_menu_saved_torrent
+                                } else {
+                                    R.string.cast_menu_save_torrent
+                                },
+                            ),
+                            icon = Icons.Default.Bolt,
+                            tint = if (isSavedTorrent) CinemaColors.Secondary else CinemaColors.PrimarySoft,
+                        ) {
+                            menuExpanded = false
+                            onToggleSaveTorrent()
+                        }
+                    }
+                    if (hasSaveTorrentEntry && hasDownloadEntry) {
+                        HorizontalDivider(color = CinemaColors.HairlineBorder)
+                    }
                     when {
                         downloadProgressPercent != null -> CastMenuEntry(
                             text = stringResource(R.string.cast_menu_downloading, downloadProgressPercent),
@@ -130,7 +154,7 @@ internal fun CastRemoteHeader(
                             tint = CinemaColors.PrimarySoft,
                         ) { menuExpanded = false }
                         onSaveToLibrary != null -> CastMenuEntry(
-                            text = stringResource(R.string.cast_menu_download),
+                            text = stringResource(R.string.detail_download_offline),
                             icon = Icons.Default.CloudDownload,
                             tint = CinemaColors.PrimarySoft,
                         ) {
@@ -143,7 +167,7 @@ internal fun CastRemoteHeader(
                             tint = CinemaColors.Secondary,
                         ) { menuExpanded = false }
                     }
-                    if (hasDownloadEntry && hasSessionEntry) {
+                    if ((hasSaveTorrentEntry || hasDownloadEntry) && hasSessionEntry) {
                         HorizontalDivider(color = CinemaColors.HairlineBorder)
                     }
                     if (onWatchOnPhone != null) {

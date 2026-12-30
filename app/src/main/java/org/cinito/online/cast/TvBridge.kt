@@ -12,4 +12,5 @@ interface TvBridge {
     fun enqueueTvCommand(type: String, positionMs: Long = 0L, audioIndex: Int? = null)
     fun updateSubtitleSelection(index: Int?)
     fun updateAudioSelection(index: Int?)
+    fun readSubtitleAsWebVtt(index: Int): Pair<CastSubtitleTrack, String>? = null
 }
